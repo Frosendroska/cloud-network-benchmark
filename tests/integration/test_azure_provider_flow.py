@@ -3330,6 +3330,142 @@ def test_registered_pair_provision_normalizes_both_vms_and_materializes_authenti
     assert [r.action_type for r in runner.requests].index("job_binding_readback") < [r.action_type for r in runner.requests].index("pair_apply")
 
 
+def test_expiry_job_binding_readback_retries_only_one_exact_transport_disconnect(repository_root: Path, tmp_path: Path):
+    d=deployment(repository_root); now=datetime.now(timezone.utc); o=options(tmp_path,d.admission.priority)
+    o=AzureRuntimeOptions.model_validate({**o.model_dump(),"retry_end_at":now+timedelta(minutes=17)})
+    transient=("ERROR: The command failed with an unexpected error.\n"
+        "ERROR: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))\n")
+    class DisconnectOnceRunner(AutomationRunner):
+        def __init__(self,*args,**kwargs):
+            super().__init__(*args,**kwargs); self.binding_reads=0
+        def run(self,request):
+            if request.action_type=="job_binding_readback":
+                self.binding_reads+=1
+                if self.binding_reads==1:
+                    self.requests.append(request)
+                    return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
+                        started_at=self.now,finished_at=self.now+timedelta(milliseconds=880),
+                        duration_seconds=.88,exit_code=1,stdout="",stderr=transient)
+            return super().run(request)
+    runner=DisconnectOnceRunner(d,o,now)
+    expiry=register_expiry(d,expiry_request(d,o,now+timedelta(minutes=16)),o,runner,
+        clock=lambda:1.0,utc_now=lambda:now)
+    reads=[r for r in runner.requests if r.action_type=="job_binding_readback"]
+    assert expiry.state=="registered"
+    assert len(reads)==2 and reads[0].action_id!=reads[1].action_id
+    assert reads[0].argv==reads[1].argv
+    assert reads[0].timeout_seconds<=120 and reads[1].timeout_seconds<=120
+    assert sum(r.action_type=="job_binding_create" for r in runner.requests)==1
+    assert not any(r.action_type=="pair_apply" for r in runner.requests)
+    journal=json.loads((o.attempt_root/"recovery.json").read_text())
+    saved=[row for row in journal["actions"] if row.get("request",{}).get("action_type")=="job_binding_readback"]
+    assert len(saved)==2
+    assert saved[0]["result"]["outcome"]=="failed" and "RemoteDisconnected" in saved[0]["result"]["stderr"]
+    assert saved[1]["result"]["outcome"]=="succeeded"
+
+
+@pytest.mark.parametrize("failure_text", [
+    "ERROR: AuthorizationFailed: caller is not authorized",
+    "ERROR: service unavailable without the known RemoteDisconnected signature",
+])
+def test_expiry_job_binding_readback_does_not_retry_other_failures(repository_root: Path,
+        tmp_path: Path, failure_text: str):
+    d=deployment(repository_root); now=datetime.now(timezone.utc); o=options(tmp_path,d.admission.priority)
+    o=AzureRuntimeOptions.model_validate({**o.model_dump(),"retry_end_at":now+timedelta(minutes=17)})
+    class FailedReadbackRunner(AutomationRunner):
+        def __init__(self,*args,**kwargs):
+            super().__init__(*args,**kwargs); self.binding_reads=0
+        def run(self,request):
+            if request.action_type=="job_binding_readback":
+                self.binding_reads+=1; self.requests.append(request)
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
+                    started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=1,
+                    stdout="",stderr=failure_text)
+            return super().run(request)
+    runner=FailedReadbackRunner(d,o,now)
+    expiry=register_expiry(d,expiry_request(d,o,now+timedelta(minutes=16)),o,runner,
+        clock=lambda:1.0,utc_now=lambda:now)
+    assert expiry.state=="failed"
+    assert runner.binding_reads==1
+    assert sum(r.action_type=="job_binding_create" for r in runner.requests)==1
+    assert not any(r.action_type=="pair_apply" for r in runner.requests)
+
+
+def test_expiry_job_binding_readback_does_not_retry_after_original_deadline(repository_root: Path,
+        tmp_path: Path):
+    d=deployment(repository_root); now=datetime.now(timezone.utc); o=options(tmp_path,d.admission.priority)
+    o=AzureRuntimeOptions.model_validate({**o.model_dump(),"retry_end_at":now+timedelta(minutes=17)})
+    transient=("ERROR: The command failed with an unexpected error.\n"
+        "ERROR: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))\n")
+    clock_value=[1.0]
+    class DeadlineRunner(AutomationRunner):
+        def __init__(self,*args,**kwargs):
+            super().__init__(*args,**kwargs); self.binding_reads=0
+        def run(self,request):
+            if request.action_type=="job_binding_readback":
+                self.binding_reads+=1; self.requests.append(request)
+                clock_value[0]=o.cap_deadline_monotonic
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
+                    started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=1,
+                    stdout="",stderr=transient)
+            return super().run(request)
+    runner=DeadlineRunner(d,o,now)
+    expiry=register_expiry(d,expiry_request(d,o,now+timedelta(minutes=16)),o,runner,
+        clock=lambda:clock_value[0],utc_now=lambda:now)
+    assert expiry.state=="failed"
+    assert runner.binding_reads==1
+    assert sum(r.action_type=="job_binding_create" for r in runner.requests)==1
+    assert not any(r.action_type=="pair_apply" for r in runner.requests)
+
+
+def test_expiry_job_binding_readback_stops_after_one_transient_retry(repository_root: Path, tmp_path: Path):
+    d=deployment(repository_root); now=datetime.now(timezone.utc); o=options(tmp_path,d.admission.priority)
+    o=AzureRuntimeOptions.model_validate({**o.model_dump(),"retry_end_at":now+timedelta(minutes=17)})
+    transient=("ERROR: The command failed with an unexpected error.\n"
+        "ERROR: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))\n")
+    class RepeatedDisconnectRunner(AutomationRunner):
+        def __init__(self,*args,**kwargs):
+            super().__init__(*args,**kwargs); self.binding_reads=0
+        def run(self,request):
+            if request.action_type=="job_binding_readback":
+                self.binding_reads+=1; self.requests.append(request)
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
+                    started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=1,
+                    stdout="",stderr=transient)
+            return super().run(request)
+    runner=RepeatedDisconnectRunner(d,o,now)
+    expiry=register_expiry(d,expiry_request(d,o,now+timedelta(minutes=16)),o,runner,
+        clock=lambda:1.0,utc_now=lambda:now)
+    assert expiry.state=="failed"
+    assert runner.binding_reads==2
+    assert sum(r.action_type=="job_binding_create" for r in runner.requests)==1
+    assert not any(r.action_type=="pair_apply" for r in runner.requests)
+
+
+def test_expiry_job_binding_readback_does_not_retry_typed_identity_mismatch(repository_root: Path,
+        tmp_path: Path):
+    d=deployment(repository_root); now=datetime.now(timezone.utc); o=options(tmp_path,d.admission.priority)
+    o=AzureRuntimeOptions.model_validate({**o.model_dump(),"retry_end_at":now+timedelta(minutes=17)})
+    class WrongIdentityRunner(AutomationRunner):
+        def __init__(self,*args,**kwargs):
+            super().__init__(*args,**kwargs); self.binding_reads=0
+        def run(self,request):
+            result=super().run(request)
+            if request.action_type=="job_binding_readback":
+                self.binding_reads+=1
+                payload=json.loads(result.stdout)
+                payload["properties"]["parameters"]["resourcegroupname"]="foreign-group"
+                return result.model_copy(update={"stdout":json.dumps(payload)})
+            return result
+    runner=WrongIdentityRunner(d,o,now)
+    expiry=register_expiry(d,expiry_request(d,o,now+timedelta(minutes=16)),o,runner,
+        clock=lambda:1.0,utc_now=lambda:now)
+    assert expiry.state=="failed"
+    assert runner.binding_reads==1
+    assert sum(r.action_type=="job_binding_create" for r in runner.requests)==1
+    assert not any(r.action_type=="pair_apply" for r in runner.requests)
+
+
 def test_host_identity_failure_preserves_partial_normalized_output_without_connection(repository_root: Path, tmp_path: Path):
     d=deployment(repository_root); now=datetime.now(timezone.utc); o=options(tmp_path,d.admission.priority)
     o=AzureRuntimeOptions.model_validate({**o.model_dump(),"retry_end_at":now+timedelta(minutes=17)})

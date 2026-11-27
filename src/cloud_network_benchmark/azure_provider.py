@@ -3260,6 +3260,33 @@ def _azure_rest(method: str, url: str, body: Optional[dict[str, Any]] = None,
     return args
 
 
+def _job_binding_readback(runner: CommandRunner, options: AzureRuntimeOptions, root: Path,
+        job_url: str, clock: Callable[[], float]) -> CommandResult:
+    """Retry one exact transient Azure CLI transport disconnect on the read-only binding GET."""
+    action = "job_binding_readback"
+    argv = _azure_rest("GET", job_url)
+    for attempt in range(2):
+        try:
+            return _command(runner, options, root, argv, action, clock)
+        except RuntimeError as exc:
+            message = str(exc)
+            transient_disconnect = (
+                "job_binding_readback failed with failed:" in message
+                and "ERROR: The command failed with an unexpected error." in message
+                and "('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))" in message)
+            if attempt != 0 or not transient_disconnect:
+                raise
+            deadline = min(options.cap_deadline_monotonic,
+                options.workflow_stage_deadline_monotonic
+                if options.workflow_stage_deadline_monotonic is not None
+                else options.cap_deadline_monotonic)
+            if clock() >= deadline:
+                raise TimeoutError("original reservation deadline elapsed before retrying job binding readback") from exc
+            # _command reconstructs the GET with the same absolute stage/cap
+            # bounds and a newly measured remaining timeout; do not retry PUT.
+    raise AssertionError("bounded job binding readback loop did not return")
+
+
 def _register_expiry_impl(deployment: ProviderDeploymentInput, request: ExpiryRequest, options: AzureRuntimeOptions,
                     runner: CommandRunner, *, clock: Callable[[], float], utc_now: Callable[[], datetime],
                     sleep: Callable[[float], None]) -> ExpiryEvidence:
@@ -3414,7 +3441,7 @@ def _register_expiry_impl(deployment: ProviderDeploymentInput, request: ExpiryRe
     state=json.loads(journal.read_text(encoding="utf-8")); state["expiry"]["children"]["job_schedule"]="creating"; _atomic_private(journal,state)
     _command(runner, options, root, _azure_rest("PUT", job_url, binding), "job_binding_create", clock)
     state=json.loads(journal.read_text(encoding="utf-8")); state["expiry"]["children"]["job_schedule"]="created"; _atomic_private(journal,state)
-    job_read = json.loads(_command(runner, options, root, _azure_rest("GET", job_url), "job_binding_readback", clock).stdout or "{}")
+    job_read = json.loads(_job_binding_readback(runner, options, root, job_url, clock).stdout or "{}")
     actual = job_read.get("properties", {}).get("parameters", {})
     job_props=job_read.get("properties",{})
     if (job_read.get("id", "").lower() != job_url.split("?", 1)[0].lower()
