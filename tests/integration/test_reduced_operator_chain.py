@@ -399,9 +399,11 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     o9_resume_source_path = os.environ.get("CNB_O9_RESUME_SOURCE_PATH")
     o9_budget_amendment_path = os.environ.get("CNB_O9_BUDGET_AMENDMENT_SOURCE_PATH")
     o9_timing_proposal_path = os.environ.get("CNB_O9_TIMING_PROPOSAL_SOURCE_PATH")
+    o16_ceiling_amendment_path = os.environ.get("CNB_O16_BUDGET_AMENDMENT_SOURCE_PATH")
     o9_mode = all((o9_resume_source_path, o9_budget_amendment_path, o9_timing_proposal_path))
     native_history_sha256 = None
     o9_native_history = False
+    o16_native_history = False
     if native_history:
         snapshot_path = Path(native_history_source)
         if (not snapshot_path.is_absolute() or snapshot_path.is_symlink()
@@ -409,14 +411,18 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             raise AssertionError("native O3 history snapshot must be an existing absolute non-symlink file")
         native_history_bytes = snapshot_path.read_bytes()
         native_history_sha256 = hashlib.sha256(native_history_bytes).hexdigest()
-        o9_native_history = (native_history_sha256
-            == "acd22f1eb13de85c24774e8d534a5298b34eadfeb816f76e1c73dfdbd2c9a3db")
-        if o9_mode and not o9_native_history:
-            raise AssertionError("O9 sources are qualified only against the immutable closed-702 ledger snapshot")
+        o9_native_history = native_history_sha256 in {
+            "acd22f1eb13de85c24774e8d534a5298b34eadfeb816f76e1c73dfdbd2c9a3db",
+            "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16"}
+        o16_native_history = (native_history_sha256
+            == "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16")
+        if o9_mode and not (o9_native_history or o16_native_history):
+            raise AssertionError("O9 sources are qualified only against the immutable closed-702 or closed-801 ledger snapshot")
         if native_history_sha256 not in {
                 "607c3419063ed7ffca718b59b6aa7217c84e49e0103aad9f4ecb83947bef168c",
                 "497e552e6eab32822cffcf4ad857616d3693b04492a45c87d3e50160d6b5513e",
-                "acd22f1eb13de85c24774e8d534a5298b34eadfeb816f76e1c73dfdbd2c9a3db"}:
+                "acd22f1eb13de85c24774e8d534a5298b34eadfeb816f76e1c73dfdbd2c9a3db",
+                "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16"}:
             raise AssertionError("native O3 history snapshot differs from the reviewed closed-ledger pin")
         copied_ledger_path = Path(settings["ledger"]["path"])
         if copied_ledger_path.resolve() == snapshot_path.resolve() or copied_ledger_path.exists():
@@ -431,6 +437,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         if (native_history_sha256 == "acd22f1eb13de85c24774e8d534a5298b34eadfeb816f76e1c73dfdbd2c9a3db"
                 and (not retry_cap_removal_path or not o9_mode)):
             raise AssertionError("native closed-702 qualification requires exact O4 and O9 sources")
+        if (o16_native_history and (not retry_cap_removal_path or not o9_mode
+                or not o16_ceiling_amendment_path)):
+            raise AssertionError("native closed-801 qualification requires exact O4, O9 and O16 sources")
         continuation_path = Path(continuation_source_path)
         continuation_sha256 = "3d30cf5eeb0b59714ffca6fd91cb315e87e9ae68caa232a11282e71d3d9ed49e"
         guard_path = Path(guard_correction_path)
@@ -474,6 +483,15 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 "continuation_timing_proposal": {"path": o9_timing_proposal_path,
                     "sha256": "ec371e378160ae644cc6c3eee85166749a7c9bcb0f602b1c92e802ee522949b6"},
             })
+        if o16_native_history:
+            ceiling_path = Path(o16_ceiling_amendment_path)
+            ceiling_sha256 = "7c2e23e5542316ab6e53e000595542af9912d3887d6ac340e11321e2a6c781c5"
+            if (not ceiling_path.is_absolute() or ceiling_path.is_symlink()
+                    or not ceiling_path.is_file()
+                    or hashlib.sha256(ceiling_path.read_bytes()).hexdigest() != ceiling_sha256):
+                raise AssertionError("native O16 ceiling source differs from its reviewed byte pin")
+            settings["pricing"]["continuation_ceiling_amendment"] = {
+                "path": str(ceiling_path), "sha256": ceiling_sha256}
         retained = json.loads(native_history_bytes)
         consumed = {}
         for record in retained["reservations"].values():
@@ -669,7 +687,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         approved_at=now.isoformat(), valid_from=(now - timedelta(minutes=1)).isoformat(),
         valid_until=valid_until.isoformat(), approved_run_count=6,
         entries=[value for _entry, value in bindings])
-    continuation_ceiling = "500" if o9_native_history else "400"
+    continuation_ceiling = "700" if o16_native_history else "500" if o9_native_history else "400"
     card["caps"].update(project_eur=continuation_ceiling,
         working_eur=continuation_ceiling if native_history else "302", protected_eur="0",
         personal_cash_eur=continuation_ceiling, run_eur="8",
@@ -729,11 +747,20 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             card["continuation_resume_source"] = settings["pricing"]["continuation_resume_source"]
             card["continuation_budget_amendment"] = settings["pricing"]["continuation_budget_amendment"]
             card["continuation_timing_proposal"] = settings["pricing"]["continuation_timing_proposal"]
-    # Exercise the production financial validator against the genuine native
-    # EUR400 source as a negative boundary: the overall cap rose, but existing
-    # working headroom did not. The normal card below uses the approved EUR302.
+        if o16_native_history:
+            ceiling_path = Path(o16_ceiling_amendment_path)
+            ceiling_sha256 = "7c2e23e5542316ab6e53e000595542af9912d3887d6ac340e11321e2a6c781c5"
+            if (not ceiling_path.is_absolute() or ceiling_path.is_symlink()
+                    or not ceiling_path.is_file()
+                    or hashlib.sha256(ceiling_path.read_bytes()).hexdigest() != ceiling_sha256):
+                raise AssertionError("native O16 ceiling source differs from its reviewed byte pin")
+            card["continuation_ceiling_amendment"] = {"path": str(ceiling_path),
+                "sha256": ceiling_sha256}
+    # Exercise the production financial validator one unit above the exact
+    # source-bound ceiling while keeping all predecessor history and inputs.
     over_working = copy.deepcopy(card)
-    over_working["caps"]["working_eur"] = ("501" if o9_native_history else "401") if native_history else "303"
+    over_working["caps"]["working_eur"] = ("701" if o16_native_history else
+        "501" if o9_native_history else "401") if native_history else "303"
     over_working_path = auth_root / "SYNTHETIC-O2-over-working-cap.json"
     over_working_path.write_text(json.dumps(over_working, sort_keys=True) + "\n")
     over_working_ref = {"source_path": str(over_working_path),
@@ -1152,6 +1179,13 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 "continuation_budget_amendment", None)
             with pytest.raises(FinancialError, match="financial_ledger_invalid"):
                 check_shared_finances(partially_unbound_o9, authorized_record["financial"],
+                    remaining_usd=Decimal("0"))
+        if o16_native_history:
+            partially_unbound_o16 = copy.deepcopy(ledger_state)
+            partially_unbound_o16["reservations"][current_o4_rows[1][0]]["financial"].pop(
+                "continuation_ceiling_amendment", None)
+            with pytest.raises(FinancialError, match="financial_ledger_invalid"):
+                check_shared_finances(partially_unbound_o16, authorized_record["financial"],
                     remaining_usd=Decimal("0"))
         assert financial_ledger_path.read_bytes() == financial_ledger_bytes
 

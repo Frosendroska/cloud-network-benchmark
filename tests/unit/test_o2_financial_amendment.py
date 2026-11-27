@@ -260,6 +260,18 @@ def _private_o9_sources():
     return resume, budget, timing
 
 
+def _private_o16_source():
+    import os
+    from pathlib import Path
+    source = Path(os.environ.get("CNB_O16_BUDGET_AMENDMENT_SOURCE_PATH",
+        "/private/tmp/cnb-o16-authority-inputs-20261127/genuine-human-budget-amendment-O16-EUR700-01.json"))
+    if not source.is_file():
+        pytest.skip("private, byte-verified O16 ceiling source is not available")
+    if hashlib.sha256(source.read_bytes()).hexdigest() != fc._O16_CEILING_AMENDMENT_SHA256:
+        pytest.fail("private O16 source bytes differ from production pin")
+    return source
+
+
 def _o3_test_card(tmp_path, monkeypatch):
     import hashlib
     import json
@@ -733,6 +745,73 @@ def test_o9_amendment_does_not_expand_caps_or_change_scope(
         "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
     with pytest.raises(fc.FinancialError, match=expected):
         _validate(reference, binding, now=now)
+
+
+def test_o16_exact_source_supersedes_only_o9_total_ceiling(tmp_path, monkeypatch):
+    import copy
+    import json
+
+    card, _reference, binding, _start = _o9_test_card(tmp_path, monkeypatch)
+    ceiling_path = _private_o16_source()
+    ceiling_ref = {"path": str(ceiling_path),
+        "sha256": hashlib.sha256(ceiling_path.read_bytes()).hexdigest()}
+    card["continuation_ceiling_amendment"] = ceiling_ref
+    card["caps"].update(project_eur="700", working_eur="700", batch_eur="700",
+        personal_cash_eur="700", stage_eur="16", run_eur="8",
+        protected_eur="0", providers_eur={p: "700" for p in ("aws", "azure", "gcp")})
+    now = datetime(2026, 11, 27, 8, 43, tzinfo=timezone.utc)
+    path = tmp_path / "SYNTHETIC-O16-financial-card.json"
+    path.write_text(json.dumps(card, sort_keys=True) + "\n")
+    reference = {"source_path": str(path),
+        "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    _source, parsed = fc.validate_authority(reference, binding=binding, scope_id=SCOPE,
+        now=now, end=now + timedelta(seconds=4200))
+    assert parsed.continuation_ceiling_amendment.sha256 == fc._O16_CEILING_AMENDMENT_SHA256
+    assert parsed.caps.project_eur == parsed.caps.working_eur == "700"
+    assert parsed.caps.personal_cash_eur == "700"
+    assert parsed.caps.stage_eur == "16" and parsed.caps.run_eur == "8"
+    assert fc.validate_o16_ceiling_amendment_source(
+        fc.Source.model_validate(ceiling_ref),
+        prior_budget_amendment=fc.Source.model_validate(card["continuation_budget_amendment"]))
+
+    import cloud_network_benchmark.campaign_inputs as inputs
+    _continuation_path, _o2_path, guard_path = _private_o3_sources()
+    pricing = {key: card[key] for key in (
+        "continuation_authorization", "continuation_exposure_amendment",
+        "continuation_resume_source", "continuation_budget_amendment",
+        "continuation_timing_proposal", "continuation_ceiling_amendment")}
+    pricing["legacy_usd_guard_correction"] = {"path": str(guard_path),
+        "sha256": hashlib.sha256(guard_path.read_bytes()).hexdigest()}
+    settings = {"pricing": pricing, "ledger": {"scope_id": SCOPE}}
+    _pending, planning = inputs._reserve_release_policy(settings, "acceptance",
+        draft=True, now=now)
+    assert _pending is None
+    assert planning["continuation_ceiling_amendment"]["sha256"] == fc._O16_CEILING_AMENDMENT_SHA256
+    paid_settings = {**settings, "approvals": {"paid_authorization": {
+        "confirmed": True, "source": str(path), "sha256": reference["source_sha256"]}}}
+    _pending, paid = inputs._reserve_release_policy(paid_settings, "acceptance",
+        draft=False, now=now)
+    assert _pending is None
+    assert paid["continuation_ceiling_amendment"]["sha256"] == fc._O16_CEILING_AMENDMENT_SHA256
+
+    for label, mutation, expected in (
+        ("missing", lambda c: c.pop("continuation_ceiling_amendment"), "financial_ceiling_exceeded"),
+        ("wrong_source", lambda c: c["continuation_ceiling_amendment"].update(sha256="0" * 64),
+            "financial_amendment_invalid"),
+        ("over_700", lambda c: c["caps"].update(project_eur="701", working_eur="701",
+            batch_eur="701", personal_cash_eur="701"), "financial_ceiling_exceeded"),
+        ("stage_17", lambda c: c["caps"].update(stage_eur="17"), "financial_ceiling_exceeded"),
+        ("run_9", lambda c: c["caps"].update(run_eur="9"), "financial_ceiling_exceeded"),
+        ("new_reserve", lambda c: c["caps"].update(protected_eur="1"), "financial_ceiling_exceeded"),
+    ):
+        changed = copy.deepcopy(card)
+        mutation(changed)
+        changed_path = tmp_path / f"SYNTHETIC-O16-{label}.json"
+        changed_path.write_text(json.dumps(changed, sort_keys=True) + "\n")
+        changed_ref = {"source_path": str(changed_path),
+            "source_sha256": hashlib.sha256(changed_path.read_bytes()).hexdigest()}
+        with pytest.raises(fc.FinancialError, match=expected):
+            _validate(changed_ref, binding, now=now)
 
 
 def test_legacy_o3_card_keeps_eur400_ceiling_without_o9_amendment(tmp_path, monkeypatch):

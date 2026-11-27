@@ -888,7 +888,7 @@ try:
 except Exception as exc:
     print("CNB_SECURITY_ENDPOINT_OBSERVATION_ERROR=" + type(exc).__name__)
 '''
-    return f'''import json, re, subprocess, sys, time
+    return f'''import json, os, re, subprocess, sys, time
 PACKAGES = json.loads({package_json!r})
 OUTER_TIMEOUT = {timeout_literal}
 DIAGNOSTIC_PROGRAM = {diagnostic_program!r}
@@ -952,6 +952,105 @@ def run_stage(stage, args, deadline):
         return 124, (exc.stdout or b"") + (exc.stderr or b"") + b"\\n[apt stage timed out]\\n"
     except Exception as exc:
         return 127, "[apt invocation failed: " + type(exc).__name__ + "]"
+def prerequisites_already_installed(deadline):
+    if not PACKAGES:
+        say("CNB_APT_PREREQUISITES=none-requested")
+        return True, 0
+    command = ["dpkg-query", "--show", "--showformat=${{Status}}\\\\n", "--", *PACKAGES]
+    say("CNB_APT_STAGE=prerequisite_check COMMAND=" + json.dumps(command, separators=(",", ":")))
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return False, 124
+    try:
+        completed = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=left, check=False)
+    except KeyboardInterrupt:
+        return False, 130
+    except subprocess.TimeoutExpired:
+        return False, 124
+    except Exception:
+        return False, 127
+    states = (completed.stdout or "").splitlines()
+    installed = (completed.returncode == 0 and len(states) == len(PACKAGES)
+                 and all(state == "install ok installed" for state in states))
+    if installed:
+        say("CNB_APT_PREREQUISITES=already-installed")
+        return True, 0
+    if completed.returncode not in (0, 1):
+        return False, completed.returncode
+    say("CNB_APT_PREREQUISITES=acquisition-required-or-unverified")
+    return False, None
+def cached_candidates_available(deadline):
+    if not PACKAGES:
+        return True, None
+    command = ["apt-cache", "policy", *PACKAGES]
+    say("CNB_APT_STAGE=cached_metadata_check COMMAND=" + json.dumps(command, separators=(",", ":")))
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return False, None
+    try:
+        completed = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=left, check=False,
+                                   env={{**os.environ, "LC_ALL": "C"}})
+    except Exception:
+        return False, None
+    if completed.returncode != 0:
+        return False, None
+    candidates = {{}}
+    seen_packages = set()
+    current = None
+    for line in (completed.stdout or "").splitlines():
+        if line and not line[0].isspace() and line.endswith(":"):
+            current = line[:-1]
+            if current in PACKAGES:
+                if current in seen_packages:
+                    return False, None
+                seen_packages.add(current)
+            continue
+        if current in PACKAGES:
+            match = re.fullmatch(r"\\s+Candidate:\\s+(\\S+)", line)
+            if match:
+                if current in candidates:
+                    return False, None
+                candidates[current] = match.group(1)
+    return (len(seen_packages) == len(PACKAGES) and len(candidates) == len(PACKAGES)
+            and all(value != "(none)" for value in candidates.values())), None
+def verify_installed_after_install(deadline):
+    installed, code = prerequisites_already_installed(deadline)
+    if installed:
+        return 0
+    return code if code is not None else 1
+def install_from_cached_metadata(deadline):
+    code, output = run_stage("cached_install", [*APT_OPTIONS, "install", "-y", *PACKAGES], deadline)
+    try:
+        emit_output(output)
+    except Exception:
+        pass
+    if code == 0:
+        verify_code = verify_installed_after_install(deadline)
+        if verify_code != 0:
+            say("CNB_APT_RESULT=stage:post_install_verification exit=" + str(verify_code))
+        return verify_code, False
+    text = output.decode("utf-8", "replace") if isinstance(output, bytes) else (output or "")
+    errors = [line.strip() for line in text.splitlines() if re.match(r"(?i)^\\s*E:", line)]
+    fatal_trust_error = re.search(
+        r"(?i)hash sum mismatch|no_pubkey|badsig|expkeysig|unauthenticated|not signed|signature verification failed|signatures? could not be verified",
+        text)
+    recognized_errors = [
+        re.fullmatch(r"(?i)E:\\s*Unable to locate package\\s+[A-Za-z0-9][A-Za-z0-9+.-]{{0,63}}", line)
+        or re.fullmatch(r"(?i)E:\\s*Package '[A-Za-z0-9][A-Za-z0-9+.-]{{0,63}}' has no installation candidate", line)
+        or re.fullmatch(r"(?i)E:\\s*Failed to fetch https?://\\S+ 404 Not Found(?: \\[IP: [A-Fa-f0-9:.]+ \\d+\\])?", line)
+        for line in errors]
+    cache_miss = (code == 100 and not fatal_trust_error and bool(errors) and all(recognized_errors)
+        and any(re.search(r"(?i)Unable to locate package|has no installation candidate", line) for line in errors))
+    stale_archive = (code == 100 and not fatal_trust_error and bool(errors) and all(recognized_errors)
+        and any(re.search(r"(?i)Failed to fetch .* 404 Not Found", line) for line in errors))
+    if cache_miss or stale_archive:
+        say("CNB_APT_CACHED_METADATA=package_resolution_miss" if cache_miss
+            else "CNB_APT_CACHED_METADATA=archive_not_found")
+        return None, True
+    say("CNB_APT_RESULT=stage:cached_install exit=" + str(code))
+    return code, False
 def main():
     command_deadline = time.monotonic() + max(0.0, OUTER_TIMEOUT)
     apt_deadline = command_deadline - 3.0
@@ -960,6 +1059,25 @@ def main():
         say("CNB_APT_RESULT=stage:update exit=124")
         best_effort_diagnostics(command_deadline)
         return 124
+    installed, check_code = prerequisites_already_installed(apt_deadline)
+    if installed:
+        say("CNB_APT_RESULT=success")
+        return 0
+    if check_code is not None:
+        say("CNB_APT_RESULT=stage:prerequisite_check exit=" + str(check_code))
+        best_effort_diagnostics(command_deadline)
+        return check_code
+    cached, _ = cached_candidates_available(apt_deadline)
+    if cached:
+        cached_code, fallback = install_from_cached_metadata(apt_deadline)
+        if not fallback:
+            if cached_code == 0:
+                say("CNB_APT_RESULT=success")
+            else:
+                best_effort_diagnostics(command_deadline)
+            return cached_code
+    else:
+        say("CNB_APT_CACHED_METADATA=missing-or-unverified")
     update_args = [*UPDATE_OPTIONS, "update"]
     code, output = run_stage("update", update_args, apt_deadline)
     try:
@@ -978,6 +1096,11 @@ def main():
         pass
     if code != 0:
         say("CNB_APT_RESULT=stage:install exit=" + str(code))
+        best_effort_diagnostics(command_deadline)
+        return code
+    code = verify_installed_after_install(apt_deadline)
+    if code != 0:
+        say("CNB_APT_RESULT=stage:post_install_verification exit=" + str(code))
         best_effort_diagnostics(command_deadline)
         return code
     say("CNB_APT_RESULT=success")

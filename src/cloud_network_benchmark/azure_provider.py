@@ -1291,7 +1291,8 @@ def _command(runner: CommandRunner, options: AzureRuntimeOptions, root: Path, ar
                 and _is_exact_missing_attempt_resource_group(result,account_parts["group"]))))
     exact_resource_absence = (expected_missing_resource_id is not None
             and expected_missing_resource_url is not None
-            and action in {"azure_auxiliary_watcher_absence", "azure_auxiliary_group_only_leaf_absence"}
+            and action in {"azure_auxiliary_watcher_absence", "azure_auxiliary_group_only_leaf_absence",
+                "azure_owned_expiry_role_definition_absence"}
         and argv[:2] == ["az", "rest"] and method_values == ["GET"]
         and url_values == [expected_missing_resource_url] and output_values == ["json"]
         and subscription_values == [options.subscription_id]
@@ -1352,6 +1353,210 @@ def _role_assignments_at_scope(runner: CommandRunner, options: AzureRuntimeOptio
         if item["scope"].rstrip("/").lower() != scope.rstrip("/").lower():
             raise RuntimeError("role assignment inventory contains an inherited or foreign scope")
     return result, assignments
+
+
+def _remaining_cleanup_budget_seconds(options: AzureRuntimeOptions, clock: Callable[[], float]) -> float:
+    """Read the existing cleanup caps before waiting between two absence observations."""
+    deadline = min(options.cap_deadline_monotonic,
+        options.workflow_stage_deadline_monotonic
+        if options.workflow_stage_deadline_monotonic is not None else options.cap_deadline_monotonic)
+    remaining = deadline - clock()
+    if options.bounded_recovery_deadline_utc is not None:
+        remaining = min(remaining, (options.bounded_recovery_deadline_utc
+            - _utc_from_clock(clock)().astimezone(UTC)).total_seconds())
+    timer_key = timer_utc_key = None
+    if options.cleanup_timing_active and options.cleanup_timing_phase == "routine":
+        timer_key, timer_utc_key = "routine_deadline_monotonic", "routine_deadline_utc"
+    elif options.cleanup_timing_active and options.cleanup_timing_phase == "absence":
+        timer_key, timer_utc_key = "fresh_absence_deadline_monotonic", "fresh_absence_deadline_utc"
+    if timer_key is not None:
+        try:
+            timing = json.loads(options.cleanup_timing_path.read_text(encoding="utf-8"))
+            monotonic_deadline = timing.get(timer_key)
+            utc_deadline = timing.get(timer_utc_key)
+            if not isinstance(monotonic_deadline, (int, float)) or not isinstance(utc_deadline, str):
+                return 0.0
+            remaining = min(remaining, float(monotonic_deadline) - clock(),
+                (datetime.fromisoformat(utc_deadline)
+                    - _utc_from_clock(clock)().astimezone(UTC)).total_seconds())
+        except (OSError, ValueError, TypeError):
+            return 0.0
+    return remaining
+
+
+def _delete_owned_expiry_roles_before_terraform(runner: CommandRunner, options: AzureRuntimeOptions,
+        root: Path, deployment: ProviderDeploymentInput, state: dict[str, Any], clock: Callable[[], float],
+        actions: list[dict[str, Any]]) -> None:
+    """Remove only the exact expiry role binding/definition after pair resources are gone.
+
+    Terraform state is intentionally retained. The following Terraform destroy refreshes these
+    exact 404s out of state instead of asking AzureRM to poll a role-definition deletion.
+    """
+    expiry = state.get("expiry", {})
+    assignment_id = expiry.get("role_assignment_id")
+    definition_id = expiry.get("role_definition_id")
+    principal_id = expiry.get("principal_id")
+    group = f"/subscriptions/{options.subscription_id}/resourceGroups/{_slug(deployment)}"
+    expected_assignment = group + "/providers/Microsoft.Authorization/roleAssignments/"
+    expected_definition = (f"/subscriptions/{options.subscription_id}"
+        "/providers/Microsoft.Authorization/roleDefinitions/")
+    if not all(isinstance(value, str) and value.strip() for value in
+            (assignment_id, definition_id, principal_id)):
+        raise RuntimeError("exact expiry role identities are incomplete; refusing direct cleanup")
+    if (not assignment_id.lower().startswith(expected_assignment.lower())
+            or not _is_uuid_segment(assignment_id[len(expected_assignment):])
+            or not definition_id.lower().startswith(expected_definition.lower())
+            or not _is_uuid_segment(definition_id[len(expected_definition):])
+            or not _is_uuid_segment(principal_id)):
+        raise RuntimeError("exact expiry role identities are outside the owned subscription/group")
+    role_guid = definition_id[len(expected_definition):]
+    scoped_definition_id = group + "/providers/Microsoft.Authorization/roleDefinitions/" + role_guid
+    scoped_role_url = f"https://management.azure.com{scoped_definition_id}?api-version=2022-04-01"
+
+    _, assignments = _role_assignments_at_scope(runner, options, root, group,
+        "expiry_pre_destroy_role_assignment_inventory", clock)
+    if len(assignments) > 1:
+        raise RuntimeError("expiry role assignment inventory contains an unexpected direct assignment")
+    if assignments:
+        assignment = assignments[0]
+        if (assignment["id"].lower() != assignment_id.lower()
+                or assignment["principalId"].lower() != principal_id.lower()
+                or assignment["scope"].rstrip("/").lower() != group.lower()
+                or assignment["roleDefinitionId"].lower() != definition_id.lower()):
+            raise RuntimeError("expiry role assignment inventory differs from the exact registered identity")
+
+    role_name = _slug(deployment) + "-deallocate-only"
+    role_inventory = _command(runner, options, root,
+        ["az", "role", "definition", "list", "--name", role_name, "--output", "json"],
+        "expiry_pre_destroy_role_definition_inventory", clock)
+    if role_inventory.stderr.strip() or not role_inventory.stdout.strip():
+        raise RuntimeError("expiry role definition inventory is blank or incomplete")
+    try:
+        definitions = json.loads(role_inventory.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("expiry role definition inventory is malformed") from exc
+    if not isinstance(definitions, list) or len(definitions) > 1:
+        raise RuntimeError("expiry role definition inventory is ambiguous")
+    role_url = f"https://management.azure.com{definition_id}?api-version=2022-04-01"
+    if definitions:
+        role = definitions[0]
+        nested_properties = isinstance(role.get("properties"), dict) if isinstance(role, dict) else False
+        role_properties = role.get("properties") if nested_properties else role
+        permissions = role_properties.get("permissions") if isinstance(role_properties, dict) else None
+        listed_role_type = (role.get("roleType") if isinstance(role, dict) else None)
+        if listed_role_type is None and isinstance(role_properties, dict):
+            listed_role_type = role_properties.get("roleType")
+        nested_type = role_properties.get("type") if nested_properties and isinstance(role_properties, dict) else None
+        resource_type = role.get("type") if isinstance(role, dict) else None
+        if (not isinstance(role, dict) or not isinstance(role_properties, dict)
+                or not isinstance(role.get("id"), str) or role.get("id", "").lower() != definition_id.lower()
+                or role_properties.get("roleName") != role_name
+                or listed_role_type not in (None, "CustomRole")
+                or (nested_properties and nested_type != "CustomRole")
+                or resource_type not in (None, "Microsoft.Authorization/roleDefinitions")
+                or [str(item).rstrip("/").lower() for item in role_properties.get("assignableScopes", [])]
+                    != [group.lower()]
+                or not isinstance(permissions, list) or len(permissions) != 1
+                or sorted(permissions[0].get("actions", [])) != sorted(ROLE_ACTIONS)
+                or permissions[0].get("notActions", []) or permissions[0].get("dataActions", [])
+                or permissions[0].get("notDataActions", [])):
+            raise RuntimeError("expiry role definition inventory differs from the exact deallocate-only role")
+        readback = _command(runner, options, root, _azure_rest("GET", scoped_role_url),
+            "expiry_pre_delete_role_definition_readback", clock)
+        try:
+            actual = json.loads(readback.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("exact expiry role definition readback is malformed") from exc
+        actual_properties = actual.get("properties") if isinstance(actual, dict) else None
+        actual_permissions = actual_properties.get("permissions") if isinstance(actual_properties, dict) else None
+        actual_scopes = actual_properties.get("assignableScopes") if isinstance(actual_properties, dict) else None
+        if (not isinstance(actual, dict) or not isinstance(actual_properties, dict)
+                or not isinstance(actual.get("id"), str) or actual.get("id", "").lower() != definition_id.lower()
+                or actual_properties.get("roleName") != role_name
+                or actual_properties.get("type") != "CustomRole"
+                or not isinstance(actual_scopes, list)
+                or [str(item).rstrip("/").lower() for item in actual_scopes] != [group.lower()]
+                or not isinstance(actual_permissions, list) or len(actual_permissions) != 1
+                or sorted(actual_permissions[0].get("actions", [])) != sorted(ROLE_ACTIONS)
+                or actual_permissions[0].get("notActions", []) or actual_permissions[0].get("dataActions", [])
+                or actual_permissions[0].get("notDataActions", [])):
+            raise RuntimeError("exact expiry role definition readback differs from its registered permissions")
+        actions.append(_safe_cleanup_action(options, readback))
+    else:
+        # A prior exact cleanup may already have removed the role; the exact GET is still
+        # required because a name-filtered list alone is not a resource-identity proof.
+        absence = _command(runner, options, root, _azure_rest("GET", scoped_role_url),
+            "azure_owned_expiry_role_definition_absence", clock,
+            expected_missing_resource_id=definition_id, expected_missing_resource_url=scoped_role_url)
+        actions.append(_safe_cleanup_action(options, absence))
+        if absence.outcome != "failed" or not _is_exact_resource_404(absence, definition_id):
+            raise RuntimeError("missing role definition inventory lacks exact typed absence proof")
+    if assignments:
+        deleted = _command(runner, options, root,
+            ["az", "role", "assignment", "delete", "--ids", assignment_id],
+            "expiry_owned_role_assignment_delete", clock)
+        actions.append(_safe_cleanup_action(options, deleted))
+        for observation in range(20):
+            _, remaining_assignments = _role_assignments_at_scope(runner, options, root, group,
+                "expiry_post_delete_role_assignment_inventory" if observation == 0 else
+                    f"expiry_post_delete_role_assignment_inventory_retry_{observation + 1}", clock)
+            if not remaining_assignments:
+                break
+            if (len(remaining_assignments) != 1
+                    or remaining_assignments[0]["id"].lower() != assignment_id.lower()
+                    or remaining_assignments[0]["principalId"].lower() != principal_id.lower()
+                    or remaining_assignments[0]["scope"].rstrip("/").lower() != group.lower()
+                    or remaining_assignments[0]["roleDefinitionId"].lower() != definition_id.lower()):
+                raise RuntimeError("post-delete assignment inventory contains a foreign or changed row")
+            if observation == 19:
+                raise RuntimeError("exact role assignment remained after bounded read-only convergence checks")
+            remaining_budget = _remaining_cleanup_budget_seconds(options, clock)
+            if remaining_budget <= 0:
+                raise TimeoutError("original reservation deadline elapsed during role assignment absence proof")
+            time.sleep(min(10.0, max(0.0, remaining_budget - 0.001)))
+    if definitions:
+        deleted = _command(runner, options, root, _azure_rest("DELETE", scoped_role_url),
+            "expiry_owned_role_definition_delete", clock)
+        actions.append(_safe_cleanup_action(options, deleted))
+        for observation in range(20):
+            all_absent = True
+            for read_url in (role_url, scoped_role_url):
+                readback = _command(runner, options, root, _azure_rest("GET", read_url),
+                    "azure_owned_expiry_role_definition_absence", clock,
+                    expected_missing_resource_id=definition_id, expected_missing_resource_url=read_url)
+                actions.append(_safe_cleanup_action(options, readback))
+                if readback.outcome == "failed":
+                    if not _is_exact_resource_404(readback, definition_id):
+                        raise RuntimeError("expiry role absence read returned an unbound or unknown 404")
+                    continue
+                try:
+                    actual = json.loads(readback.stdout)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError("role definition remained with malformed scoped readback") from exc
+                properties = actual.get("properties") if isinstance(actual, dict) else None
+                if not isinstance(properties, dict):
+                    raise RuntimeError("role definition remained with malformed scoped properties")
+                actual_permissions = properties.get("permissions")
+                actual_scopes = properties.get("assignableScopes")
+                if (not isinstance(actual, dict) or not isinstance(actual.get("id"), str)
+                        or actual.get("id", "").lower() != definition_id.lower()
+                        or properties.get("roleName") != role_name or properties.get("type") != "CustomRole"
+                        or not isinstance(actual_scopes, list)
+                        or [str(item).rstrip("/").lower() for item in actual_scopes] != [group.lower()]
+                        or not isinstance(actual_permissions, list) or len(actual_permissions) != 1
+                        or sorted(actual_permissions[0].get("actions", [])) != sorted(ROLE_ACTIONS)
+                        or actual_permissions[0].get("notActions", []) or actual_permissions[0].get("dataActions", [])
+                        or actual_permissions[0].get("notDataActions", [])):
+                    raise RuntimeError("post-delete role readback is not the exact owned custom role")
+                all_absent = False
+            if all_absent:
+                break
+            if observation == 19:
+                raise RuntimeError("exact custom role remained after bounded dual-scope absence checks")
+            remaining_budget = _remaining_cleanup_budget_seconds(options, clock)
+            if remaining_budget <= 0:
+                raise TimeoutError("original reservation deadline elapsed during role definition absence proof")
+            time.sleep(min(10.0, max(0.0, remaining_budget - 0.001)))
 
 
 def _prove_vm_absent(runner: CommandRunner, options: AzureRuntimeOptions, root: Path,
@@ -2060,12 +2265,43 @@ def _finish_shared_watcher_group(spec: dict[str, Any], options: AzureRuntimeOpti
         cohort.wait_complete(deadline_monotonic=peer_deadline,
             bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic, clock=clock)
         return
-    authorization_payload(spec, utc_now().astimezone(UTC))
-    grouped, ev = _read_arm_collection(runner, options, root,
-        f"{group_id}/resources?api-version=2021-04-01", "azure_auxiliary_group_final_inventory", clock, ("id", "type"))
-    actions.extend(ev)
-    if grouped:
-        raise RuntimeError("NetworkWatcherRG is not empty after exact watcher absence")
+    operation_started = float(clock())
+    operation_started_utc = utc_now().astimezone(UTC)
+    authorization = authorization_payload(spec, operation_started_utc)
+    card_end = datetime.fromisoformat(authorization["not_after_utc"].replace("Z", "+00:00")).astimezone(UTC)
+    card_deadline = operation_started + (card_end - operation_started_utc).total_seconds()
+    if bounded_recovery_deadline_monotonic is None:
+        # Ordinary cleanup is bounded by both original owners and the original
+        # cohort deadlines.
+        deadlines = [float(peer_deadline), float(cohort.earliest_deadline()), card_deadline]
+    else:
+        # Late recovery may proceed only under its already-persisted cap. The
+        # original owner/cohort deadlines remain historical evidence; treating
+        # them as active caps here would make every authorized late recovery
+        # fail immediately. _bind_azure_cleanup_cohort_deadline has already
+        # pinned the persisted minimum and clipped the stage deadline.
+        deadlines = [float(bounded_recovery_deadline_monotonic), card_deadline]
+    if options.workflow_stage_deadline_monotonic is not None:
+        deadlines.append(float(options.workflow_stage_deadline_monotonic))
+    group_inventory_deadline = min(deadlines)
+    watcher_id = spec["watcher_id"].lower()
+    while True:
+        if float(clock()) >= group_inventory_deadline:
+            raise TimeoutError("stale NetworkWatcherRG leaf inventory exceeded the original operation cap")
+        grouped, ev = _read_arm_collection(runner, options, root,
+            f"{group_id}/resources?api-version=2021-04-01", "azure_auxiliary_group_final_inventory", clock, ("id", "type"))
+        actions.extend(ev)
+        if not grouped:
+            break
+        exact_stale_leaf = (len(grouped) == 1
+            and str(grouped[0].get("id", "")).lower() == watcher_id
+            and str(grouped[0].get("type", "")).lower() == "microsoft.network/networkwatchers")
+        if not exact_stale_leaf:
+            raise RuntimeError("NetworkWatcherRG is not empty after exact watcher absence")
+        remaining = group_inventory_deadline - float(clock())
+        if remaining <= 0:
+            raise TimeoutError("stale NetworkWatcherRG leaf inventory exceeded the original operation cap")
+        time.sleep(min(0.25, remaining))
     global_resources, ev = _read_arm_collection(runner, options, root,
         f"/subscriptions/{options.subscription_id}/resources?api-version=2021-04-01",
         "azure_auxiliary_group_final_subscription_inventory", clock, ("id", "type"))
@@ -4185,6 +4421,8 @@ def _destroy_impl(deployment: ProviderDeploymentInput, options: AzureRuntimeOpti
             for collection,key in (("jobSchedules","job_schedule_id"),("schedules","schedule"),("runbooks","runbook")):
                 child=child_info.get(key)
                 if child: _delete_owned_arm_child(runner,options,root,account,collection,str(child),clock,actions)
+        if any(prereq.get(key) for key in ("role_assignment_id", "role_definition_id", "principal_id")):
+            _delete_owned_expiry_roles_before_terraform(runner, options, root, deployment, state, clock, actions)
         _tf(root,options,runner,clock,"terraform/azure/expiry","init","-input=false",action="expiry_recovery_init")
         exp=_tf(root,options,runner,clock,"terraform/azure/expiry","destroy","-auto-approve","-input=false",f"-var-file={expiry_vars}",action="expiry_destroy")
         actions.append(_safe_cleanup_action(options,exp))

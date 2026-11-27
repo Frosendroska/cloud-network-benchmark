@@ -909,7 +909,9 @@ def test_profile_registration_requires_original_timer_before_any_provider_call(
 class ProfileCleanupRunner(CleanupRunner):
     def __init__(self,*args,fail_first_absence=False,advance_clock_on_expiry=None,unowned_watcher=False,
                  advance_clock_on_action=None,corrupt_timer_on_final=False,residual_attempt_group=False,
-                 residual_role=None,role_pages=False,capture_timing=False,missing_group_error=None,**kwargs):
+                 residual_role=None,role_pages=False,capture_timing=False,missing_group_error=None,
+                 expiry_role_override=None,vm_present=False,expiry_assignment_stale_reads=0,
+                 scoped_role_stale_reads=0,**kwargs):
         super().__init__(*args,**kwargs); self.fail_first_absence=fail_first_absence; self.failed_absence=False
         self.advance_clock_on_expiry=advance_clock_on_expiry
         self.advance_clock_on_action=advance_clock_on_action
@@ -922,8 +924,103 @@ class ProfileCleanupRunner(CleanupRunner):
         self.capture_timing=capture_timing
         self.timing_snapshot=None
         self.missing_group_error=missing_group_error
+        self.expiry_role_override=expiry_role_override
+        self.vm_present=vm_present
+        self.expiry_assignment_stale_reads=expiry_assignment_stale_reads
+        self.scoped_role_stale_reads=scoped_role_stale_reads
+        self.predelete_assignment_present=True
+        self.predelete_definition_present=True
     def run(self, request):
-        if request.action_type == "profile_absence_group":
+        if request.action_type=="vm_absence_by_id" and self.vm_present:
+            self.requests.append(request)
+            return CommandResult(action_id=request.action_id,outcome=CommandOutcome.SUCCEEDED,
+                started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=0,
+                stdout=json.dumps({"id":request.argv[request.argv.index("--ids") + 1]}),stderr="")
+        if (request.action_type in {"expiry_pre_destroy_role_assignment_inventory",
+                "expiry_post_delete_role_assignment_inventory"}
+                or request.action_type.startswith("expiry_post_delete_role_assignment_inventory_retry_")):
+            self.requests.append(request)
+            values=[]
+            stale_postdelete=(request.action_type.startswith("expiry_post_delete_role_assignment_inventory")
+                and not self.predelete_assignment_present and self.expiry_assignment_stale_reads>0)
+            if self.predelete_assignment_present or stale_postdelete:
+                values=[{"id":self.assignment_id,"principalId":"00000000-0000-0000-0000-000000000003",
+                    "scope":self.group_id,"roleDefinitionId":self.role_id}]
+                if self.expiry_role_override == "wrong-principal": values[0]["principalId"]="foreign-principal"
+                if self.expiry_role_override == "wrong-scope": values[0]["scope"]=self.group_id+"-foreign"
+                if self.expiry_role_override == "wrong-role": values[0]["roleDefinitionId"]=self.role_id+"-foreign"
+                if stale_postdelete: self.expiry_assignment_stale_reads-=1
+            return CommandResult(action_id=request.action_id,outcome=CommandOutcome.SUCCEEDED,
+                started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=0,
+                stdout=json.dumps(values),stderr="")
+        elif request.action_type == "expiry_owned_role_assignment_delete":
+            self.requests.append(request)
+            if request.argv[request.argv.index("--ids") + 1] != self.assignment_id:
+                raise AssertionError("test runner received a foreign role-assignment delete")
+            self.predelete_assignment_present=False
+            return CommandResult(action_id=request.action_id,outcome=CommandOutcome.SUCCEEDED,
+                started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=0,stdout="",stderr="")
+        elif request.action_type == "expiry_pre_destroy_role_definition_inventory":
+            self.requests.append(request)
+            values=[]
+            if self.predelete_definition_present:
+                values=[{"id":self.role_id,"name":"00000000-0000-0000-0000-000000000002",
+                    "type":"Microsoft.Authorization/roleDefinitions","roleName":_slug(self.d)+"-deallocate-only",
+                    "roleType":"CustomRole",
+                    "assignableScopes":[self.group_id],"permissions":[{"actions":list(azure_provider.ROLE_ACTIONS),
+                        "notActions":[],"dataActions":[],"notDataActions":[]}]}]
+                if self.expiry_role_override == "wrong-actions":
+                    values[0]["permissions"][0]["actions"].append("Microsoft.Authorization/*")
+                if self.expiry_role_override == "wrong-definition-id": values[0]["id"] += "-foreign"
+                if self.expiry_role_override == "wrong-role-type-list": values[0]["roleType"]="BuiltInRole"
+                if self.expiry_role_override == "wrong-resource-discriminator": values[0]["type"]="CustomRole"
+            return CommandResult(action_id=request.action_id,outcome=CommandOutcome.SUCCEEDED,
+                started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=0,
+                stdout=json.dumps(values),stderr="")
+        elif request.action_type == "expiry_pre_delete_role_definition_readback":
+            self.requests.append(request)
+            assert request.argv[request.argv.index("--url") + 1] == (
+                "https://management.azure.com"+self.group_id+
+                "/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-0000-0000-000000000002?api-version=2022-04-01")
+            payload={"id":self.role_id,"properties":{"roleName":_slug(self.d)+"-deallocate-only","type":"CustomRole",
+                "assignableScopes":[self.group_id],"permissions":[{"actions":list(azure_provider.ROLE_ACTIONS),
+                    "notActions":[],"dataActions":[],"notDataActions":[]}]}}
+            if self.expiry_role_override == "wrong-actions-readback":
+                payload["properties"]["permissions"][0]["actions"].append("Microsoft.Authorization/*")
+            if self.expiry_role_override == "wrong-role-type-readback": payload["properties"]["type"]="BuiltInRole"
+            return CommandResult(action_id=request.action_id,outcome=CommandOutcome.SUCCEEDED,
+                started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=0,
+                stdout=json.dumps(payload),stderr="")
+        elif request.action_type == "expiry_owned_role_definition_delete":
+            self.requests.append(request)
+            assert request.argv[request.argv.index("--method") + 1] == "DELETE"
+            assert request.argv[request.argv.index("--url") + 1] == (
+                "https://management.azure.com"+self.group_id+
+                "/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-0000-0000-000000000002?api-version=2022-04-01")
+            self.predelete_definition_present=False
+            return CommandResult(action_id=request.action_id,outcome=CommandOutcome.SUCCEEDED,
+                started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=0,stdout="",stderr="")
+        elif request.action_type == "azure_owned_expiry_role_definition_absence":
+            self.requests.append(request)
+            assert request.argv[request.argv.index("--method") + 1] == "GET"
+            url=request.argv[request.argv.index("--url") + 1]
+            if self.predelete_definition_present or self.expiry_role_override == "unknown-404":
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
+                    started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=1,
+                    stdout="",stderr='{"error":{"code":"ResourceNotFound"}}')
+            if url.startswith("https://management.azure.com"+self.group_id+"/") and self.scoped_role_stale_reads>0:
+                self.scoped_role_stale_reads-=1
+                payload={"id":self.role_id,"properties":{"roleName":_slug(self.d)+"-deallocate-only",
+                    "type":"CustomRole","assignableScopes":[self.group_id],"permissions":[{"actions":list(azure_provider.ROLE_ACTIONS),
+                        "notActions":[],"dataActions":[],"notDataActions":[]}]}}
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.SUCCEEDED,
+                    started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=0,
+                    stdout=json.dumps(payload),stderr="")
+            error={"error":{"code":"ResourceNotFound","target":self.role_id}}
+            return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
+                started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=1,
+                stdout="",stderr="ERROR: Not Found("+json.dumps(error,separators=(",",":"))+")")
+        elif request.action_type == "profile_absence_group":
             self.requests.append(request)
             if self.fail_first_absence and not self.failed_absence:
                 self.failed_absence=True; out="true"
@@ -1026,6 +1123,150 @@ def test_profile_public_cleanup_uses_fresh_absence_and_sticky_timing_failure(
     assert any(r.action_type=="profile_absence_role_definitions" for r in runner.requests)
     assert any(r.action_type=="profile_absence_role_definitions_page_2" for r in runner.requests)
     assert any(r.action_type=="profile_absence_automation" for r in runner.requests)
+
+
+def test_profile_cleanup_removes_exact_expiry_roles_after_pair_absence_then_refreshes_tf_state(
+        repository_root: Path, tmp_path: Path):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration)
+    runner=ProfileCleanupRunner(d,o,now)
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:1100.0,utc_now=lambda:now+timedelta(seconds=100))
+    assert result.cleanup_state=="succeeded" and not result.launch_blocked,result.failures
+    actions=[request.action_type for request in runner.requests]
+    last_vm=max(index for index,action in enumerate(actions) if action=="vm_absence_by_id")
+    assignment_delete=actions.index("expiry_owned_role_assignment_delete")
+    role_delete=actions.index("expiry_owned_role_definition_delete")
+    terraform_destroy=actions.index("expiry_destroy")
+    assert last_vm < assignment_delete < role_delete < terraform_destroy
+    assert actions.count("expiry_owned_role_assignment_delete")==1
+    assert actions.count("expiry_owned_role_definition_delete")==1
+    assert "azure_owned_expiry_role_definition_absence" in actions
+    assert not any("state" in " ".join(request.argv).lower() and "rm" in request.argv
+        for request in runner.requests)
+
+
+@pytest.mark.parametrize("override", ["wrong-principal","wrong-scope","wrong-role","wrong-actions",
+    "wrong-role-type-list","wrong-role-type-readback","wrong-resource-discriminator","unknown-404"])
+def test_profile_cleanup_expiry_role_recovery_fails_closed_on_identity_or_absence_mismatch(
+        repository_root: Path,tmp_path: Path,override):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration)
+    runner=ProfileCleanupRunner(d,o,now,expiry_role_override=override)
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:1100.0,utc_now=lambda:now+timedelta(seconds=100))
+    assert result.cleanup_state=="failed" and result.launch_blocked
+    actions=[request.action_type for request in runner.requests]
+    assert "expiry_destroy" not in actions
+    if override == "unknown-404":
+        assert "expiry_owned_role_definition_delete" in actions
+    else:
+        assert "expiry_owned_role_definition_delete" not in actions
+    if override in {"wrong-principal","wrong-scope","wrong-role","wrong-actions",
+            "wrong-role-type-list","wrong-role-type-readback","wrong-resource-discriminator"}:
+        assert "expiry_owned_role_assignment_delete" not in actions
+
+
+def test_profile_cleanup_never_removes_expiry_roles_when_pair_inventory_has_residuals(
+        repository_root: Path,tmp_path: Path):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration)
+    runner=ProfileCleanupRunner(d,o,now,residual=True)
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:1100.0,utc_now=lambda:now+timedelta(seconds=100))
+    assert result.cleanup_state=="failed" and result.launch_blocked
+    assert not any(request.action_type.startswith("expiry_owned_role_") for request in runner.requests)
+
+
+def test_profile_cleanup_never_removes_expiry_roles_while_vm_is_present(
+        repository_root: Path,tmp_path: Path):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration)
+    runner=ProfileCleanupRunner(d,o,now,vm_present=True)
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:1100.0,utc_now=lambda:now+timedelta(seconds=100))
+    assert result.cleanup_state=="failed" and result.launch_blocked
+    actions=[request.action_type for request in runner.requests]
+    assert actions.count("vm_absence_by_id")==1
+    assert not any(action.startswith("expiry_owned_role_") for action in actions)
+
+
+def test_profile_cleanup_waits_for_exact_assignment_and_both_role_definition_reads_to_converge(
+        repository_root: Path,tmp_path: Path,monkeypatch):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration)
+    monkeypatch.setattr(azure_provider.time,"sleep",lambda _seconds: None)
+    runner=ProfileCleanupRunner(d,o,now,expiry_assignment_stale_reads=1,scoped_role_stale_reads=1)
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:1100.0,utc_now=lambda:now+timedelta(seconds=100))
+    assert result.cleanup_state=="succeeded" and not result.launch_blocked,result.failures
+    actions=[request.action_type for request in runner.requests]
+    assignment_delete=actions.index("expiry_owned_role_assignment_delete")
+    assignment_retry=actions.index("expiry_post_delete_role_assignment_inventory_retry_2")
+    role_delete=actions.index("expiry_owned_role_definition_delete")
+    absence_indexes=[index for index,action in enumerate(actions)
+        if action=="azure_owned_expiry_role_definition_absence"]
+    terraform_destroy=actions.index("expiry_destroy")
+    assert assignment_delete < assignment_retry < role_delete < absence_indexes[0]
+    assert len(absence_indexes)==4
+    assert absence_indexes[-1] < terraform_destroy
+    absence_urls=[runner.requests[index].argv[runner.requests[index].argv.index("--url") + 1]
+        for index in absence_indexes]
+    assert absence_urls[0] != absence_urls[1]
+    assert absence_urls[2:] == absence_urls[:2]
+
+
+def test_profile_cleanup_absence_polling_stops_at_original_deadline(
+        repository_root: Path,tmp_path: Path,monkeypatch):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration)
+    clock_state={"mono":1100.0}
+    runner=ProfileCleanupRunner(d,o,now,expiry_assignment_stale_reads=5)
+    monkeypatch.setattr(azure_provider.time,"sleep",
+        lambda _seconds: clock_state.update(mono=float(o.cap_deadline_monotonic)+1.0))
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:clock_state["mono"],
+        utc_now=lambda:now+timedelta(seconds=clock_state["mono"]-1000.0))
+    assert result.cleanup_state=="failed" and result.launch_blocked
+    actions=[request.action_type for request in runner.requests]
+    assert actions.count("expiry_owned_role_assignment_delete")==1
+    assert "expiry_owned_role_definition_delete" not in actions
+    assert "expiry_destroy" not in actions
+
+
+def test_profile_cleanup_original_deadline_prevents_role_recovery_commands(
+        repository_root: Path,tmp_path: Path):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration)
+    clock_state={"mono":1100.0}
+    absence_count={"value":0}
+    def advance_after_vm_absence(action):
+        if action=="vm_absence_by_id":
+            absence_count["value"]+=1
+            if absence_count["value"]==2:
+                clock_state["mono"]=float(o.cap_deadline_monotonic)+1.0
+        return 0.0
+    runner=ProfileCleanupRunner(d,o,now,advance_clock_on_action=advance_after_vm_absence)
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:clock_state["mono"],
+        utc_now=lambda:now+timedelta(seconds=clock_state["mono"]-1000.0))
+    assert result.cleanup_state=="failed" and result.launch_blocked
+    assert not any(request.action_type.startswith("expiry_owned_role_") for request in runner.requests)
+    assert "expiry_destroy" not in [request.action_type for request in runner.requests]
 
 
 @pytest.mark.parametrize("cohort_profile", ["normal_pair", "calibration_self"])
@@ -1687,8 +1928,12 @@ def _provider_cleanup_baseline(deployment, subscription, *, profile="all_cloud_a
     return baseline
 
 
+@pytest.mark.parametrize("final_inventory_mode", [
+    "stale_exact_leaf_once", "foreign_child", "wrong_type_leaf", "incomplete_inventory", "deadline_exhausted",
+    "late_stale_exact_leaf_once", "expired_recovery_deadline", "expired_approval_card",
+])
 def test_authorized_shared_watcher_cleanup_deletes_one_leaf_then_one_empty_group(
-        repository_root: Path, tmp_path: Path, monkeypatch):
+        repository_root: Path, tmp_path: Path, monkeypatch, final_inventory_mode):
     from cloud_network_benchmark.azure_auxiliary_cleanup import AuxiliaryCleanupCohort, canonical
 
     now = datetime(2026, 11, 25, 12, 1, tzinfo=timezone.utc)
@@ -1767,6 +2012,14 @@ def test_authorized_shared_watcher_cleanup_deletes_one_leaf_then_one_empty_group
             return result()
 
     runner = Runner()
+    final_inventory_reads = [0]
+    clock_value = [1100.0]
+    def clock():
+        return clock_value[0]
+    def sleep(seconds):
+        clock_value[0] = 1500.0 if final_inventory_mode == "deadline_exhausted" else clock_value[0] + seconds
+    monkeypatch.setattr(azure_provider.time, "sleep", sleep)
+
     def inventory(_runner, _options, _root, endpoint, action, _clock, _fields):
         if action in {"azure_auxiliary_inventory_resources", "azure_auxiliary_preleaf_resources"}:
             rows = [{"id": watcher_id, "type": "Microsoft.Network/networkWatchers"}]
@@ -1778,7 +2031,18 @@ def test_authorized_shared_watcher_cleanup_deletes_one_leaf_then_one_empty_group
                 name in action for name in ("flowLogs", "packetCaptures", "connectionMonitors")):
             rows = []
         elif action == "azure_auxiliary_group_final_inventory":
-            rows = []
+            final_inventory_reads[0] += 1
+            if final_inventory_mode == "incomplete_inventory":
+                raise RuntimeError("azure_auxiliary_group_final_inventory returned an incomplete collection")
+            if final_inventory_mode in {"stale_exact_leaf_once", "deadline_exhausted", "late_stale_exact_leaf_once"}:
+                rows = [{"id": watcher_id, "type": "Microsoft.Network/networkWatchers"}]
+                if final_inventory_mode in {"stale_exact_leaf_once", "late_stale_exact_leaf_once"} and final_inventory_reads[0] > 1:
+                    rows = []
+            elif final_inventory_mode == "foreign_child":
+                rows = [{"id": group_id + "/providers/Microsoft.Network/networkWatchers/foreign",
+                    "type": "Microsoft.Network/networkWatchers"}]
+            else:
+                rows = [{"id": watcher_id, "type": "Microsoft.Compute/virtualMachines"}]
         else:
             rows = []
         return rows, []
@@ -1795,12 +2059,52 @@ def test_authorized_shared_watcher_cleanup_deletes_one_leaf_then_one_empty_group
             lambda: 1100.0, lambda: now, state, actions)
     assert runner.watcher_deleted and not runner.group_deleted
     monkeypatch.setattr(azure_provider, "_finish_shared_watcher_group", finish_group)
-    azure_provider._cleanup_shared_network_watcher(d, options, runner, tmp_path,
-        lambda: 1100.0, lambda: now, state, actions)
-    assert runner.watcher_deleted and runner.group_deleted
+    if final_inventory_mode in {"stale_exact_leaf_once", "late_stale_exact_leaf_once"}:
+        late = final_inventory_mode == "late_stale_exact_leaf_once"
+        if late:
+            # The original owner/cohort deadlines have elapsed. Continue only
+            # under the already-authorized bounded recovery and stage caps.
+            clock_value[0] = 1600.0
+            options = options.model_copy(update={"workflow_stage_deadline_monotonic": 1900.0})
+        azure_provider._cleanup_shared_network_watcher(d, options, runner, tmp_path,
+            clock, lambda: now, state, actions,
+            **({"bounded_recovery_deadline_monotonic": 1800.0} if late else {}))
+        assert runner.watcher_deleted and runner.group_deleted
+        assert final_inventory_reads[0] == 2
+    elif final_inventory_mode in {"expired_recovery_deadline", "expired_approval_card"}:
+        clock_value[0] = 1600.0
+        options = options.model_copy(update={"workflow_stage_deadline_monotonic": 1900.0})
+        if final_inventory_mode == "expired_recovery_deadline":
+            call = lambda: azure_provider._cleanup_shared_network_watcher(d, options, runner, tmp_path,
+                clock, lambda: now, state, actions, bounded_recovery_deadline_monotonic=1599.0)
+            expected = "bounded Azure auxiliary recovery deadline"
+            with pytest.raises(TimeoutError, match=expected):
+                call()
+        else:
+            expired = now + timedelta(days=1)
+            with pytest.raises(PermissionError, match="authorization is outside its finite validity window"):
+                azure_provider._cleanup_shared_network_watcher(d, options, runner, tmp_path,
+                    clock, lambda: expired, state, actions,
+                    bounded_recovery_deadline_monotonic=1800.0)
+        assert not runner.group_deleted
+        assert final_inventory_reads[0] == 0
+    else:
+        expected_error = ("incomplete collection" if final_inventory_mode == "incomplete_inventory"
+            else "original operation cap" if final_inventory_mode == "deadline_exhausted"
+            else "not empty after exact watcher absence")
+        with pytest.raises((RuntimeError, TimeoutError), match=expected_error):
+            azure_provider._cleanup_shared_network_watcher(d, options, runner, tmp_path,
+                clock, lambda: now, state, actions)
+        assert runner.watcher_deleted and not runner.group_deleted
+        assert final_inventory_reads[0] == 1
+        saved_claim = cohort.snapshot()["claim"]
+        assert saved_claim["state"] == "group_claimed"
+        assert [row["action"] for row in cohort.snapshot()["outcomes"]] == ["leaf_delete"]
     assert [r.action_type for r in runner.calls].count("azure_auxiliary_watcher_delete") == 1
-    assert [r.action_type for r in runner.calls].count("azure_auxiliary_group_delete") == 1
-    assert cohort.snapshot()["claim"]["state"] == "complete"
+    assert [r.action_type for r in runner.calls].count("azure_auxiliary_group_delete") == (
+        1 if final_inventory_mode in {"stale_exact_leaf_once", "late_stale_exact_leaf_once"} else 0)
+    if final_inventory_mode in {"stale_exact_leaf_once", "late_stale_exact_leaf_once"}:
+        assert cohort.snapshot()["claim"]["state"] == "complete"
 
 
 @pytest.mark.parametrize("profile", ["normal_pair", "calibration_self"])
