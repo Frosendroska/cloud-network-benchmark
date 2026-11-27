@@ -602,8 +602,12 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                     item.closures[role] = stop_remote_diagnostics(item.connection, process,
                         runner=runner, deadline=item.deadline, clock=clock.monotonic)
             if item.listener_closure is None or not item.listener_closure.closed or item.listener_closure.failures:
+                prepared_bootstrap = (item.prepared.evidence.get("bootstrap")
+                    if item.prepared is not None and isinstance(item.prepared.evidence, Mapping) else None)
                 item.listener_closure = stop_vm_b_listeners(item.connection, runner=runner,
-                    deadline=item.deadline, clock=clock.monotonic)
+                    deadline=item.deadline,
+                    expected_listeners=getattr(prepared_bootstrap, "listeners", ()),
+                    clock=clock.monotonic)
             closures = item.closures or {}
             measurement_closed_at = (item.guest.outcome.guest_finished_at if item.guest and item.guest.outcome
                 else item.f03_process_absent_at)

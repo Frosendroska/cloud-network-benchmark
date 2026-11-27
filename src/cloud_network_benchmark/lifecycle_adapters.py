@@ -737,12 +737,16 @@ def stop_remote_diagnostics(connection: Any, process: RemoteDiagnosticsProcess, 
 
 
 def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
+        expected_listeners: Any = (),
         clock: Callable[[], float] = __import__("time").monotonic) -> RemoteListenerClosure:
     """Stop only this deployment's two F02 B-side systemd listeners and verify exit.
 
     systemd owns these listeners; stopping the selected unit waits for its
     process and append-log descriptors to close. No broad process-name kill is
-    used. Guest terminal timestamps and MainPID/ActiveState must agree.
+    used. If systemd unloads or marks the exact unit failed, closure additionally
+    requires post-stop absence of the saved F02 PID/boot/start identity. When
+    systemd omits its timestamp for an unloaded unit, the authenticated stop
+    command completion is retained as the closure upper bound.
     """
     from .access import _action, _execute, _request
     from .contracts.common import CommandOutcome
@@ -751,6 +755,35 @@ def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
     actions = []
     observations: dict[str, dict[str, str]] = {}
     failures = []
+    expected_by_tool = {}
+    for saved in expected_listeners:
+        tool = getattr(saved, "tool", None)
+        if tool in {"sockperf", "iperf3"} and tool not in expected_by_tool:
+            expected_by_tool[tool] = saved
+    absence_script = (
+        "import json,pathlib,sys\n"
+        "pid=int(sys.argv[1]); expected_boot=sys.argv[2]; expected_start=int(sys.argv[3]); expected_binary=sys.argv[4]; cgroup_rel=sys.argv[5]\n"
+        "boot=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()\n"
+        "if boot != expected_boot:\n"
+        " print(json.dumps({'state':'boot_mismatch','boot_id':boot,'pid':pid,'start_ticks':None,'binary_path':expected_binary,'cgroup_state':'unknown'},sort_keys=True)); sys.exit(0)\n"
+        "try:\n"
+        " raw=pathlib.Path('/proc/%d/stat' % pid).read_text(); fields=raw[raw.rfind(')')+2:].split(); start=int(fields[19])\n"
+        "except FileNotFoundError:\n"
+        " start=None\n"
+        "except Exception:\n"
+        " sys.exit(2)\n"
+        "state='absent' if start is None else ('present' if start == expected_start else 'pid_reused')\n"
+        "cg=pathlib.Path('/sys/fs/cgroup') / cgroup_rel.lstrip('/')\n"
+        "try:\n"
+        " populated=any(p.read_text().strip() for p in cg.rglob('cgroup.procs')) if cg.exists() else False\n"
+        "except Exception:\n"
+        " sys.exit(3)\n"
+        "cg_state='populated' if populated else ('empty' if cg.exists() else 'absent')\n"
+        "print(json.dumps({'state':state,'boot_id':boot,'pid':pid,'start_ticks':start,'binary_path':expected_binary,'cgroup_state':cg_state},sort_keys=True))\n"
+    )
+    import base64
+    encoded_absence_script = base64.b64encode(absence_script.encode("utf-8")).decode("ascii")
+    absence_command = "exec(__import__('base64').b64decode(%r))" % encoded_absence_script
     for tool in ("sockperf", "iperf3"):
         unit = f"cnb-{connection.deployment_id}-{tool}"
         remaining = deadline.remaining(clock, cleanup=True)
@@ -770,7 +803,7 @@ def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
             continue
         inspect = _request(f"f09-listener-exit-{connection.deployment_id}-{tool}", vm,
             ["systemctl", "show", unit,
-             "--property=LoadState,ActiveState,MainPID,InactiveEnterTimestamp"],
+             "--property=LoadState,ActiveState,MainPID,InactiveEnterTimestamp,ControlGroup"],
             min(connection.timeouts.server_seconds, remaining))
         inspected = _execute(runner, inspect)
         actions.append(_action(inspect.action_id, inspect.action_type, vm, inspect, inspected))
@@ -779,20 +812,106 @@ def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
             continue
         fields = dict(line.split("=", 1) for line in inspected.stdout.splitlines() if "=" in line)
         observations[tool] = fields
-        if (fields.get("LoadState") != "loaded" or fields.get("ActiveState") != "inactive"
-                or fields.get("MainPID") != "0"):
-            failures.append(f"{tool} listener is not observed inactive with MainPID=0")
+        load_state, active_state, main_pid = (fields.get("LoadState"),
+            fields.get("ActiveState"), fields.get("MainPID"))
+        terminal_shape = main_pid == "0" and (
+            (load_state == "loaded" and active_state in {"inactive", "failed"})
+            or (load_state == "not-found" and active_state == "inactive"))
+        if not terminal_shape:
+            failures.append(f"{tool} listener is not observed terminal with MainPID=0")
             continue
-        raw_time = fields.get("InactiveEnterTimestamp", "")
+        raw_time = fields.get("InactiveEnterTimestamp", "").strip()
+        observed = None
+        if raw_time:
+            try:
+                observed = datetime.strptime(raw_time, "%a %Y-%m-%d %H:%M:%S %Z")
+                if raw_time.endswith(" UTC"):
+                    observed = observed.replace(tzinfo=timezone.utc)
+                if observed.tzinfo is None or observed.utcoffset() is None:
+                    raise ValueError("systemd terminal timestamp is not timezone-aware")
+                observed = observed.astimezone(timezone.utc)
+            except ValueError:
+                failures.append(f"{tool} listener terminal timestamp is malformed")
+                continue
+        elif not (load_state == "not-found" and active_state == "inactive"):
+            failures.append(f"{tool} listener terminal timestamp is unavailable")
+            continue
+
+        # Keep the legacy loaded/inactive/timestamp proof unchanged. Other
+        # terminal states need the original typed F02 process identity.
+        if load_state == "loaded" and active_state == "inactive" and observed is not None:
+            observations[tool]["closed_at_utc"] = observed.isoformat()
+            observations[tool]["closure_timestamp_basis"] = "systemd_inactive_enter_timestamp"
+            continue
+        if result.outcome != CommandOutcome.SUCCEEDED:
+            continue
+        saved = expected_by_tool.get(tool)
+        saved_identity_ok = (saved is not None and getattr(saved, "role", None) == "vm_b"
+            and getattr(saved, "state", None) == "active" and getattr(saved, "unit", None) == unit
+            and getattr(saved, "binary_path", None) == f"/var/lib/cnb/install/bin/{tool}"
+            and type(getattr(saved, "pid", None)) is int and saved.pid > 1
+            and isinstance(getattr(saved, "boot_id", None), str)
+            and re.fullmatch(r"[a-f0-9-]{36}", saved.boot_id) is not None
+            and type(getattr(saved, "start_ticks", None)) is int and saved.start_ticks > 0)
+        if not saved_identity_ok:
+            failures.append(f"{tool} listener saved process identity is unavailable or mismatched")
+            continue
+        cgroup = fields.get("ControlGroup", "").strip() or f"/system.slice/{unit}.service"
+        cgroup_parts = PurePosixPath(cgroup).parts
+        if (not cgroup.startswith("/system.slice/") or cgroup_parts[-1:] != (f"{unit}.service",)
+                or ".." in cgroup_parts):
+            failures.append(f"{tool} listener unit cgroup identity is unavailable or mismatched")
+            continue
+        remaining = deadline.remaining(clock, cleanup=True)
+        if remaining <= 0:
+            failures.append(f"{tool} listener process-absence verification exceeded the cleanup allowance")
+            continue
+        verify = _request(f"f09-listener-process-absence-{connection.deployment_id}-{tool}", vm,
+            ["python3", "-c", absence_command, str(saved.pid), saved.boot_id, str(saved.start_ticks),
+             saved.binary_path, cgroup],
+            min(connection.timeouts.server_seconds, remaining))
+        verified = _execute(runner, verify)
+        actions.append(_action(verify.action_id, verify.action_type, vm, verify, verified))
+        if verified.outcome != CommandOutcome.SUCCEEDED:
+            failures.append(f"{tool} saved process identity absence could not be verified")
+            continue
         try:
-            observed = datetime.strptime(raw_time, "%a %Y-%m-%d %H:%M:%S %Z")
-            if raw_time.endswith(" UTC"):
-                observed = observed.replace(tzinfo=timezone.utc)
-            if observed.tzinfo is None or observed.utcoffset() is None:
-                raise ValueError("systemd terminal timestamp is not timezone-aware")
-            observations[tool]["closed_at_utc"] = observed.astimezone(timezone.utc).isoformat()
+            process = json.loads(verified.stdout.strip().splitlines()[-1])
+            if (set(process) != {"state", "boot_id", "pid", "start_ticks", "binary_path", "cgroup_state"}
+                    or process.get("state") != "absent" or process.get("boot_id") != saved.boot_id
+                    or process.get("pid") != saved.pid or process.get("start_ticks") is not None
+                    or process.get("binary_path") != saved.binary_path
+                    or process.get("cgroup_state") not in {"empty", "absent"}):
+                raise ValueError("saved process identity is present, reused, or from another boot")
+        except (ValueError, KeyError, IndexError, TypeError):
+            failures.append(f"{tool} saved process identity absence is not proven")
+            continue
+        remaining = deadline.remaining(clock, cleanup=True)
+        if remaining <= 0:
+            failures.append(f"{tool} listener closure clock exceeded the cleanup allowance")
+            continue
+        guest_clock = _request(f"f09-listener-closure-clock-{connection.deployment_id}-{tool}", vm,
+            ["python3", "-c",
+             "import datetime; print(datetime.datetime.now(datetime.timezone.utc).isoformat())"],
+            min(connection.timeouts.server_seconds, remaining))
+        clock_result = _execute(runner, guest_clock)
+        actions.append(_action(guest_clock.action_id, guest_clock.action_type, vm, guest_clock, clock_result))
+        if clock_result.outcome != CommandOutcome.SUCCEEDED:
+            failures.append(f"{tool} authenticated guest closure clock could not be observed")
+            continue
+        try:
+            upper_bound = datetime.fromisoformat(clock_result.stdout.strip().replace("Z", "+00:00"))
+            if upper_bound.tzinfo is None or upper_bound.utcoffset() is None:
+                raise ValueError("guest closure clock lacks UTC offset")
+            upper_bound = upper_bound.astimezone(timezone.utc)
         except ValueError:
-            failures.append(f"{tool} listener terminal timestamp is unavailable or malformed")
+            failures.append(f"{tool} authenticated guest closure clock is malformed")
+            continue
+        if observed is not None:
+            upper_bound = max(upper_bound, observed)
+            observations[tool]["inactive_enter_timestamp_utc"] = observed.isoformat()
+        observations[tool]["closed_at_utc"] = upper_bound.isoformat()
+        observations[tool]["closure_timestamp_basis"] = "authenticated_guest_utc_after_saved_process_and_unit_cgroup_absence"
     times = [datetime.fromisoformat(row["closed_at_utc"]) for row in observations.values()
              if "closed_at_utc" in row]
     closed_at = max(times) if len(times) == 2 and not failures else None

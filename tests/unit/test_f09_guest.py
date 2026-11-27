@@ -648,6 +648,112 @@ def test_vm_b_listener_closure_fails_closed_when_unit_is_still_active(tmp_path):
     assert len(closure.failures) == 2
 
 
+def test_vm_b_listener_terminal_states_require_exact_saved_process_absence(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    from datetime import datetime, timezone
+    from pathlib import Path
+    import pytest
+    from cloud_network_benchmark.bootstrap import ListenerObservation
+    from cloud_network_benchmark.lifecycle_adapters import stop_vm_b_listeners
+    from tests.fixtures.f02r.support import connection, deadline, result
+
+    if not Path("/proc/sys/kernel/random/boot_id").is_file():
+        pytest.skip("listener process identity regression requires Linux /proc")
+    connected = connection(tmp_path)
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    processes = {}
+    saved = []
+    for tool, port in (("sockperf", 11111), ("iperf3", 5201)):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        processes[tool] = process
+        stat = Path(f"/proc/{process.pid}/stat").read_text()
+        start_ticks = int(stat[stat.rfind(")") + 2:].split()[19])
+        saved.append(ListenerObservation(role="vm_b", tool=tool, address=connected.private_ipv4_b,
+            protocol="udp" if tool == "sockperf" else "tcp", port=port,
+            unit=f"cnb-{connected.deployment_id}-{tool}", binary_path=f"/var/lib/cnb/install/bin/{tool}",
+            stdout_path=f"/var/lib/cnb/work/server-logs/{tool}.log",
+            stderr_path=f"/var/lib/cnb/work/server-logs/{tool}.err",
+            allowed_source=f"{connected.private_ipv4_a}/32", state="active", pid=process.pid,
+            boot_id=boot_id, start_ticks=start_ticks))
+
+    class Runner:
+        def __init__(self, absence_payloads=None):
+            self.requests = []
+            self.absence_payloads = absence_payloads or {}
+        def run(self, request):
+            self.requests.append(request)
+            aid = request.action_id
+            if aid.startswith("f09-listener-stop-"):
+                tool = aid.rsplit("-", 1)[-1]
+                if processes[tool].poll() is None:
+                    processes[tool].terminate()
+                    processes[tool].wait(timeout=3)
+                return result(aid)
+            if aid.startswith("f09-listener-exit-"):
+                if aid.endswith("-sockperf"):
+                    return result(aid, "LoadState=not-found\nActiveState=inactive\nMainPID=0\nInactiveEnterTimestamp= \n")
+                return result(aid, "LoadState=loaded\nActiveState=failed\nMainPID=0\nInactiveEnterTimestamp=Fri 2026-11-27 12:18:04 UTC\n")
+            if aid.startswith("f09-listener-closure-clock-"):
+                return result(aid, datetime.now(timezone.utc).isoformat() + "\n")
+            if aid.startswith("f09-listener-process-absence-"):
+                tool = aid.rsplit("-", 1)[-1]
+                if tool in self.absence_payloads:
+                    return result(aid, json.dumps(self.absence_payloads[tool]))
+                import shlex
+                remote = shlex.split(request.argv[-1])
+                observed = subprocess.run([sys.executable, *remote[1:]], capture_output=True,
+                    text=True, timeout=3)
+                return result(aid, observed.stdout, success=observed.returncode == 0,
+                    stderr=observed.stderr)
+            raise AssertionError(f"unexpected listener command {aid}")
+
+    try:
+        runner = Runner()
+        closure = stop_vm_b_listeners(connected, runner=runner, deadline=deadline(),
+            expected_listeners=saved, clock=lambda: 100)
+        assert closure.closed and not closure.failures
+        assert closure.observations["sockperf"]["closure_timestamp_basis"] == "authenticated_guest_utc_after_saved_process_and_unit_cgroup_absence"
+        assert closure.observations["iperf3"]["ActiveState"] == "failed"
+        assert {row.action_id for row in closure.actions if "process-absence" in row.action_id} == {
+            f"f09-listener-process-absence-{connected.deployment_id}-sockperf",
+            f"f09-listener-process-absence-{connected.deployment_id}-iperf3"}
+        for request in runner.requests:
+            if request.action_id.startswith("f09-listener-process-absence-"):
+                import shlex
+                remote = shlex.split(request.argv[-1])
+                assert remote[:2] == ["python3", "-c"]
+                compile(remote[2], "production-listener-absence-check", "exec")
+        for tool in ("sockperf", "iperf3"):
+            absence = next(row for row in closure.actions
+                if row.action_id == f"f09-listener-process-absence-{connected.deployment_id}-{tool}")
+            checked_at = datetime.fromisoformat(absence.result["finished_at"].replace("Z", "+00:00"))
+            closed_at = datetime.fromisoformat(closure.observations[tool]["closed_at_utc"])
+            assert closed_at >= checked_at and closed_at.microsecond > 0
+        missing_identity = stop_vm_b_listeners(connected, runner=Runner(), deadline=deadline(),
+            expected_listeners=(), clock=lambda: 100)
+        assert not missing_identity.closed
+        assert any("identity is unavailable" in reason for reason in missing_identity.failures)
+        for state, observed_boot, observed_start in (
+                ("present", boot_id, saved[0].start_ticks),
+                ("pid_reused", boot_id, saved[0].start_ticks + 1),
+                ("boot_mismatch", "0" * 36, None)):
+            payloads = {tool: {"state": state, "boot_id": observed_boot,
+                "pid": saved[index].pid, "start_ticks": observed_start,
+                "binary_path": saved[index].binary_path, "cgroup_state": "empty"}
+                for index, tool in enumerate(("sockperf", "iperf3"))}
+            rejected = stop_vm_b_listeners(connected, runner=Runner(payloads), deadline=deadline(),
+                expected_listeners=saved, clock=lambda: 100)
+            assert not rejected.closed, state
+    finally:
+        for process in processes.values():
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=3)
+
+
 def test_remote_workspace_inventory_is_hash_bound_bounded_and_symlink_failing(tmp_path):
     import ast
     import hashlib

@@ -282,6 +282,84 @@ def test_claim_terminal_outcome_cannot_be_retried(tmp_path):
             typed_404_identity=WATCHER)
 
 
+def test_unknown_group_reconciliation_appends_separate_receipt_without_rewriting_history(tmp_path):
+    spec = _spec(tmp_path)
+    cohort = AuxiliaryCleanupCohort(spec)
+    for index, owner in enumerate(spec["owners"]):
+        cohort.register_absent(owner, baseline_sha256=hashlib.sha256(f"b{index}".encode()).hexdigest(),
+            activity_sha256=hashlib.sha256(f"a{index}".encode()).hexdigest(), deadline_monotonic=100.0)
+    claim_id = cohort.claim_leaf(now_monotonic=1.0, bounded_recovery_deadline_monotonic=90.0)
+    leaf_hash = hashlib.sha256(b"leaf typed 404").hexdigest()
+    unknown_hash = hashlib.sha256(b"immediate group exists true").hexdigest()
+    cohort.record_outcome(claim_id, action="leaf_delete", identity=WATCHER, outcome="succeeded",
+        evidence_sha256=leaf_hash, now_monotonic=2.0, typed_404_identity=WATCHER,
+        bounded_recovery_deadline_monotonic=90.0)
+    assert cohort.claim_group(claim_id, now_monotonic=3.0,
+        bounded_recovery_deadline_monotonic=90.0)
+    cohort.record_outcome(claim_id, action="group_delete", identity=GROUP, outcome="unknown",
+        evidence_sha256=unknown_hash, now_monotonic=4.0,
+        bounded_recovery_deadline_monotonic=90.0)
+    original = cohort.path.read_bytes()
+    original_state = cohort.read_snapshot()
+    proofs = {}
+    for owner in spec["owners"]:
+        key = hashlib.sha256(canonical(owner)).hexdigest()
+        row = original_state["owners"][key]
+        proofs[key] = {"entry_id": owner["entry_id"], "state": "parent_absent",
+            "baseline_sha256": row["baseline_sha256"], "activity_sha256": row["activity_sha256"],
+            "cleanup_settings_path": str(tmp_path / f"{owner['entry_id']}-settings.json"),
+            "cleanup_settings_sha256": hashlib.sha256(f"settings-{owner['entry_id']}".encode()).hexdigest(),
+            "provider_journal_path": str(tmp_path / f"{owner['entry_id']}-journal.json"),
+            "provider_journal_sha256": hashlib.sha256(f"journal-{owner['entry_id']}".encode()).hexdigest(),
+            "lifecycle_identity_sha256": hashlib.sha256(f"lifecycle-{owner['entry_id']}".encode()).hexdigest()}
+    payload = {"schema_version": 1, "kind": "azure-shared-group-unknown-absence-reconciliation",
+        "spec_sha256": cohort.digest, "claim_id": claim_id, "cohort_path": str(cohort.path),
+        "cohort_sha256": hashlib.sha256(original).hexdigest(), "leaf_outcome_sha256": leaf_hash,
+        "unknown_outcome_sha256": unknown_hash, "group_delete_action_id": "azure-delete-once",
+        "group_delete_result_sha256": hashlib.sha256(b"saved successful delete").hexdigest(),
+        "unknown_absence_action_id": "azure-immediate-exists", "unknown_absence_result_sha256": unknown_hash,
+        "owner_absence_proofs": proofs, "readback_path": str(tmp_path / "actual-false-readback.json"),
+        "readback_sha256": hashlib.sha256(b"false readback").hexdigest(),
+        "observed_absent_at_utc": "2026-11-27T12:34:58+00:00",
+        "reconciled_at_utc": "2026-11-27T12:35:01+00:00"}
+    payload["receipt_sha256"] = hashlib.sha256(canonical(payload)).hexdigest()
+    receipt_path = cohort.append_unknown_group_reconciliation(payload)
+    assert receipt_path.is_file()
+    assert cohort.path.read_bytes() == original
+    after = cohort.read_snapshot()
+    assert after["claim"] == original_state["claim"]
+    assert after["outcomes"] == original_state["outcomes"]
+    assert after["claim"]["state"] == "unknown"
+    assert cohort.append_unknown_group_reconciliation(payload) == receipt_path
+    bad = {**payload, "claim_id": hashlib.sha256(b"foreign").hexdigest()}
+    bad["receipt_sha256"] = hashlib.sha256(canonical({k: v for k, v in bad.items()
+        if k != "receipt_sha256"})).hexdigest()
+    with pytest.raises(ValueError, match="terminal two-outcome claim"):
+        cohort.append_unknown_group_reconciliation(bad)
+
+
+def test_read_snapshot_does_not_rewrite_durable_cohort(tmp_path):
+    spec = _spec(tmp_path)
+    cohort = AuxiliaryCleanupCohort(spec)
+    baseline = {
+        "schema_version": 2, "subscription_id": SUBSCRIPTION,
+        "run_id": spec["owners"][0]["run_id"], "deployment_id": spec["owners"][0]["deployment_id"],
+        "config_sha256": spec["owners"][0]["config_sha256"], "profile": "all_cloud_acceptance_v1",
+        "capture_started_at_utc": "2026-11-25T11:59:00+00:00", "capture_started_monotonic": 900.0,
+        "capture_finished_at_utc": "2026-11-25T11:59:01+00:00", "capture_finished_monotonic": 901.0,
+        "groups": [], "watchers": [], "resource_inventory": [], "group_inventory": [],
+        "source_action_ids": ["baseline-resources", "baseline-groups"]}
+    inventory = {"resources": [], "groups": []}
+    baseline["inventory_sha256"] = hashlib.sha256(canonical(inventory)).hexdigest()
+    baseline["sha256"] = hashlib.sha256(canonical(baseline)).hexdigest()
+    cohort.record_precreation_baseline(spec["owners"][0], baseline)
+    before = cohort.path.stat().st_mtime_ns
+    raw = cohort.path.read_bytes()
+    assert cohort.read_snapshot()["precreation_baseline"]
+    assert cohort.path.read_bytes() == raw
+    assert cohort.path.stat().st_mtime_ns == before
+
+
 def test_leaf_absence_journal_can_resume_group_only_without_reclaiming_leaf(tmp_path):
     spec = _spec(tmp_path)
     cohort = AuxiliaryCleanupCohort(spec)

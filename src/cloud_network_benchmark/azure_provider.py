@@ -2437,6 +2437,15 @@ def _exact_saved_group_absence(command: CommandRequest, result: CommandResult,
         and not result.stderr.strip() and result.stdout.strip().lower() == "false")
 
 
+def _exact_saved_group_present(command: CommandRequest, result: CommandResult,
+        subscription_id: str) -> bool:
+    return (command.action_type == "azure_auxiliary_group_absence"
+        and command.argv == ["az", "group", "exists", "--subscription", subscription_id,
+            "--name", "NetworkWatcherRG", "--output", "json"]
+        and result.outcome == "succeeded" and result.exit_code == 0
+        and not result.stderr.strip() and result.stdout.strip().lower() == "true")
+
+
 def _saved_auxiliary_owner_journal(spec: dict[str, Any], owner: dict[str, Any]):
     from .orchestration import SavedLifecycleRecovery
     from .lifecycle_cleanup import load_cleanup_settings
@@ -2459,6 +2468,293 @@ def _saved_auxiliary_owner_journal(spec: dict[str, Any], owner: dict[str, Any]):
             or journal.is_symlink() or not journal.is_file()):
         raise ValueError("saved Azure auxiliary owner journal differs from its exact cohort member")
     return options, json.loads(journal.read_text(encoding="utf-8"))
+
+
+def _reconciliation_inventory(spec: dict[str, Any], owner: dict[str, Any], state: dict[str, Any],
+        options: AzureRuntimeOptions, action_name: str, endpoint: str,
+        required_fields: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Reconstruct one complete saved ARM collection without contacting Azure."""
+    actions = state.get("actions")
+    if not isinstance(actions, list):
+        raise ValueError("saved Azure owner journal has no action sequence")
+    selected = [(index, row) for index, row in enumerate(actions)
+        if isinstance(row, dict) and isinstance(row.get("request"), dict)
+        and (row["request"].get("action_type") == action_name
+            or re.fullmatch(re.escape(action_name) + r"_page_(?:[2-9]|[1-9][0-9]+)",
+                str(row["request"].get("action_type", ""))))]
+    if not selected:
+        raise ValueError("saved Azure owner journal lacks the original complete absence inventory")
+    values: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    expected_url = "https://management.azure.com" + endpoint
+    scope_prefix = expected_url.split("?", 1)[0]
+    for page_number, (_index, row) in enumerate(selected, start=1):
+        command, result = _saved_command_pair(row)
+        if (command.action_type != (action_name if page_number == 1 else f"{action_name}_page_{page_number}")
+                or command.argv != ["az", "rest", "--subscription", options.subscription_id,
+                    "--method", "GET", "--url", expected_url, "--output", "json"]
+                or result.outcome != "succeeded" or result.exit_code != 0 or result.stderr.strip()
+                or not result.stdout.strip() or "[TRUNCATED]" in result.stdout):
+            raise ValueError("saved Azure absence inventory command or result is incomplete")
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise ValueError("saved Azure absence inventory JSON is malformed") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("value"), list):
+            raise ValueError("saved Azure absence inventory lacks a complete value list")
+        for item in payload["value"]:
+            if (not isinstance(item, dict)
+                    or any(not isinstance(item.get(field), str) or not item[field].strip()
+                        for field in required_fields)):
+                raise ValueError("saved Azure absence inventory contains an incomplete identity")
+            identity = item[required_fields[0]].lower()
+            if not identity.startswith(f"/subscriptions/{options.subscription_id}/".lower()) or identity in seen_ids:
+                raise ValueError("saved Azure absence inventory contains a foreign or repeated identity")
+            seen_ids.add(identity)
+            values.append(item)
+        link = payload.get("nextLink")
+        if page_number < len(selected):
+            if (not isinstance(link, str) or not (link == scope_prefix or link.startswith(scope_prefix + "?"))):
+                raise ValueError("saved Azure absence inventory pagination does not bind its next page")
+            expected_url = link
+        elif link not in (None, ""):
+            raise ValueError("saved Azure absence inventory is missing one or more continuation pages")
+    return values
+
+
+def _unknown_group_reconciliation_evidence(spec: dict[str, Any], readback_path: Path,
+        readback_sha256: str, reconciled_at_utc: datetime) -> dict[str, Any]:
+    """Validate the already-saved one-shot delete and independent false readback."""
+    from .azure_auxiliary_cleanup import (AuxiliaryCleanupCohort, canonical, is_sha256,
+        owner_key, validate_spec)
+    validate_spec(spec)
+    if (not isinstance(reconciled_at_utc, datetime) or reconciled_at_utc.tzinfo is None
+            or reconciled_at_utc.utcoffset() is None or not is_sha256(readback_sha256)):
+        raise ValueError("Azure reconciliation requires an aware timestamp and exact readback hash")
+    reconciled_at_utc = reconciled_at_utc.astimezone(UTC)
+    readback_path = Path(readback_path)
+    if (not readback_path.is_absolute() or readback_path.is_symlink() or not readback_path.is_file()
+            or any(parent.is_symlink() for parent in readback_path.parents)
+            or readback_path.stat().st_mode & 0o077
+            or hashlib.sha256(readback_path.read_bytes()).hexdigest() != readback_sha256):
+        raise PermissionError("Azure reconciliation readback is missing, unsafe, or hash-mismatched")
+    readback = json.loads(readback_path.read_text(encoding="utf-8"))
+    if (not isinstance(readback, dict) or set(readback) != {"argv", "at", "exit_code", "kind",
+            "ledger_after", "ledger_before", "no_new_delete", "stderr", "stdout"}
+            or readback.get("kind") != "read-only-after-existing-group-delete"
+            or readback.get("argv") != ["az", "group", "exists", "--subscription", spec["subscription_id"],
+                "--name", "NetworkWatcherRG", "--output", "json"]
+            or readback.get("exit_code") != 0 or readback.get("stderr") != ""
+            or readback.get("stdout") != "false\n" or readback.get("no_new_delete") is not True
+            or not is_sha256(readback.get("ledger_before"))
+            or readback.get("ledger_before") != readback.get("ledger_after")):
+        raise ValueError("Azure reconciliation readback is not the exact saved read-only false result")
+    try:
+        observed_at = datetime.fromisoformat(readback["at"].replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError("Azure reconciliation readback timestamp is malformed") from exc
+    if observed_at.tzinfo is None or observed_at.utcoffset() is None:
+        raise ValueError("Azure reconciliation readback timestamp must be aware")
+    observed_at = observed_at.astimezone(UTC)
+    if reconciled_at_utc < observed_at:
+        raise ValueError("Azure reconciliation timestamp precedes its actual absence observation")
+
+    cohort = AuxiliaryCleanupCohort(spec)
+    if not cohort.path.is_file() or cohort.path.is_symlink():
+        raise ValueError("Azure shared cleanup cohort evidence is unavailable")
+    cohort_bytes = cohort.path.read_bytes()
+    cohort_sha = hashlib.sha256(cohort_bytes).hexdigest()
+    state = cohort.read_snapshot()
+    claim, outcomes = state.get("claim"), state.get("outcomes")
+    if (not isinstance(claim, dict) or claim.get("state") != "unknown"
+            or claim.get("late_recovery") is not True
+            or not isinstance(outcomes, list) or len(outcomes) != 2
+            or state.get("group_only_recovery_intent") is not None
+            or state.get("group_only_recovery_receipt") is not None):
+        raise ValueError("Azure reconciliation only accepts the exact original late unknown-delete cohort")
+    if set(state.get("owners", {})) != {owner_key(owner) for owner in spec["owners"]}:
+        raise ValueError("Azure reconciliation lacks both original cohort owners")
+    owner_proofs: dict[str, Any] = {}
+    journals: list[tuple[dict[str, Any], AzureRuntimeOptions, dict[str, Any], Path]] = []
+    all_group_deletes = []
+    all_group_absence = []
+    leaf_matches = []
+    for owner in spec["owners"]:
+        key = owner_key(owner)
+        saved_owner = state["owners"][key]
+        if (not isinstance(saved_owner, dict) or saved_owner.get("state") != "parent_absent"
+                or not is_sha256(saved_owner.get("baseline_sha256"))
+                or not is_sha256(saved_owner.get("activity_sha256"))):
+            raise ValueError("Azure reconciliation lacks a hash-bound owner parent absence proof")
+        options, owner_state = _saved_auxiliary_owner_journal(spec, owner)
+        entry_root = Path(spec["state_root"]).parent / owner["entry_id"]
+        from .orchestration import SavedLifecycleRecovery
+        lifecycle_path = entry_root / "lifecycle-recovery.json"
+        lifecycle = SavedLifecycleRecovery.validate_unique(json.loads(lifecycle_path.read_text(encoding="utf-8")))
+        owner_record = next((row for row in lifecycle.providers if row.provider == "azure"
+            and row.deployment_id == owner["deployment_id"]), None)
+        if owner_record is None or not owner_record.cleanup_settings_reference or not owner_record.journal_reference:
+            raise ValueError("Azure reconciliation owner lifecycle binding is unavailable")
+        settings_path = Path(owner_record.cleanup_settings_reference)
+        from .lifecycle_cleanup import load_cleanup_settings
+        saved_settings = load_cleanup_settings(settings_path)
+        journal_path = options.attempt_root / "recovery.json"
+        if (Path(owner_record.journal_reference).resolve() != journal_path.resolve()
+                or lifecycle.reservation_id != saved_settings.reservation.reservation_id.value
+                or saved_settings.deployment.run_id != owner["run_id"]
+                or saved_settings.deployment.config_sha256 != owner["config_sha256"]):
+            raise ValueError("Azure reconciliation owner journal differs from its lifecycle binding")
+        settings_sha = hashlib.sha256(settings_path.read_bytes()).hexdigest()
+        journal_sha = hashlib.sha256(journal_path.read_bytes()).hexdigest()
+        lifecycle_identity = {"provider": owner_record.provider, "run_id": saved_settings.deployment.run_id,
+            "deployment_id": owner_record.deployment_id,
+            "reservation_id": lifecycle.reservation_id,
+            "cleanup_settings_reference": owner_record.cleanup_settings_reference,
+            "journal_reference": owner_record.journal_reference}
+        owner_proofs[key] = {"entry_id": owner["entry_id"], "state": "parent_absent",
+            "baseline_sha256": saved_owner["baseline_sha256"],
+            "activity_sha256": saved_owner["activity_sha256"],
+            "cleanup_settings_path": str(settings_path), "cleanup_settings_sha256": settings_sha,
+            "provider_journal_path": str(journal_path), "provider_journal_sha256": journal_sha,
+            "lifecycle_identity_sha256": hashlib.sha256(canonical(lifecycle_identity)).hexdigest()}
+        journals.append((owner, options, owner_state, journal_path))
+        actions = owner_state.get("actions", [])
+        if not isinstance(actions, list):
+            raise ValueError("Azure reconciliation owner action journal is malformed")
+        try:
+            _require_cleanup_cohort_parents_absent(spec,
+                _reconciliation_inventory(spec, owner, owner_state, options,
+                    "azure_auxiliary_inventory_groups",
+                    f"/subscriptions/{options.subscription_id}/resourcegroups?api-version=2021-04-01", ("id", "name")),
+                _reconciliation_inventory(spec, owner, owner_state, options,
+                    "azure_auxiliary_inventory_resources",
+                    f"/subscriptions/{options.subscription_id}/resources?api-version=2021-04-01", ("id", "type")))
+            child_rows = _reconciliation_inventory(spec, owner, owner_state, options,
+                "azure_auxiliary_group_inventory", f"{spec['resource_group_id'].lower()}/resources?api-version=2021-04-01",
+                ("id", "type"))
+        except (ValueError, RuntimeError) as exc:
+            raise ValueError("saved owner inventory does not prove its exact parent absence") from exc
+        if len(child_rows) != 1 or child_rows[0]["id"].lower() != spec["watcher_id"].lower():
+            raise ValueError("saved owner inventory does not bind the exact sole shared watcher")
+        for row in actions:
+            request = row.get("request", {}) if isinstance(row, dict) else {}
+            action_type = request.get("action_type") if isinstance(request, dict) else None
+            if action_type == "azure_auxiliary_group_delete":
+                all_group_deletes.append((owner, row, journal_path))
+            elif action_type == "azure_auxiliary_group_absence":
+                all_group_absence.append((owner, row, journal_path))
+        try:
+            leaf = _saved_watcher_leaf_receipt(owner_state, options, spec, persisted_result_binding=True)
+        except ValueError:
+            leaf = None
+        if leaf is not None:
+            leaf_matches.append((owner, leaf))
+
+    if len(all_group_deletes) != 1 or len(all_group_absence) != 1 or len(leaf_matches) != 1:
+        raise ValueError("Azure reconciliation requires exactly one original group DELETE/unknown absence and leaf receipt")
+    group_owner, delete_row, group_journal = all_group_deletes[0]
+    absence_owner, absence_row, absence_journal = all_group_absence[0]
+    leaf_owner, leaf = leaf_matches[0]
+    if (group_owner["entry_id"] != absence_owner["entry_id"]
+            or group_journal != absence_journal or group_owner["entry_id"] != leaf_owner["entry_id"]):
+        raise ValueError("Azure reconciliation action evidence crosses owner journals")
+    group_actions = journals[[row[0]["entry_id"] for row in journals].index(group_owner["entry_id"])][2]["actions"]
+    delete_index = group_actions.index(delete_row)
+    if delete_index + 1 >= len(group_actions) or group_actions[delete_index + 1] is not absence_row:
+        raise ValueError("Azure group DELETE and original unknown absence result are not adjacent")
+    delete_command, delete_result = _saved_command_pair(delete_row)
+    absence_command, absence_result = _saved_command_pair(absence_row)
+    group_url = spec["resource_group_id"] + "?api-version=2021-04-01"
+    if (not _exact_saved_group_delete(delete_command, delete_result, spec["subscription_id"], group_url)
+            or not _exact_saved_group_present(absence_command, absence_result, spec["subscription_id"])):
+        raise ValueError("saved group DELETE or original unknown absence result is not exact")
+    group_delete_sha = hashlib.sha256(canonical(delete_row["result"])).hexdigest()
+    unknown_absence_sha = hashlib.sha256(canonical(absence_row["result"])).hexdigest()
+    if (outcomes[0].get("action") != "leaf_delete" or outcomes[0].get("outcome") != "succeeded"
+            or outcomes[0].get("identity", "").lower() != spec["watcher_id"].lower()
+            or outcomes[0].get("typed_404_identity", "").lower() != spec["watcher_id"].lower()
+            or outcomes[0].get("evidence_sha256") != leaf["absence_evidence_sha256"]
+            or outcomes[1].get("action") != "group_delete" or outcomes[1].get("outcome") != "unknown"
+            or outcomes[1].get("identity", "").lower() != spec["resource_group_id"].lower()
+            or outcomes[1].get("evidence_sha256") != unknown_absence_sha):
+        raise ValueError("saved leaf/group action results do not match the immutable unknown cohort outcomes")
+    delete_started, delete_finished = delete_result.started_at.astimezone(UTC), delete_result.finished_at.astimezone(UTC)
+    absence_started, absence_finished = absence_result.started_at.astimezone(UTC), absence_result.finished_at.astimezone(UTC)
+    if not (delete_started <= delete_finished <= absence_started <= absence_finished <= observed_at):
+        raise ValueError("saved one-shot group deletion/readback chronology is invalid")
+    card = json.loads(Path(spec["authorization"]["card_path"]).read_text(encoding="utf-8"))
+    card_start = datetime.fromisoformat(card["not_before_utc"].replace("Z", "+00:00")).astimezone(UTC)
+    card_end = datetime.fromisoformat(card["not_after_utc"].replace("Z", "+00:00")).astimezone(UTC)
+    approved_at = datetime.fromisoformat(card["approved_at_utc"].replace("Z", "+00:00")).astimezone(UTC)
+    leaf_delete_start = datetime.fromisoformat(leaf["delete_started_at_utc"]).astimezone(UTC)
+    leaf_delete_finish = datetime.fromisoformat(leaf["delete_finished_at_utc"]).astimezone(UTC)
+    if not (approved_at <= leaf_delete_start <= leaf_delete_finish <= card_end
+            and card_start <= leaf_delete_start and approved_at <= delete_started <= delete_finished <= card_end
+            and card_start <= delete_started):
+        raise PermissionError("saved Azure cleanup actions are outside the original accepted card window")
+    if reconciled_at_utc < observed_at:
+        raise ValueError("reconciliation cannot precede the saved false group-absence observation")
+    return {"schema_version": 1, "kind": "azure-shared-group-unknown-absence-reconciliation",
+        "spec_sha256": cohort.digest, "claim_id": claim["claim_id"],
+        "cohort_path": str(cohort.path), "cohort_sha256": cohort_sha,
+        "leaf_outcome_sha256": outcomes[0]["evidence_sha256"],
+        "unknown_outcome_sha256": outcomes[1]["evidence_sha256"],
+        "group_delete_action_id": delete_command.action_id,
+        "group_delete_result_sha256": group_delete_sha,
+        "unknown_absence_action_id": absence_command.action_id,
+        "unknown_absence_result_sha256": unknown_absence_sha,
+        "owner_absence_proofs": owner_proofs,
+        "readback_path": str(readback_path), "readback_sha256": readback_sha256,
+        "observed_absent_at_utc": observed_at.isoformat(),
+        "reconciled_at_utc": reconciled_at_utc.isoformat()}
+
+
+def record_unknown_shared_group_absence_reconciliation(spec: dict[str, Any],
+        readback_path: Path, readback_sha256: str, *, reconciled_at_utc: datetime | None = None) -> Path:
+    """Record append-only reconciliation of one already-issued group DELETE; makes no provider call."""
+    from .azure_auxiliary_cleanup import AuxiliaryCleanupCohort, canonical
+    when = reconciled_at_utc or datetime.now(UTC)
+    payload = _unknown_group_reconciliation_evidence(spec, readback_path, readback_sha256, when)
+    payload["receipt_sha256"] = hashlib.sha256(canonical(payload)).hexdigest()
+    cohort = AuxiliaryCleanupCohort(spec)
+    return cohort.append_unknown_group_reconciliation(payload)
+
+
+def validate_unknown_shared_group_absence_reconciliation(spec: dict[str, Any],
+        receipt_path: Path) -> dict[str, Any]:
+    """Revalidate an immutable shared-group receipt before F11 ledger replay."""
+    from .azure_auxiliary_cleanup import canonical, is_sha256
+    receipt_path = Path(receipt_path)
+    if receipt_path.is_symlink() or not receipt_path.is_file() or receipt_path.stat().st_mode & 0o077:
+        raise PermissionError("Azure shared-group reconciliation receipt is missing or unsafe")
+    raw = receipt_path.read_bytes()
+    receipt = json.loads(raw)
+    if (not isinstance(receipt, dict)
+            or receipt.get("receipt_sha256") != hashlib.sha256(canonical(
+                {key: value for key, value in receipt.items() if key != "receipt_sha256"})).hexdigest()
+            or receipt_path.name != spec["cohort_id"] + ".azure-group-absence-reconciliation-"
+                + receipt.get("receipt_sha256", "")[:16] + ".json"):
+        raise ValueError("Azure shared-group reconciliation file digest or name is invalid")
+    from .azure_auxiliary_cleanup import AuxiliaryCleanupCohort
+    cohort = AuxiliaryCleanupCohort(spec)
+    if receipt_path.parent.resolve() != cohort.root:
+        raise ValueError("Azure shared-group reconciliation receipt is outside its exact cohort state root")
+    expected = _unknown_group_reconciliation_evidence(spec, Path(receipt["readback_path"]),
+        receipt["readback_sha256"], datetime.fromisoformat(receipt["reconciled_at_utc"].replace("Z", "+00:00")))
+    expected["receipt_sha256"] = hashlib.sha256(canonical(expected)).hexdigest()
+    if receipt != expected or raw != canonical(receipt) + b"\n":
+        raise ValueError("Azure shared-group reconciliation receipt does not match the exact saved source evidence")
+    return receipt
+
+
+def find_unknown_shared_group_absence_reconciliation(spec: dict[str, Any]) -> Path | None:
+    from .azure_auxiliary_cleanup import AuxiliaryCleanupCohort
+    cohort = AuxiliaryCleanupCohort(spec)
+    matches = sorted(cohort.root.glob(spec["cohort_id"]
+        + ".azure-group-absence-reconciliation-*.json"))
+    if len(matches) > 1:
+        raise ValueError("Azure cohort has duplicate unknown-group reconciliation receipts")
+    return matches[0] if matches else None
 
 
 def recover_shared_watcher_group_only(deployment: ProviderDeploymentInput,

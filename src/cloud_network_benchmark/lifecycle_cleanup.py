@@ -663,6 +663,46 @@ def replay_saved_cleanup_receipt(record: Any, *, recovery: Any, ledger: Any,
     if (Path(ledger.path).resolve() != Path(recovery.ledger_path).resolve()
             or ledger.scope_id != recovery.ledger_scope_id):
         return False
+    if saved.provider == Provider.AZURE:
+        auxiliary_spec = saved.settings.get("azure_auxiliary_cleanup")
+        if isinstance(auxiliary_spec, dict):
+            from .azure_provider import (find_unknown_shared_group_absence_reconciliation,
+                validate_unknown_shared_group_absence_reconciliation)
+            shared_receipt_path = find_unknown_shared_group_absence_reconciliation(auxiliary_spec)
+            if shared_receipt_path is not None:
+                receipt = validate_unknown_shared_group_absence_reconciliation(
+                    auxiliary_spec, shared_receipt_path)
+                owner = next((item for item in auxiliary_spec["owners"]
+                    if item.get("deployment_id") == saved.deployment.deployment_id
+                    and item.get("run_id") == saved.deployment.run_id
+                    and item.get("config_sha256") == saved.deployment.config_sha256), None)
+                if owner is None or receipt["spec_sha256"] != hashlib.sha256(json.dumps(
+                        {key: value for key, value in auxiliary_spec.items() if key != "state_root"},
+                        sort_keys=True, separators=(",", ":")).encode()).hexdigest():
+                    raise ValueError("Azure shared reconciliation does not bind this exact saved owner")
+                expected_vm_ids = set(owner["vm_ids"])
+                selected_vm_ids = set(saved.expiry_request.target_selector.split(";"))
+                if not expected_vm_ids or selected_vm_ids != expected_vm_ids:
+                    raise ValueError("Azure shared reconciliation owner differs from its original expiry selector")
+                digest = hashlib.sha256(shared_receipt_path.read_bytes()).hexdigest()
+                event = Reconciliation(event_id=(f"cleanup-{recovery.reservation_id}-azure-{digest[:16]}"),
+                    reservation_id=recovery.reservation_id, provider=record.provider,
+                    source_sha256=digest, incurred_usd=None, actual=False,
+                    cleanup_verified_absent=True, billable_resources_present=False,
+                    cleanup_status_reported=True, failure=None,
+                    occurred_at=datetime.fromisoformat(receipt["reconciled_at_utc"]),
+                    billing_final=False, billing_amount_kind="cumulative",
+                    released_funding_by_bucket={}, source_path=str(shared_receipt_path),
+                    absence_evidence_id=f"azure-shared-absence-{digest[:16]}",
+                    absent_resource_ids=tuple(sorted(expected_vm_ids | set(owner["nic_ids"])
+                        | {owner["resource_group_id"], auxiliary_spec["resource_group_id"],
+                            auxiliary_spec["watcher_id"]})))
+                try:
+                    ledger.reconcile(event)
+                except BaseException as exc:
+                    raise RuntimeError("original F11 Azure shared-cleanup receipt reconciliation failed") from exc
+                return ledger.inspect().get("reservations", {}).get(recovery.reservation_id, {}).get(
+                    "provider_cleanup", {}).get(record.provider) is True
     for receipt_path in sorted(directory.glob(f"{recovery.reservation_id}-{record.provider}-cleanup-*.json")):
         if receipt_path.is_symlink():
             continue
@@ -677,7 +717,6 @@ def replay_saved_cleanup_receipt(record: Any, *, recovery: Any, ledger: Any,
                     or receipt.get("absence_proved") is not True
                     or not receipt.get("absent_resource_ids")):
                 continue
-            from .contracts.common import Provider
             if saved.provider == Provider.AWS:
                 from .providers.aws import AwsCleanupResult
                 result = AwsCleanupResult.model_validate(receipt["cleanup_result"])
