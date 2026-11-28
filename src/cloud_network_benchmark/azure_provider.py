@@ -3105,8 +3105,10 @@ def _recover_shared_watcher_group_only_impl(deployment: ProviderDeploymentInput,
         and outcomes[0].get("action") == "leaf_delete"
         and outcomes[0].get("outcome") == "unknown"
         and outcomes[0].get("identity", "").lower() == spec["watcher_id"].lower())
+    saved_recovery_deadline = saved_cohort.get("bounded_recovery_deadline_monotonic")
     if (not isinstance(claim, dict) or not (initial_leaf or continued_leaf or unknown_leaf)
-            or not isinstance(saved_cohort.get("bounded_recovery_deadline_monotonic"), (int, float))):
+            or (not unknown_leaf and (isinstance(saved_recovery_deadline, bool)
+                or not isinstance(saved_recovery_deadline, (int, float))))):
         raise ValueError("Azure group-only recovery requires the unchanged original leaf claim and cap")
     watcher_id, group_id = spec["watcher_id"].lower(), spec["resource_group_id"].lower()
     now = utc_now().astimezone(UTC)

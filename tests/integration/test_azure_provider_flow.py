@@ -2904,7 +2904,7 @@ def test_saved_watcher_receipt_replay_requires_exact_adjacent_etag_delete_404(
             azure_provider._saved_watcher_leaf_receipt(state, o, spec)
 
 
-def _group_only_recovery_fixture(repository_root, tmp_path, now):
+def _group_only_recovery_fixture(repository_root, tmp_path, now, *, include_recovery_deadline=True):
     from cloud_network_benchmark.azure_auxiliary_cleanup import AuxiliaryCleanupCohort
     d = deployment(repository_root, "exp-903-three-provider-smoke.yaml")
     sub = "188a5848-76fb-4d57-8f2a-32c09284d486"
@@ -2967,7 +2967,7 @@ def _group_only_recovery_fixture(repository_root, tmp_path, now):
     cohort.register_absent(owner, baseline_sha256=hashlib.sha256(b"baseline").hexdigest(),
         activity_sha256=hashlib.sha256(b"owner-activity").hexdigest(), deadline_monotonic=90.0)
     claim_id = cohort.claim_leaf(now_monotonic=40.0,
-        bounded_recovery_deadline_monotonic=50.0)
+        **({"bounded_recovery_deadline_monotonic": 50.0} if include_recovery_deadline else {}))
     assert claim_id is not None
     return d, o, spec, cohort, journal, group_id, watcher_id, owner
 
@@ -3007,11 +3007,11 @@ def test_unknown_leaf_continuation_rejects_outcome_not_bound_to_saved_etag_recei
         repository_root, tmp_path, monkeypatch):
     now = datetime(2026, 11, 25, 12, 1, tzinfo=timezone.utc)
     d, o, spec, cohort, _journal, _group_id, watcher_id, _owner = _group_only_recovery_fixture(
-        repository_root, tmp_path, now)
+        repository_root, tmp_path, now, include_recovery_deadline=False)
     claim = cohort.snapshot()["claim"]
     cohort.record_outcome(claim["claim_id"], action="leaf_delete", identity=watcher_id,
         outcome="unknown", evidence_sha256=hashlib.sha256(b"wrong saved result").hexdigest(),
-        now_monotonic=41.0, bounded_recovery_deadline_monotonic=50.0)
+        now_monotonic=41.0)
     _stub_group_only_recovery_cap(monkeypatch, d, lambda: 100.0, lambda: now)
     with pytest.raises(ValueError, match="outcome differs from its exact ETag/404"):
         azure_provider.recover_shared_watcher_group_only(d, o, object(), o.attempt_root,
@@ -3092,7 +3092,8 @@ def test_group_only_recovery_uses_existing_cleanup_hook_and_source_receipt(
     # bound, so both owner-cap branches must clip the operation to the card.
     now = datetime(2026, 11, 25, 23, 59, tzinfo=timezone.utc)
     d, o, spec, cohort, journal, group_id, watcher_id, owner = _group_only_recovery_fixture(
-        repository_root, tmp_path, now - timedelta(minutes=2))
+        repository_root, tmp_path, now - timedelta(minutes=2),
+        include_recovery_deadline=leaf_state != "unknown")
     saved_state = json.loads(journal.read_text())
     continued = leaf_state == "group_claimed"
     unknown_leaf = leaf_state == "unknown"
@@ -3104,7 +3105,7 @@ def test_group_only_recovery_uses_existing_cleanup_hook_and_source_receipt(
             outcome="unknown" if unknown_leaf else "succeeded",
             evidence_sha256=saved_leaf["absence_evidence_sha256"], now_monotonic=41.0,
             typed_404_identity=None if unknown_leaf else watcher_id,
-            bounded_recovery_deadline_monotonic=50.0)
+            **({} if unknown_leaf else {"bounded_recovery_deadline_monotonic": 50.0}))
         if continued:
             assert cohort.claim_group(claim["claim_id"], now_monotonic=42.0,
                 bounded_recovery_deadline_monotonic=50.0)
@@ -3177,7 +3178,10 @@ def test_group_only_recovery_uses_existing_cleanup_hook_and_source_receipt(
         assert after["outcomes"][0]["evidence_sha256"] == saved_leaf["absence_evidence_sha256"]
     else:
         assert after["claim"]["state"] == "claimed" and after["outcomes"] == []
-    assert after["bounded_recovery_deadline_monotonic"] == 50.0
+    if unknown_leaf:
+        assert "bounded_recovery_deadline_monotonic" not in after
+    else:
+        assert after["bounded_recovery_deadline_monotonic"] == 50.0
     assert after["group_only_recovery_receipt"]["group_absent"] is True
     assert after["group_only_recovery_intent"]["operation_deadline_utc"] == "2026-11-26T00:00:00+00:00"
 
@@ -3403,7 +3407,8 @@ def test_group_only_peer_replays_source_receipt_without_second_delete(repository
         cohort.register_absent(owner, baseline_sha256=hashlib.sha256(owner["entry_id"].encode()).hexdigest(),
             activity_sha256=hashlib.sha256((owner["entry_id"] + "activity").encode()).hexdigest(),
             deadline_monotonic=90.0)
-    claim = cohort.claim_leaf(now_monotonic=40.0, bounded_recovery_deadline_monotonic=50.0)
+    claim = cohort.claim_leaf(now_monotonic=40.0,
+        **({} if unknown_leaf else {"bounded_recovery_deadline_monotonic": 50.0}))
     old_snapshot = cohort.snapshot()
     assert claim and old_snapshot["claim"]["state"] == "claimed"
     saved_unknown_leaf = None
@@ -3413,8 +3418,7 @@ def test_group_only_peer_replays_source_receipt_without_second_delete(repository
         saved_unknown_leaf = azure_provider._saved_watcher_leaf_receipt(
             source_state, source_options, spec, persisted_result_binding=True)
         cohort.record_outcome(claim, action="leaf_delete", identity=watcher_id, outcome="unknown",
-            evidence_sha256=saved_unknown_leaf["absence_evidence_sha256"], now_monotonic=41.0,
-            bounded_recovery_deadline_monotonic=50.0)
+            evidence_sha256=saved_unknown_leaf["absence_evidence_sha256"], now_monotonic=41.0)
         old_snapshot = cohort.snapshot()
 
     group_exists = [True]
@@ -3471,13 +3475,14 @@ def test_group_only_peer_replays_source_receipt_without_second_delete(repository
     after = cohort.snapshot()
     assert after["claim"] == old_snapshot["claim"]
     assert after["owners"] == old_snapshot["owners"]
-    assert after["bounded_recovery_deadline_monotonic"] == 50.0
     if unknown_leaf:
+        assert "bounded_recovery_deadline_monotonic" not in after
         assert after["claim"]["state"] == "unknown"
         assert after["outcomes"] == old_snapshot["outcomes"]
         assert after["outcomes"][0]["outcome"] == "unknown"
         assert after["outcomes"][0]["evidence_sha256"] == saved_unknown_leaf["absence_evidence_sha256"]
     else:
+        assert after["bounded_recovery_deadline_monotonic"] == 50.0
         assert after["outcomes"] == []
     assert [d.reservation.value.reserved_cost_usd.value for d, _o, _j, _s in ds] == retained_amounts
 
