@@ -400,9 +400,16 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     o9_budget_amendment_path = os.environ.get("CNB_O9_BUDGET_AMENDMENT_SOURCE_PATH")
     o9_timing_proposal_path = os.environ.get("CNB_O9_TIMING_PROPOSAL_SOURCE_PATH")
     o21_timing_proposal_path = os.environ.get("CNB_O21_TIMING_SOURCE_PATH")
+    o22_timing_proposal_path = os.environ.get("CNB_O22_TIMING_SOURCE_PATH")
+    o22_timing_proposal_sha256 = os.environ.get("CNB_O22_TIMING_SOURCE_SHA256")
     o16_ceiling_amendment_path = os.environ.get("CNB_O16_BUDGET_AMENDMENT_SOURCE_PATH")
     o9_mode = all((o9_resume_source_path, o9_budget_amendment_path, o9_timing_proposal_path))
     o21_mode = bool(o21_timing_proposal_path)
+    o22_mode = bool(o22_timing_proposal_path or o22_timing_proposal_sha256)
+    if o22_mode and (not o22_timing_proposal_path or not o22_timing_proposal_sha256):
+        raise AssertionError("native O22 timing qualification requires its exact Source path and SHA-256")
+    if o21_mode and o22_mode:
+        raise AssertionError("native O21 and O22 timing sources cannot be combined")
     native_history_sha256 = None
     o9_native_history = False
     o16_native_history = False
@@ -448,9 +455,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         if (o16_native_history and (not retry_cap_removal_path or not o9_mode
                 or not o16_ceiling_amendment_path)):
             raise AssertionError("native closed-801/810 qualification requires exact O4, O9 and O16 sources")
-        if o21_mode and (not o9_mode or not o16_native_history
+        if (o21_mode or o22_mode) and (not o9_mode or not o16_native_history
                 or native_history_sha256 != "bdb731107cb262661829cf159b128e1838150713393745d183f06555b370d86c"):
-            raise AssertionError("native O21 qualification requires exact O9/O16 sources and immutable closed-870 history")
+            raise AssertionError("native successor timing qualification requires exact O9/O16 sources and immutable closed-870 history")
         continuation_path = Path(continuation_source_path)
         continuation_sha256 = "3d30cf5eeb0b59714ffca6fd91cb315e87e9ae68caa232a11282e71d3d9ed49e"
         guard_path = Path(guard_correction_path)
@@ -519,6 +526,26 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 # amounts; the source identity is the genuine quote receipt.
                 "source": str(quote_path),
             })
+        if o22_mode:
+            o22_path = Path(o22_timing_proposal_path)
+            if (not o22_path.is_absolute() or o22_path.is_symlink() or not o22_path.is_file()
+                    or hashlib.sha256(o22_path.read_bytes()).hexdigest() != o22_timing_proposal_sha256):
+                raise AssertionError("native O22 timing Source differs from its externally pinned bytes")
+            o22_payload = json.loads(o22_path.read_text(encoding="utf-8"))
+            quote_source = o22_payload.get("fresh_price_readback", {})
+            if not isinstance(quote_source, dict) or set(quote_source) != {"path", "sha256"}:
+                raise AssertionError("native O22 timing Source lacks its exact fresh quote binding")
+            quote_path = Path(quote_source["path"])
+            if (not quote_path.is_absolute() or quote_path.is_symlink() or not quote_path.is_file()
+                    or hashlib.sha256(quote_path.read_bytes()).hexdigest() != quote_source["sha256"]):
+                raise AssertionError("native O22 fresh quote differs from its timing-Source binding")
+            settings["pricing"].update({
+                "continuation_timing_proposal": {"path": str(o22_path),
+                    "sha256": o22_timing_proposal_sha256},
+                "fresh_readback_path": str(quote_path),
+                "fresh_readback_sha256": quote_source["sha256"],
+                "source": str(quote_path),
+            })
         if o16_native_history:
             ceiling_path = Path(o16_ceiling_amendment_path)
             ceiling_sha256 = "7c2e23e5542316ab6e53e000595542af9912d3887d6ac340e11321e2a6c781c5"
@@ -579,7 +606,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
 
     # Keep the synthetic authorization inside its selected source-bound window;
     # no wall-clock time is used as a live readiness or dispatch claim.
-    now = (datetime.now(timezone.utc).replace(microsecond=0) if native_history and o9_mode
+    now = (datetime.now(timezone.utc).replace(microsecond=0)
+           if native_history and (o9_mode or o22_mode)
            else datetime(2026, 11, 26, 22, 0, tzinfo=timezone.utc))
     monkeypatch.setattr(Clock, "__init__", lambda self: setattr(self, "now", now))
     settings["pricing"]["checked_on"] = now.date().isoformat()
@@ -595,6 +623,10 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             "not_after_utc": "2026-11-28T09:00:00+00:00"}
         dispatch_window = {"not_before_utc": "2026-11-28T05:45:00+00:00",
             "not_after_utc": "2026-11-28T07:45:00+00:00"}
+    elif o22_mode:
+        o22_payload = json.loads(Path(o22_timing_proposal_path).read_text(encoding="utf-8"))
+        window = dict(o22_payload["execution_window_utc"])
+        dispatch_window = dict(o22_payload["dispatch_window_utc"])
     else:
         window = {"not_before_utc": lower,
             "not_after_utc": (now + timedelta(hours=5)).isoformat()}
@@ -738,9 +770,14 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     auth_root = tmp_path / "synthetic-authority"
     auth_root.mkdir()
     _ledger, _plans, card, card_path = synthetic_finances(auth_root, count=2, paid=True)
-    valid_until = (datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc)
-        if o21_mode else datetime(2026, 11, 28, 7, 0, tzinfo=timezone.utc)
-        if o9_native_history else datetime(2026, 11, 27, 7, 0, tzinfo=timezone.utc))
+    if o22_mode:
+        valid_until = datetime.fromisoformat(json.loads(
+            Path(o22_timing_proposal_path).read_text(encoding="utf-8"))[
+                "execution_window_utc"]["not_after_utc"].replace("Z", "+00:00"))
+    else:
+        valid_until = (datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc)
+            if o21_mode else datetime(2026, 11, 28, 7, 0, tzinfo=timezone.utc)
+            if o9_native_history else datetime(2026, 11, 27, 7, 0, tzinfo=timezone.utc))
     card.update(batch_id="fixed-pre-day-v1", stage_id=stage["stage_id"],
         ledger_scope_id=stage["scope_id"], approved_by="SYNTHETIC-OFFLINE-TEST",
         approved_at=now.isoformat(), valid_from=(now - timedelta(minutes=1)).isoformat(),
@@ -806,7 +843,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             card["continuation_resume_source"] = settings["pricing"]["continuation_resume_source"]
             card["continuation_budget_amendment"] = settings["pricing"]["continuation_budget_amendment"]
             card["continuation_timing_proposal"] = settings["pricing"]["continuation_timing_proposal"]
-        if o21_mode:
+        if o21_mode or o22_mode:
             card["continuation_timing_proposal"] = settings["pricing"]["continuation_timing_proposal"]
         if o16_native_history:
             ceiling_path = Path(o16_ceiling_amendment_path)
@@ -1339,7 +1376,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         # Keep the genuine current typed card/stage context so history validation
         # reaches the predecessor state check rather than rejecting a forged card.
         successor_snapshot = copy.deepcopy(authorized_record["financial"])
-        if not o21_mode:
+        if not (o21_mode or o22_mode):
             successor_snapshot["authority"]["sha256"] = "f" * 64
             successor_snapshot["stage_id"] = "SYNTHETIC-O4-CLEANUP-NEGATIVE"
             successor_snapshot["gross_eur"] = successor_snapshot["cash_eur"] = "0"
@@ -1381,7 +1418,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             partially_unbound_o16 = copy.deepcopy(ledger_state)
             partially_unbound_o16["reservations"][current_o4_rows[1][0]]["financial"].pop(
                 "continuation_ceiling_amendment", None)
-            expected_error = ("financial_ledger_invalid" if o21_mode
+            expected_error = ("financial_ledger_invalid" if (o21_mode or o22_mode)
                 else "financial_continuation_history_invalid")
             with pytest.raises(FinancialError, match=expected_error):
                 check_shared_finances(partially_unbound_o16, authorized_record["financial"],

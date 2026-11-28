@@ -730,6 +730,32 @@ def test_o21_timing_source_rejects_wrong_hash_at_pinned_path():
             existing_authorization=False)
 
 
+def test_successor_timing_v2_rejects_unowned_source_path(tmp_path):
+    resume_path, budget_path, _ = _private_o9_sources()
+    ceiling_path = _private_o16_source()
+    retry_path = _private_o4_retry_cap_removal_source()
+    payload_path = tmp_path / "derived-successor-timing-proposal-O22-01.json"
+    payload_path.write_text(json.dumps({
+        "schema_version": 1,
+        "kind": "derived-bounded-successor-timing-proposal-v2",
+    }), encoding="utf-8")
+    source = fc.Source(path=str(payload_path),
+        sha256=hashlib.sha256(payload_path.read_bytes()).hexdigest())
+    now = datetime(2026, 11, 28, 8, 0, tzinfo=timezone.utc)
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_timing_proposal_source(source,
+            budget_amendment=fc.Source(path=str(budget_path),
+                sha256=hashlib.sha256(budget_path.read_bytes()).hexdigest()),
+            resume_source=fc.Source(path=str(resume_path),
+                sha256=hashlib.sha256(resume_path.read_bytes()).hexdigest()),
+            ceiling_amendment=fc.Source(path=str(ceiling_path),
+                sha256=hashlib.sha256(ceiling_path.read_bytes()).hexdigest()),
+            retry_scope=fc.Source(path=str(retry_path),
+                sha256=hashlib.sha256(retry_path.read_bytes()).hexdigest()),
+            price_source=fc.Source(path=str(payload_path), sha256=source.sha256),
+            now=now, end=now, existing_authorization=False)
+
+
 @pytest.mark.parametrize("mutation,expected", [
     ("missing_timing", "financial_amendment_invalid"),
     ("wrong_budget_source", "financial_amendment_invalid"),
