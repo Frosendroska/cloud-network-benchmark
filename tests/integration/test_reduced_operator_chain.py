@@ -644,6 +644,21 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     stage_results = Path(stage["results_root"])
     if stage_results.parent != isolated_results or stage_results.exists() is False:
         raise AssertionError("generated acceptance results must occupy one unique results/<stage-id> directory")
+    def preserve_failed_stage_results(reason: str) -> None:
+        """Copy actual failed-run artifacts before the pytest finalizer removes them."""
+        if not stage_results.is_dir() or stage_results.is_symlink():
+            return
+        evidence = tmp_path / "actual-failed-operator-stage-results"
+        if evidence.exists():
+            raise AssertionError(f"failure evidence destination already exists: {evidence}")
+        shutil.copytree(stage_results, evidence)
+        hashes = {}
+        for artifact in sorted(evidence.rglob("*")):
+            if artifact.is_file() and not artifact.is_symlink():
+                hashes[artifact.relative_to(evidence).as_posix()] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        print("ACTUAL_OPERATOR_FAILURE_RESULTS=" + json.dumps({"reason": reason,
+            "source": str(stage_results), "preserved": str(evidence),
+            "sha256_by_file": hashes}, sort_keys=True))
     request.addfinalizer(lambda: shutil.rmtree(stage_results, ignore_errors=True))
     generated = Path(stage["entries"][0]["config_path"]).parent
     request.addfinalizer(lambda: shutil.rmtree(generated, ignore_errors=True))
@@ -1003,6 +1018,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     except BaseException as exc:
         reviewer_join_error = exc
     if reviewer.errors:
+        preserve_failed_stage_results("reviewer_failure")
         failures = [{"request": path, "error": repr(exc),
             "traceback": "".join(traceback.format_exception(exc))}
             for path, exc in reviewer.errors]
@@ -1031,7 +1047,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     print("ACTUAL_STAGE_FIT_TRACE=" + json.dumps(fit_trace, sort_keys=True, default=str))
     print("ACTUAL_TRANSFER_DEBIT_TRACE=" + json.dumps(transfer_debit_trace, sort_keys=True, default=str))
     print("ACTUAL_ARCHIVE_PUBLISH_ERRORS=" + json.dumps(archive_publish_errors, sort_keys=True))
-    assert result["status"] == "dispatched"
+    if not isinstance(result, dict) or result.get("status") != "dispatched":
+        preserve_failed_stage_results("activation_did_not_dispatch")
+        raise AssertionError(f"actual activation did not dispatch: {result!r}")
     assert cli_boundary.processes, "public activation did not start the actual supervisor CLI"
     assert router.requests, "actual lifecycle CLI did not reach the command router"
     assert all(process.returncode is not None for process in cli_boundary.processes)
@@ -1044,6 +1062,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 for row in observed_entries.values())
             or any((row.get("result") or {}).get("cleanup_open") is not False
                 for row in observed_entries.values())):
+        preserve_failed_stage_results("paired_lifecycle_not_cleanup_closed")
         raise AssertionError("actual paired lifecycle did not reach cleanup-closed archive-pending state: "
             + json.dumps(journal, sort_keys=True, default=str)
             + "\nactual boundary errors: " + json.dumps(router.boundary_errors, sort_keys=True)

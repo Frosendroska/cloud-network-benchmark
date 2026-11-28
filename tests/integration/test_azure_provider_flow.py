@@ -554,6 +554,12 @@ class CleanupRunner(AutomationRunner):
         self.missing_automation_account=missing_automation_account
         self.role_definition_inventory=role_definition_inventory
         self.role_assignment_inventory=role_assignment_inventory
+        # The expiry cleanup path now proves and removes only the exact role
+        # identities written by the registered Terraform outputs. Keep this
+        # boundary stateful so later inventory/readback requests observe the
+        # preceding exact delete instead of returning an empty default string.
+        self.expiry_assignment_present=True
+        self.expiry_definition_present=True
         self.present_children=set(present_children if present_children is not None else {"jobSchedules","schedules","runbooks"})
     def run(self, request):
         if request.action_type=="pair_destroy" and self.secret_output:
@@ -576,6 +582,76 @@ class CleanupRunner(AutomationRunner):
         elif request.action_type=="expiry_inventory": self.requests.append(request); out="false"
         elif request.action_type=="role_cleanup_inventory": self.requests.append(request); out=self.role_assignment_inventory
         elif request.action_type=="role_definition_cleanup_inventory": self.requests.append(request); out=self.role_definition_inventory
+        elif request.action_type in {"expiry_pre_destroy_role_assignment_inventory",
+                "expiry_post_delete_role_assignment_inventory"} or request.action_type.startswith(
+                    "expiry_post_delete_role_assignment_inventory_retry_"):
+            self.requests.append(request)
+            scope=request.argv[request.argv.index("--scope") + 1]
+            if scope.rstrip("/").lower()!=self.group_id.rstrip("/").lower():
+                raise AssertionError("test runner received a foreign role-assignment inventory scope")
+            rows=[]
+            if self.expiry_assignment_present:
+                rows=[{"id":self.assignment_id,"principalId":"00000000-0000-0000-0000-000000000003",
+                    "scope":self.group_id,"roleDefinitionId":self.role_id}]
+            out=json.dumps(rows)
+        elif request.action_type=="expiry_owned_role_assignment_delete":
+            self.requests.append(request)
+            if request.argv[request.argv.index("--ids") + 1].lower()!=self.assignment_id.lower():
+                raise AssertionError("test runner received a foreign role-assignment delete")
+            self.expiry_assignment_present=False
+            out=""
+        elif request.action_type=="expiry_pre_destroy_role_definition_inventory":
+            self.requests.append(request)
+            name=request.argv[request.argv.index("--name") + 1]
+            if name!=_slug(self.d)+"-deallocate-only":
+                raise AssertionError("test runner received a foreign role-definition inventory name")
+            rows=[]
+            if self.expiry_definition_present:
+                rows=[{"id":self.role_id,"name":"00000000-0000-0000-0000-000000000002",
+                    "type":"Microsoft.Authorization/roleDefinitions","roleName":_slug(self.d)+"-deallocate-only",
+                    "roleType":"CustomRole","assignableScopes":[self.group_id],
+                    "permissions":[{"actions":list(azure_provider.ROLE_ACTIONS),"notActions":[],
+                        "dataActions":[],"notDataActions":[]}]}]
+            out=json.dumps(rows)
+        elif request.action_type=="expiry_pre_delete_role_definition_readback":
+            self.requests.append(request)
+            expected_url=("https://management.azure.com"+self.group_id+
+                "/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-0000-0000-000000000002?api-version=2022-04-01")
+            if request.argv[request.argv.index("--url") + 1]!=expected_url:
+                raise AssertionError("test runner received a foreign scoped role-definition read")
+            out=json.dumps({"id":self.role_id,"properties":{"roleName":_slug(self.d)+"-deallocate-only",
+                "type":"CustomRole","assignableScopes":[self.group_id],
+                "permissions":[{"actions":list(azure_provider.ROLE_ACTIONS),"notActions":[],
+                    "dataActions":[],"notDataActions":[]}]}})
+        elif request.action_type=="expiry_owned_role_definition_delete":
+            self.requests.append(request)
+            expected_url=("https://management.azure.com"+self.group_id+
+                "/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-0000-0000-000000000002?api-version=2022-04-01")
+            if (request.argv[request.argv.index("--method") + 1]!="DELETE"
+                    or request.argv[request.argv.index("--url") + 1]!=expected_url):
+                raise AssertionError("test runner received a foreign role-definition delete")
+            self.expiry_definition_present=False
+            out=""
+        elif request.action_type=="azure_owned_expiry_role_definition_absence":
+            self.requests.append(request)
+            method=request.argv[request.argv.index("--method") + 1]
+            url=request.argv[request.argv.index("--url") + 1]
+            expected_urls={
+                "https://management.azure.com"+self.role_id+"?api-version=2022-04-01",
+                "https://management.azure.com"+self.group_id+
+                    "/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-0000-0000-000000000002?api-version=2022-04-01"}
+            if method!="GET" or url not in expected_urls:
+                raise AssertionError("test runner received a foreign role-definition absence read")
+            if self.expiry_definition_present:
+                out=json.dumps({"id":self.role_id,"properties":{"roleName":_slug(self.d)+"-deallocate-only",
+                    "type":"CustomRole","assignableScopes":[self.group_id],
+                    "permissions":[{"actions":list(azure_provider.ROLE_ACTIONS),"notActions":[],
+                        "dataActions":[],"notDataActions":[]}]}})
+            else:
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
+                    started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=1,
+                    stdout="",stderr="ERROR: Not Found("+json.dumps({"error":{"code":"ResourceNotFound",
+                        "target":self.role_id}},separators=(",",":"))+")")
         elif request.action_type=="automation_account_absence":
             self.requests.append(request)
             if self.account_absence == "resource_group_missing_cli":
