@@ -1316,6 +1316,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     cal_settings["pricing"].pop("continuation_authorization", None)
     cal_settings["pricing"].pop("legacy_usd_guard_correction", None)
     cal_settings["pricing"].pop("continuation_exposure_amendment", None)
+    cal_settings["pricing"].pop("continuation_ceiling_amendment", None)
     cal_settings["pricing"].pop("continuation_resume_source", None)
     cal_settings["pricing"].pop("continuation_budget_amendment", None)
     cal_settings["pricing"].pop("continuation_timing_proposal", None)
