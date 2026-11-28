@@ -416,6 +416,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     native_history_source = os.environ.get("CNB_NATIVE_CLOSED_LEDGER_SNAPSHOT_PATH")
     native_history = native_history_source is not None
     v2_pair_reuse_temp = os.environ.get("CNB_V2_PAIR_REUSE_TEMP_TEST") == "1"
+    if v2_pair_reuse_temp and not native_history:
+        raise AssertionError("strict v2 pair reuse qualification requires the exact native closed ledger")
     native_history_bytes = None
     native_funding_base = None
     native_funding_totals = None
@@ -967,6 +969,72 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         approved_at=now.isoformat(), valid_from=(now - timedelta(minutes=1)).isoformat(),
         valid_until=valid_until.isoformat(), approved_run_count=6,
         entries=[value for _entry, value in bindings])
+    if v2_pair_reuse_temp:
+        # Bind the TEMP-only typed card to the exact predecessor financial
+        # assumptions. This avoids inheriting synthetic FX/fee values while
+        # retaining the real per-provider price inputs from the sourced pair.
+        protected_root = Path(
+            "/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/"
+            "fixed-batch-KoPvIO/protected-compact")
+        predecessor_card_path = protected_root / "overnight-acceptance-O30-20261128" / "financial-authorization-O30-01.json"
+        predecessor_card_sha256 = "03459f155b938465d034f09e14a638f8af42b85ece14e08b6a919ecf78b62b6f"
+        fx_source = {
+            "path": str(protected_root / "overnight-acceptance-O22-20261128" / "fx-review-O22-01.json"),
+            "sha256": "9944a3c567834dc6464fe3e3002bce0ae208cea3f04821af5d65f979ab6d94a1"}
+        external_source = {
+            "path": str(protected_root / "overnight-acceptance-O22-20261128" / "external-liability-review-O22-01.json"),
+            "sha256": "7df973b777eb614188b4cbe30b45fd3101b3898dbca1ff20afb624b784bf5dbf"}
+        if predecessor_card_path.is_symlink() or not predecessor_card_path.is_file():
+            raise AssertionError("native v2 TEMP proof O30 card is unavailable or unsafe")
+        predecessor_bytes = predecessor_card_path.read_bytes()
+        if hashlib.sha256(predecessor_bytes).hexdigest() != predecessor_card_sha256:
+            raise AssertionError("native v2 TEMP proof O30 card differs from its retained source pin")
+        predecessor_card = json.loads(predecessor_bytes)
+        retained_source_payloads = {}
+        for source_name, expected_source in (("fx", fx_source),
+                ("external_liabilities", external_source)):
+            source_ref = predecessor_card.get(source_name, {})
+            if (source_ref.get("path") != expected_source["path"]
+                    or source_ref.get("sha256") != expected_source["sha256"]):
+                raise AssertionError(f"retained O30 {source_name} source differs from its reviewed pin")
+            source_path = Path(source_ref["path"])
+            if source_path.is_symlink() or not source_path.is_file():
+                raise AssertionError(f"retained O30 {source_name} source is unavailable or unsafe")
+            source_bytes = source_path.read_bytes()
+            if hashlib.sha256(source_bytes).hexdigest() != source_ref["sha256"]:
+                raise AssertionError(f"retained O30 {source_name} source is unavailable or changed")
+            retained_source_payloads[source_name] = json.loads(source_bytes)
+            card[source_name] = copy.deepcopy(source_ref)
+        if (retained_source_payloads["fx"].get("conservative_eur_per_unit") != "1.0"
+                or retained_source_payloads["fx"].get("currency") != "USD"
+                or retained_source_payloads["fx"].get("budget_currency") != "EUR"):
+            raise AssertionError("retained O30 FX source differs from the reviewed 1.0 EUR/USD assumption")
+        external_payload = retained_source_payloads["external_liabilities"]
+        if (external_payload.get("gross_eur") != "5.00"
+                or external_payload.get("personal_cash_eur") != "5.00"
+                or external_payload.get("ledger_scope_id") != stage["scope_id"]):
+            raise AssertionError("retained O30 external-liability source differs from the €5.00 high-water")
+        for field in ("fx_card_fee_rate", "fixed_fees_eur"):
+            if field not in predecessor_card:
+                raise AssertionError(f"retained O30 card has no {field}")
+            card[field] = predecessor_card[field]
+        if Decimal(str(card["fx_card_fee_rate"])) != 0 or Decimal(str(card["fixed_fees_eur"])) != 0:
+            raise AssertionError("retained O30 card fee assumptions differ from its verified zero-fee inputs")
+        effective_rate = (Decimal(retained_source_payloads["fx"]["conservative_eur_per_unit"])
+            * (Decimal("1") + Decimal(str(card["fx_card_fee_rate"]))))
+        historical_max_rate = max((Decimal(str((record.get("financial") or {}).get("rate", "0")))
+            for record in retained["reservations"].values()), default=Decimal("0"))
+        if effective_rate != historical_max_rate:
+            raise AssertionError("TEMP successor effective FX differs from the retained historical maximum")
+        historical_external = max((Decimal(str((record.get("financial") or {}).get(
+            "external_gross_eur", "0"))) for record in retained["reservations"].values()),
+            default=Decimal("0"))
+        if (Decimal(str(predecessor_card.get("other_gross_eur", "-1"))) != historical_external
+                or Decimal(str(predecessor_card.get("other_personal_cash_eur", "-1"))) != historical_external
+                or Decimal(str(predecessor_card.get("other_gross_eur", "0"))) != Decimal("5.00")):
+            raise AssertionError("retained O30 external-liability source does not preserve the €5.00 high-water")
+        card["other_gross_eur"] = str(historical_external)
+        card["other_personal_cash_eur"] = str(historical_external)
     continuation_ceiling = "700" if o16_native_history else "500" if o9_native_history else "400"
     card["caps"].update(project_eur=continuation_ceiling,
         working_eur=continuation_ceiling if native_history else "302", protected_eur="0",
@@ -981,6 +1049,11 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         checked_at=now.isoformat(), valid_until=valid_until.isoformat())
     for key in ("fx", "external_liabilities"):
         reference = card[key]
+        if v2_pair_reuse_temp:
+            # Genuine reviewed predecessor sources are immutable. Their
+            # checked/validity windows are already required to cover this TEMP
+            # qualification; never rewrite a protected source file.
+            continue
         source_path = Path(reference["path"])
         source = json.loads(source_path.read_text())
         source.update(checked_at=now.isoformat(), valid_until=valid_until.isoformat())
@@ -1099,9 +1172,15 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             expected_moves = retained["reservations"][reservation_id]["funding_moves"]
             if {key: str(value) for key, value in plan_value.funding.items()} != expected_moves:
                 raise AssertionError("prepared DRAFT funding differs from its exact original reservation buckets")
-            if validate_paid_financial_plan(plan_value, request_value,
-                    scope_id=stage["scope_id"], now=now) is None:
+            financial_snapshot = validate_paid_financial_plan(plan_value, request_value,
+                scope_id=stage["scope_id"], now=now)
+            if financial_snapshot is None:
                 raise AssertionError("DRAFT did not pass the real paid financial plan validator")
+            original_financial = retained["reservations"][reservation_id]["financial"]
+            if financial_snapshot["providers_eur"] != original_financial["providers_eur"]:
+                raise AssertionError("generated DRAFT per-provider EUR liabilities differ from the retained equal pair")
+            if financial_snapshot["gross_eur"] != original_financial["gross_eur"]:
+                raise AssertionError("generated DRAFT total EUR liability differs from the retained equal pair")
             proof_inputs.append((request_value, plan_value))
         if len(proof_inputs) != 2 or sum(len(item[1].child_identities) for item in proof_inputs) != 6:
             raise AssertionError("production DRAFT did not bind exactly two parents and six children")
