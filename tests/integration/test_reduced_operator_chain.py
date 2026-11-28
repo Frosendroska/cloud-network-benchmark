@@ -19,7 +19,7 @@ import time
 import traceback
 import itertools
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -623,16 +623,52 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             settings["pricing"]["continuation_ceiling_amendment"] = {
                 "path": str(ceiling_path), "sha256": ceiling_sha256}
         retained = json.loads(native_history_bytes)
-        consumed = {}
-        for record in retained["reservations"].values():
-            for bucket, amount in record.get("funding_moves", {}).items():
-                released = Decimal(record.get("released_by_bucket", {}).get(bucket, "0"))
-                consumed[bucket] = consumed.get(bucket, Decimal("0")) + max(
-                    Decimal(amount) - released, Decimal("0"))
-        native_funding_base = {
-            bucket: Decimal(retained.get("funding_remaining", {}).get(bucket, "0"))
-                + consumed.get(bucket, Decimal("0"))
-            for bucket in ("primary", "replacements", "tax", "uncertainty")}
+        if v2_pair_reuse_temp:
+            # Predict the post-reuse reservation accounting in exactly the order
+            # used by the production reconciliation API. Then add its consumed
+            # total to the sequentially restored free balance at high local
+            # precision so the source encodes that same balance without rounding.
+            from cloud_network_benchmark.v2_precreation_pair import PAIR as V2_PAIR
+            funding_buckets = ("primary", "replacements", "tax", "uncertainty")
+            original_free = {bucket: Decimal(retained.get("funding_remaining", {}).get(bucket, "0"))
+                for bucket in funding_buckets}
+            expected_post_reuse_free = dict(original_free)
+            post_reuse_reservations = copy.deepcopy(retained["reservations"])
+            reusable_by_bucket = dict.fromkeys(funding_buckets, Decimal("0"))
+            for member in V2_PAIR:
+                row = post_reuse_reservations[member["reservation_id"]]
+                allocations = row.get("funding_moves", {})
+                for bucket, amount in allocations.items():
+                    amount_decimal = Decimal(str(amount))
+                    reusable_by_bucket[bucket] = reusable_by_bucket.get(bucket, Decimal("0")) + amount_decimal
+                    expected_post_reuse_free[bucket] = Decimal(str(expected_post_reuse_free.get(bucket, "0"))) + amount_decimal
+                row["released_by_bucket"] = {
+                    bucket: str(Decimal(str(row.get("released_by_bucket", {}).get(bucket, "0")))
+                        + Decimal(str(amount)))
+                    for bucket, amount in allocations.items()}
+            expected_post_reuse_consumed = dict.fromkeys(funding_buckets, Decimal("0"))
+            for record in post_reuse_reservations.values():
+                for bucket, amount in record.get("funding_moves", {}).items():
+                    released = Decimal(record.get("released_by_bucket", {}).get(bucket, "0"))
+                    expected_post_reuse_consumed[bucket] = expected_post_reuse_consumed.get(
+                        bucket, Decimal("0")) + max(Decimal(amount) - released, Decimal("0"))
+            if any(amount < 0 for amount in expected_post_reuse_consumed.values()):
+                raise AssertionError("v2 restored funding exceeds source-backed consumed commitments")
+            with localcontext() as decimal_context:
+                decimal_context.prec = 80
+                native_funding_base = {bucket: expected_post_reuse_free[bucket]
+                    + expected_post_reuse_consumed[bucket] for bucket in funding_buckets}
+        else:
+            consumed = {}
+            for record in retained["reservations"].values():
+                for bucket, amount in record.get("funding_moves", {}).items():
+                    released = Decimal(record.get("released_by_bucket", {}).get(bucket, "0"))
+                    consumed[bucket] = consumed.get(bucket, Decimal("0")) + max(
+                        Decimal(amount) - released, Decimal("0"))
+            native_funding_base = {
+                bucket: Decimal(retained.get("funding_remaining", {}).get(bucket, "0"))
+                    + consumed.get(bucket, Decimal("0"))
+                for bucket in ("primary", "replacements", "tax", "uncertainty")}
     # Northern-region image selection is source-bound in this reduced profile;
     # use an explicitly synthetic canonical-shaped value at the input layer.
     settings["providers"]["aws"]["ami_ids"]["eu-north-1"] = "ami-0123456789abcdef0"
@@ -754,18 +790,24 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             total_limit="300", working_limit="250", protected_buffer="50")
         candidate_cost_payload = campaign_inputs._cost_payload(settings, repository_root,
             stage="acceptance", draft=True)
-        candidate_additions = dict.fromkeys(native_funding_base, Decimal("0"))
-        for config_id in ("exp-903-acceptance", "exp-003-acceptance"):
-            for provider_row in candidate_cost_payload["provider_run_envelope_templates"][config_id].values():
-                for component in provider_row["components"].values():
-                    bucket = component["funding_bucket"]
-                    if bucket not in candidate_additions:
-                        raise AssertionError("candidate run envelope names an unconfigured funding bucket")
-                    candidate_additions[bucket] += Decimal(component["amount_usd"])
+        with localcontext() as decimal_context:
+            decimal_context.prec = 80
+            candidate_additions = dict.fromkeys(native_funding_base, Decimal("0"))
+            for config_id in ("exp-903-acceptance", "exp-003-acceptance"):
+                for provider_row in candidate_cost_payload["provider_run_envelope_templates"][config_id].values():
+                    for component in provider_row["components"].values():
+                        bucket = component["funding_bucket"]
+                        if bucket not in candidate_additions:
+                            raise AssertionError("candidate run envelope names an unconfigured funding bucket")
+                        candidate_additions[bucket] += Decimal(component["amount_usd"])
         if v2_pair_reuse_temp:
-            expected_reuse = {bucket: sum((Decimal(retained["reservations"][member["reservation_id"]]
-                ["funding_moves"].get(bucket, "0")) for member in PAIR), Decimal("0"))
-                for bucket in native_funding_base}
+            expected_reuse = reusable_by_bucket
+            # Match reconcile_cost_source's production-order accumulation and
+            # subtraction exactly before passing the source through that API.
+            production_mode_remaining = {bucket: native_funding_base[bucket]
+                - expected_post_reuse_consumed[bucket] for bucket in funding_buckets}
+            if production_mode_remaining != expected_post_reuse_free:
+                raise AssertionError("precise post-restoration funding source does not reconcile to exact free balances")
             if candidate_additions != expected_reuse:
                 raise AssertionError(f"generated pair cost differs from exact restored funding: {candidate_additions}")
             native_funding_totals = dict(native_funding_base)
@@ -830,12 +872,18 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             if reuse_result.get("status") != "pair_cancelled_unused":
                 raise AssertionError("TEMP v2 pair restoration did not complete")
             restored_state = temp_ledger._read()
-            expected_restored_free = {bucket: str(Decimal(original_free.get(bucket, "0"))
-                + sum((Decimal(retained["reservations"][member["reservation_id"]]
-                    ["funding_moves"].get(bucket, "0")) for member in v2_precreation_pair.PAIR), Decimal("0")))
-                for bucket in original_free}
+            expected_restored_free = {bucket: str(expected_post_reuse_free[bucket])
+                for bucket in funding_buckets}
+            restored_consumed = dict.fromkeys(funding_buckets, Decimal("0"))
+            for record in restored_state["reservations"].values():
+                for bucket, amount in record.get("funding_moves", {}).items():
+                    released = Decimal(record.get("released_by_bucket", {}).get(bucket, "0"))
+                    restored_consumed[bucket] = restored_consumed.get(bucket, Decimal("0")) + max(
+                        Decimal(amount) - released, Decimal("0"))
             if restored_state["funding_remaining"] != expected_restored_free:
                 raise AssertionError("v2 TEMP restore differs from exact original pair allocations")
+            if restored_consumed != expected_post_reuse_consumed:
+                raise AssertionError("v2 TEMP consumed commitments differ from post-restoration source derivation")
         reconciliation_source = tmp_path / "SYNTHETIC-OFFLINE-COST-SOURCE-RECONCILIATION.txt"
         reconciliation_source.write_text(
             "SYNTHETIC OFFLINE TEST ONLY; not a price review or launch authority.\n",
@@ -845,9 +893,13 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             "source_sha256": hashlib.sha256(reconciliation_source.read_bytes()).hexdigest(),
             "reviewed_payload_sha256": candidate_costs.payload_sha256,
             "scope_id": stage["scope_id"], "status": "reviewed"}
-        temp_ledger.reconcile_cost_source(candidate_costs, review_evidence)
-        if v2_pair_reuse_temp and temp_ledger._read()["funding_remaining"] != expected_restored_free:
-            raise AssertionError("cost-source reconciliation added or removed funding after v2 restoration")
+        if v2_pair_reuse_temp:
+            temp_ledger.reconcile_cost_source(candidate_costs, review_evidence)
+            reconciled_state = temp_ledger._read()
+            if reconciled_state["funding_remaining"] != expected_restored_free:
+                raise AssertionError("cost-source reconciliation added or removed funding after v2 restoration")
+        else:
+            temp_ledger.reconcile_cost_source(candidate_costs, review_evidence)
     stage_results = Path(stage["results_root"])
     if stage_results.parent != isolated_results or stage_results.exists() is False:
         raise AssertionError("generated acceptance results must occupy one unique results/<stage-id> directory")
