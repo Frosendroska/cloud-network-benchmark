@@ -329,6 +329,35 @@ _PROTECTED_SSHD_LISTENER_CMDLINE_SHA256 = frozenset({
     "3bc4eb45b04e48e68e71fd8e2f9a9b03c375e334b52a767cd042a39721c05190",
 })
 
+# These three exact identities were independently observed in the O29 native
+# evidence. Keep their observation pins and cap anchors separate from the
+# historical four-reservation exception above.
+_O29_PROTECTED_PROC_OBSERVATION_PATH = "P29/native-protected-cwd-observation-O29-01.json"
+_O29_PROTECTED_PROC_OBSERVATION_SHA256 = "6e15a4d2bef80f70aac07f63647d6d41bbfa303dc684b68345b4f965e25c4758"
+_O29_PROTECTED_PROC_ANCESTRY_PATH = "P29/native-protected-cwd-ancestry-O29-01.json"
+_O29_PROTECTED_PROC_ANCESTRY_SHA256 = "cb9e741f0f9bc8eaf5bbf528f0c817b5dc5bdf1408eaac7bc4faf520b8163c04"
+_O29_PROTECTED_PROC_BOOT_ID = "3cbf27e6-d29f-452c-b29f-05ec3eb5f237"
+_O29_PROTECTED_PROC_UID = 25357
+_O29_PROTECTED_PROC_CLK_TCK = 100
+_O29_PROTECTED_PROC_CAP_START_MONOTONIC = {
+    _O29_RESERVATION_IDS[0]: 1491138.306796962,
+    _O29_RESERVATION_IDS[1]: 1491140.630296985,
+}
+_O29_PROTECTED_PROC_CAP_START_UTC = {
+    _O29_RESERVATION_IDS[0]: "2026-11-28T15:45:15.517395+00:00",
+    _O29_RESERVATION_IDS[1]: "2026-11-28T15:45:17.840894+00:00",
+}
+_O29_PROTECTED_PROC_CHAINS = {
+    3126005: _PROTECTED_PROC_CHAINS[3126005],
+    3126006: _PROTECTED_PROC_CHAINS[3126006],
+    3037065: (
+        (3037065, 25357, 3036939, 133094777, "64f9f9dfb401d7753ae68f6e659375efefbfbf1e52721e571d07fc716a505744"),
+        (3036939, 0, 3981, 133094735, "985d46efd0fbfdaea00309de54db5c770ef8caae78c9fbaed6e18f9e3832c114"),
+        (3981, 0, 1, 4207, "78f33eb567dbded8e0ed40803db83dc76ee5b132f1c0cb1c202865bbb7d34e26"),
+        (1, 0, 0, 221, "90ad10a68af6136035bdced327eba59509ab8f2e806699c3f6bd4fcd3ca7eac8"),
+    ),
+}
+
 
 @dataclass(frozen=True)
 class UnlaunchedCancellationEvidence:
@@ -1010,7 +1039,9 @@ def _verify_o29_owner(proof: UnlaunchedCancellationEvidence,
         isinstance(row, Mapping) and type(row.get("pid")) is int and row["pid"] > 0
         and type(row.get("uid")) is int and row["uid"] >= 0
         and type(row.get("start_ticks")) is int and row["start_ticks"] > 0
-        and isinstance(row.get("cwd"), str) and bool(row["cwd"])
+        and ((isinstance(row.get("cwd"), str) and bool(row["cwd"]))
+            or (row.get("cwd") is None
+                and _valid_o29_protected_exception_row(row, scan, proof.reservation_id)))
         and isinstance(row.get("cmdline_sha256"), str) and len(row["cmdline_sha256"]) == 64
         and isinstance(row.get("ancestry_pids"), list)
         and all(type(pid) is int and pid > 0 for pid in row["ancestry_pids"])
@@ -1298,9 +1329,38 @@ def _matches_protected_chain_identity(observed: Mapping[str, Any],
     return observed.get("cmdline_sha256") == cmd_sha
 
 
+def _o29_protected_proc_exception(proc: Path, pid: int, reservation_id: str,
+                                  boot_id: str) -> list[dict[str, Any]] | None:
+    """Re-read only the exact O29-observed cwd-denied identity and ancestry."""
+    chain = _O29_PROTECTED_PROC_CHAINS.get(pid)
+    cap_start = _O29_PROTECTED_PROC_CAP_START_MONOTONIC.get(reservation_id)
+    if (reservation_id not in _O29_RESERVATION_IDS or chain is None or cap_start is None
+            or boot_id != _O29_PROTECTED_PROC_BOOT_ID
+            or os.getuid() != _O29_PROTECTED_PROC_UID
+            or os.sysconf("SC_CLK_TCK") != _O29_PROTECTED_PROC_CLK_TCK
+            or len(_O29_PROTECTED_PROC_OBSERVATION_SHA256) != 64
+            or len(_O29_PROTECTED_PROC_ANCESTRY_SHA256) != 64):
+        return None
+    if any(start_ticks / _O29_PROTECTED_PROC_CLK_TCK >= cap_start
+            for _, _, _, start_ticks, _ in chain):
+        return None
+    live: list[dict[str, Any]] = []
+    try:
+        for expected in chain:
+            observed = _proc_identity(proc, expected[0])
+            if not _matches_protected_chain_identity(observed, expected):
+                return None
+            live.append(observed)
+    except (OSError, ValueError, StopIteration, IndexError):
+        return None
+    return live
+
+
 def _protected_proc_exception(proc: Path, pid: int, reservation_id: str,
                               boot_id: str) -> list[dict[str, Any]] | None:
     """Return exact live ancestry only for the pinned preexisting host services."""
+    if reservation_id in _O29_RESERVATION_IDS:
+        return _o29_protected_proc_exception(proc, pid, reservation_id, boot_id)
     chain = _PROTECTED_PROC_CHAINS.get(pid)
     cap_start = _PROTECTED_PROC_CAP_START_MONOTONIC.get(reservation_id)
     if (chain is None or cap_start is None or boot_id != _PROTECTED_PROC_BOOT_ID
@@ -1324,6 +1384,8 @@ def _protected_proc_exception(proc: Path, pid: int, reservation_id: str,
 
 def _valid_protected_exception_row(row: Mapping[str, Any], scan: Mapping[str, Any],
                                    reservation_id: str) -> bool:
+    if reservation_id in _O29_RESERVATION_IDS:
+        return _valid_o29_protected_exception_row(row, scan, reservation_id)
     chain = _PROTECTED_PROC_CHAINS.get(row.get("pid"))
     cap_start = _PROTECTED_PROC_CAP_START_MONOTONIC.get(reservation_id)
     ancestry = row.get("infrastructure_ancestry")
@@ -1341,6 +1403,40 @@ def _valid_protected_exception_row(row: Mapping[str, Any], scan: Mapping[str, An
                 "cap_start_monotonic": cap_start}
             or not isinstance(ancestry, list) or len(ancestry) != len(chain)
             or chain[0][3] / _PROTECTED_PROC_CLK_TCK >= cap_start):
+        return False
+    for observed, expected in zip(ancestry, chain):
+        if not isinstance(observed, Mapping) or not _matches_protected_chain_identity(observed, expected):
+            return False
+    return (row.get("uid"), row.get("start_ticks"), row.get("cmdline_sha256")) == (
+        chain[0][1], chain[0][3], chain[0][4])
+
+
+def _valid_o29_protected_exception_row(row: Mapping[str, Any], scan: Mapping[str, Any],
+                                       reservation_id: str) -> bool:
+    chain = _O29_PROTECTED_PROC_CHAINS.get(row.get("pid"))
+    cap_start = _O29_PROTECTED_PROC_CAP_START_MONOTONIC.get(reservation_id)
+    cap_utc = _O29_PROTECTED_PROC_CAP_START_UTC.get(reservation_id)
+    ancestry = row.get("infrastructure_ancestry")
+    expected_evidence = {
+        "observation_path": _O29_PROTECTED_PROC_OBSERVATION_PATH,
+        "observation_sha256": _O29_PROTECTED_PROC_OBSERVATION_SHA256,
+        "ancestry_path": _O29_PROTECTED_PROC_ANCESTRY_PATH,
+        "ancestry_sha256": _O29_PROTECTED_PROC_ANCESTRY_SHA256,
+        "boot_id": _O29_PROTECTED_PROC_BOOT_ID,
+        "uid": _O29_PROTECTED_PROC_UID,
+        "clock_ticks": _O29_PROTECTED_PROC_CLK_TCK,
+        "cap_started_at": cap_utc,
+        "cap_start_monotonic": cap_start,
+    }
+    if (reservation_id not in _O29_RESERVATION_IDS or chain is None or cap_start is None
+            or cap_utc is None or scan.get("boot_id") != _O29_PROTECTED_PROC_BOOT_ID
+            or scan.get("uid") != _O29_PROTECTED_PROC_UID
+            or row.get("cwd") is not None
+            or row.get("cwd_observation") != "permission_denied_preexisting_infrastructure"
+            or row.get("infrastructure_evidence") != expected_evidence
+            or not isinstance(ancestry, list) or len(ancestry) != len(chain)
+            or any(start_ticks / _O29_PROTECTED_PROC_CLK_TCK >= cap_start
+                   for _, _, _, start_ticks, _ in chain)):
         return False
     for observed, expected in zip(ancestry, chain):
         if not isinstance(observed, Mapping) or not _matches_protected_chain_identity(observed, expected):
@@ -1412,14 +1508,26 @@ def _live_proc_quiescence(stage_id: str, attempt_id: str,
         if exemption is not None:
             row["cwd_observation"] = "permission_denied_preexisting_infrastructure"
             row["infrastructure_ancestry"] = exemption
-            row["infrastructure_evidence"] = {
-                "observation_sha256": _PROTECTED_PROC_OBSERVATION_SHA256,
-                "ancestry_sha256": _PROTECTED_PROC_ANCESTRY_SHA256,
-                "boot_id": _PROTECTED_PROC_BOOT_ID,
-                "uid": _PROTECTED_PROC_UID,
-                "clock_ticks": _PROTECTED_PROC_CLK_TCK,
-                "cap_started_at": _PROTECTED_PROC_CAP_START_UTC[reservation_id],
-                "cap_start_monotonic": _PROTECTED_PROC_CAP_START_MONOTONIC[reservation_id]}
+            if reservation_id in _O29_RESERVATION_IDS:
+                row["infrastructure_evidence"] = {
+                    "observation_path": _O29_PROTECTED_PROC_OBSERVATION_PATH,
+                    "observation_sha256": _O29_PROTECTED_PROC_OBSERVATION_SHA256,
+                    "ancestry_path": _O29_PROTECTED_PROC_ANCESTRY_PATH,
+                    "ancestry_sha256": _O29_PROTECTED_PROC_ANCESTRY_SHA256,
+                    "boot_id": _O29_PROTECTED_PROC_BOOT_ID,
+                    "uid": _O29_PROTECTED_PROC_UID,
+                    "clock_ticks": _O29_PROTECTED_PROC_CLK_TCK,
+                    "cap_started_at": _O29_PROTECTED_PROC_CAP_START_UTC[reservation_id],
+                    "cap_start_monotonic": _O29_PROTECTED_PROC_CAP_START_MONOTONIC[reservation_id]}
+            else:
+                row["infrastructure_evidence"] = {
+                    "observation_sha256": _PROTECTED_PROC_OBSERVATION_SHA256,
+                    "ancestry_sha256": _PROTECTED_PROC_ANCESTRY_SHA256,
+                    "boot_id": _PROTECTED_PROC_BOOT_ID,
+                    "uid": _PROTECTED_PROC_UID,
+                    "clock_ticks": _PROTECTED_PROC_CLK_TCK,
+                    "cap_started_at": _PROTECTED_PROC_CAP_START_UTC[reservation_id],
+                    "cap_start_monotonic": _PROTECTED_PROC_CAP_START_MONOTONIC[reservation_id]}
         rows.append(row)
     if not complete or any(row["attempt_scope_match"] for row in rows):
         raise ValueError("live /proc scan is incomplete or finds an active campaign process")

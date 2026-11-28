@@ -223,6 +223,83 @@ def test_protected_cwd_exception_reads_each_live_ancestry_identity(tmp_path, mon
         tmp_path, 65770, RID, admission._PROTECTED_PROC_BOOT_ID) is None
 
 
+def test_o29_protected_cwd_exception_is_bound_to_both_caps_and_full_live_chain(
+        tmp_path, monkeypatch):
+    import cloud_network_benchmark.admission as admission
+
+    monkeypatch.setattr(admission.os, "getuid", lambda: admission._O29_PROTECTED_PROC_UID)
+    monkeypatch.setattr(admission.os, "sysconf", lambda _name: admission._O29_PROTECTED_PROC_CLK_TCK)
+    identities = {}
+    for chain in admission._O29_PROTECTED_PROC_CHAINS.values():
+        for pid, uid, ppid, start_ticks, cmd_sha in chain:
+            identities[pid] = {"pid": pid, "uid": uid, "ppid": ppid,
+                "start_ticks": start_ticks, "cmdline_sha256": cmd_sha,
+                "argv0": ("sshd -D [listener] 1 of 10-100 startups" if pid == 3981 else "captured"),
+                "argc": 1}
+    monkeypatch.setattr(admission, "_proc_identity", lambda _proc, pid: identities[pid])
+
+    for reservation_id in admission._O29_RESERVATION_IDS:
+        cap = admission._O29_PROTECTED_PROC_CAP_START_MONOTONIC[reservation_id]
+        for pid, chain in admission._O29_PROTECTED_PROC_CHAINS.items():
+            live = admission._o29_protected_proc_exception(
+                tmp_path, pid, reservation_id, admission._O29_PROTECTED_PROC_BOOT_ID)
+            assert live == [identities[item[0]] for item in chain]
+            row = {"pid": pid, "uid": chain[0][1], "start_ticks": chain[0][3],
+                "cmdline_sha256": chain[0][4], "cwd": None,
+                "cwd_observation": "permission_denied_preexisting_infrastructure",
+                "infrastructure_ancestry": live,
+                "infrastructure_evidence": {
+                    "observation_path": admission._O29_PROTECTED_PROC_OBSERVATION_PATH,
+                    "observation_sha256": admission._O29_PROTECTED_PROC_OBSERVATION_SHA256,
+                    "ancestry_path": admission._O29_PROTECTED_PROC_ANCESTRY_PATH,
+                    "ancestry_sha256": admission._O29_PROTECTED_PROC_ANCESTRY_SHA256,
+                    "boot_id": admission._O29_PROTECTED_PROC_BOOT_ID,
+                    "uid": admission._O29_PROTECTED_PROC_UID,
+                    "clock_ticks": admission._O29_PROTECTED_PROC_CLK_TCK,
+                    "cap_started_at": admission._O29_PROTECTED_PROC_CAP_START_UTC[reservation_id],
+                    "cap_start_monotonic": cap}}
+            scan = {"boot_id": admission._O29_PROTECTED_PROC_BOOT_ID,
+                "uid": admission._O29_PROTECTED_PROC_UID}
+            assert admission._valid_o29_protected_exception_row(row, scan, reservation_id)
+
+            changed = dict(row, pid=pid + 1)
+            assert not admission._valid_o29_protected_exception_row(changed, scan, reservation_id)
+            changed_chain = [dict(item) for item in live]
+            changed_chain[0]["start_ticks"] += 1
+            assert not admission._valid_o29_protected_exception_row(
+                dict(row, infrastructure_ancestry=changed_chain), scan, reservation_id)
+            changed_hash = [dict(item) for item in live]
+            changed_hash[0]["cmdline_sha256"] = "0" * 64
+            assert not admission._valid_o29_protected_exception_row(
+                dict(row, infrastructure_ancestry=changed_hash), scan, reservation_id)
+            assert not admission._valid_o29_protected_exception_row(
+                row, dict(scan, boot_id="other-boot"), reservation_id)
+            changed_evidence = dict(row["infrastructure_evidence"],
+                ancestry_sha256="0" * 64)
+            assert not admission._valid_o29_protected_exception_row(
+                dict(row, infrastructure_evidence=changed_evidence), scan, reservation_id)
+            for changed_key, bad_value in (("cap_started_at", "2026-11-28T15:45:15Z"),
+                    ("cap_start_monotonic", cap - 1), ("uid", 0), ("clock_ticks", 1)):
+                changed_evidence = dict(row["infrastructure_evidence"], **{changed_key: bad_value})
+                assert not admission._valid_o29_protected_exception_row(
+                    dict(row, infrastructure_evidence=changed_evidence), scan, reservation_id)
+
+    first_id = admission._O29_RESERVATION_IDS[0]
+    changed_live = dict(identities[3037065], start_ticks=133094778)
+    identities[3037065] = changed_live
+    assert admission._o29_protected_proc_exception(
+        tmp_path, 3037065, first_id, admission._O29_PROTECTED_PROC_BOOT_ID) is None
+    assert admission._o29_protected_proc_exception(
+        tmp_path, 3037065, first_id, "other-boot") is None
+    monkeypatch.setattr(admission.os, "getuid", lambda: admission._O29_PROTECTED_PROC_UID + 1)
+    assert admission._o29_protected_proc_exception(
+        tmp_path, 3037065, first_id, admission._O29_PROTECTED_PROC_BOOT_ID) is None
+    monkeypatch.setattr(admission.os, "getuid", lambda: admission._O29_PROTECTED_PROC_UID)
+    monkeypatch.setattr(admission.os, "sysconf", lambda _name: admission._O29_PROTECTED_PROC_CLK_TCK + 1)
+    assert admission._o29_protected_proc_exception(
+        tmp_path, 3037065, first_id, admission._O29_PROTECTED_PROC_BOOT_ID) is None
+
+
 def test_sshd_listener_title_normalization_is_exact_and_retains_live_hash():
     import cloud_network_benchmark.admission as admission
     original = "sshd -D [listener] 1 of 10-100 startups"
@@ -592,6 +669,11 @@ def _synthetic_o29_pair(tmp_path, monkeypatch, book):
     original_path.write_bytes(book.path.read_bytes())
     ledger_hash = hashlib.sha256(original_path.read_bytes()).hexdigest()
     monkeypatch.setattr(admission, "_O29_RESERVATION_IDS", ids)
+    monkeypatch.setattr(admission, "_O29_PROTECTED_PROC_CAP_START_MONOTONIC", {
+        ids[0]: 1491138.306796962, ids[1]: 1491140.630296985})
+    monkeypatch.setattr(admission, "_O29_PROTECTED_PROC_CAP_START_UTC", {
+        ids[0]: "2026-11-28T15:45:15.517395+00:00",
+        ids[1]: "2026-11-28T15:45:17.840894+00:00"})
     monkeypatch.setattr(admission, "_O29_STAGE_ID", stage)
     monkeypatch.setattr(admission, "_O29_SOURCE_COMMIT", source_commit)
     monkeypatch.setattr(admission, "_O29_SOURCE_TREE", source_tree)
@@ -649,12 +731,37 @@ def _synthetic_o29_pair(tmp_path, monkeypatch, book):
         actual_recovery_hash = _hash_write(recovery_path, recovery)
         recovery_hashes[rid] = actual_recovery_hash
         recoveries[rid] = recovery_path
+        process_rows = []
+        for protected_pid, protected_chain in admission._O29_PROTECTED_PROC_CHAINS.items():
+            ancestry = [{"pid": pid, "uid": uid, "ppid": ppid,
+                "start_ticks": ticks, "cmdline_sha256": cmd_sha,
+                "argv0": ("sshd -D [listener] 1 of 10-100 startups" if pid == 3981 else "captured"),
+                "argc": 1} for pid, uid, ppid, ticks, cmd_sha in protected_chain]
+            process_rows.append({"pid": protected_pid, "uid": protected_chain[0][1],
+                "start_ticks": protected_chain[0][3], "cwd": None,
+                "cmdline_sha256": protected_chain[0][4],
+                "ancestry_pids": [item[0] for item in protected_chain[1:]],
+                "attempt_scope_match": False,
+                "cwd_observation": "permission_denied_preexisting_infrastructure",
+                "infrastructure_ancestry": ancestry,
+                "infrastructure_evidence": {
+                    "observation_path": admission._O29_PROTECTED_PROC_OBSERVATION_PATH,
+                    "observation_sha256": admission._O29_PROTECTED_PROC_OBSERVATION_SHA256,
+                    "ancestry_path": admission._O29_PROTECTED_PROC_ANCESTRY_PATH,
+                    "ancestry_sha256": admission._O29_PROTECTED_PROC_ANCESTRY_SHA256,
+                    "boot_id": admission._O29_PROTECTED_PROC_BOOT_ID,
+                    "uid": admission._O29_PROTECTED_PROC_UID,
+                    "clock_ticks": admission._O29_PROTECTED_PROC_CLK_TCK,
+                    "cap_started_at": admission._O29_PROTECTED_PROC_CAP_START_UTC[rid],
+                    "cap_start_monotonic": admission._O29_PROTECTED_PROC_CAP_START_MONOTONIC[rid]}})
         owner = {"attempt_id": identity["attempt_id"],
             "controller_session_id": recovery["controller_session_id"], "state": "terminal",
             "active_processes": [], "observed_at": datetime.now(timezone.utc).isoformat(),
             "proc_scan": {"proc_root": "/proc", "complete": True,
-                "attempt_id": identity["attempt_id"], "boot_id": "synthetic-boot",
-                "uid": os.getuid(), "process_count": 0, "processes": []},
+                "attempt_id": identity["attempt_id"],
+                "boot_id": admission._O29_PROTECTED_PROC_BOOT_ID,
+                "uid": admission._O29_PROTECTED_PROC_UID,
+                "process_count": len(process_rows), "processes": process_rows},
             "locks": {"driver": {"path": str(driver_path), "held_exclusive": True,
                     "device": driver_stat.st_dev, "inode": driver_stat.st_ino},
                 "journal": {"path": str(journal_path), "held_exclusive": True,

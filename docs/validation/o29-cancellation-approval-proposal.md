@@ -25,8 +25,18 @@ creation, no transfer, no incurred charge, and no prior release. Proof must
 also establish fresh controller quiescence, both campaign locks, complete
 sourced cleanup, exact original funding deltas, and retained original rows
 and history. Any write, accepted review/approval, creation, transfer, nonzero
-or unknown liability, active process/lock, cleanup gap, altered funding, or
-duplicate release blocks the pair.
+or unknown liability, active campaign process/lock, unrecognized or changed
+host process, cleanup gap, altered funding, or duplicate release blocks the
+pair.
+
+The O29 full `/proc` scan admits a permission-denied working directory only
+for the three exact identities and complete ancestry pinned by
+`P29/native-protected-cwd-observation-O29-01.json` and
+`P29/native-protected-cwd-ancestry-O29-01.json`. It re-reads every identity and
+requires the captured boot ID, UID, clock rate, and each original O29 cap
+anchor. Any PID/start/hash/ancestry or host-context difference, or any other
+unreadable process, keeps the scan inconclusive. The historical four-case
+exception and its pins remain unchanged.
 
 ## Required genuine authorization source
 
