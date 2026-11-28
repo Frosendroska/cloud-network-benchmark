@@ -272,14 +272,26 @@ class AuxiliaryCleanupCohort:
                 or outcomes[1].get("evidence_sha256") != receipt["unknown_outcome_sha256"]
                 or receipt["unknown_outcome_sha256"] != receipt["unknown_absence_result_sha256"]
                 or receipt["group_delete_action_id"] == receipt["unknown_absence_action_id"]
-                or not isinstance(claim.get("bounded_recovery_deadline_monotonic"), (int, float))):
+                or not isinstance(claim.get("late_recovery"), bool)
+                or (claim.get("late_recovery") is True and (isinstance(
+                    claim.get("bounded_recovery_deadline_monotonic"), bool)
+                    or not isinstance(claim.get("bounded_recovery_deadline_monotonic"), (int, float))))
+                or (claim.get("bounded_recovery_deadline_monotonic") is not None and (
+                    isinstance(claim.get("bounded_recovery_deadline_monotonic"), bool)
+                    or not isinstance(claim.get("bounded_recovery_deadline_monotonic"), (int, float))))):
             raise ValueError("Azure unknown group reconciliation is not for the exact terminal two-outcome claim")
         if state.get("group_only_recovery_intent") is not None or state.get("group_only_recovery_receipt") is not None:
             raise ValueError("Azure unknown group reconciliation cannot mix with group-only recovery history")
-        if any(not isinstance(row, dict) or row.get("state") != "parent_absent"
-                or not is_sha256(row.get("baseline_sha256")) or not is_sha256(row.get("activity_sha256"))
-                for row in state.get("owners", {}).values()):
+        if (set(state.get("owners", {})) != {owner_key(row) for row in self.spec["owners"]}
+                or any(not isinstance(row, dict) or row.get("state") != "parent_absent"
+                    or not is_sha256(row.get("baseline_sha256")) or not is_sha256(row.get("activity_sha256"))
+                    for row in state.get("owners", {}).values())):
             raise ValueError("Azure unknown group reconciliation lacks both exact owner absence proofs")
+        owner_deadlines = [row.get("deadline_monotonic") for row in state.get("owners", {}).values()]
+        if (not owner_deadlines or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(float(value)) for value in owner_deadlines)):
+            raise ValueError("Azure unknown group reconciliation lacks original owner deadline anchors")
+        original_deadline = min(float(value) for value in owner_deadlines)
         for owner in self.spec["owners"]:
             key = owner_key(owner)
             proof = receipt["owner_absence_proofs"].get(key)

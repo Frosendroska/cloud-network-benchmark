@@ -2840,12 +2840,15 @@ def _unknown_group_reconciliation_evidence(spec: dict[str, Any], readback_path: 
     cohort_sha = hashlib.sha256(cohort_bytes).hexdigest()
     state = cohort.read_snapshot()
     claim, outcomes = state.get("claim"), state.get("outcomes")
+    recovery_deadline = claim.get("bounded_recovery_deadline_monotonic") if isinstance(claim, dict) else None
     if (not isinstance(claim, dict) or claim.get("state") != "unknown"
-            or claim.get("late_recovery") is not True
+            or not isinstance(claim.get("late_recovery"), bool)
+            or (claim.get("late_recovery") is True and (isinstance(recovery_deadline, bool)
+                or not isinstance(recovery_deadline, (int, float)) or not isfinite(float(recovery_deadline))))
             or not isinstance(outcomes, list) or len(outcomes) != 2
             or state.get("group_only_recovery_intent") is not None
             or state.get("group_only_recovery_receipt") is not None):
-        raise ValueError("Azure reconciliation only accepts the exact original late unknown-delete cohort")
+        raise ValueError("Azure reconciliation only accepts the exact original unknown-delete cohort")
     if set(state.get("owners", {})) != {owner_key(owner) for owner in spec["owners"]}:
         raise ValueError("Azure reconciliation lacks both original cohort owners")
     owner_proofs: dict[str, Any] = {}
@@ -2956,6 +2959,18 @@ def _unknown_group_reconciliation_evidence(spec: dict[str, Any], readback_path: 
     absence_started, absence_finished = absence_result.started_at.astimezone(UTC), absence_result.finished_at.astimezone(UTC)
     if not (delete_started <= delete_finished <= absence_started <= absence_finished <= observed_at):
         raise ValueError("saved one-shot group deletion/readback chronology is invalid")
+    delete_finished_monotonic = delete_result.monotonic_finished
+    owner_deadlines = [row.get("deadline_monotonic") for row in state.get("owners", {}).values()]
+    if (isinstance(delete_finished_monotonic, bool) or not isinstance(delete_finished_monotonic, (int, float))
+            or not isfinite(float(delete_finished_monotonic)) or not owner_deadlines
+            or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                or not isfinite(float(value)) for value in owner_deadlines)):
+        raise ValueError("saved group deletion lacks its original monotonic owner deadline evidence")
+    original_owner_deadline = min(float(value) for value in owner_deadlines)
+    permitted_deadline = (float(recovery_deadline) if claim.get("late_recovery") is True
+        else original_owner_deadline)
+    if delete_finished_monotonic > permitted_deadline:
+        raise PermissionError("saved group deletion exceeded its original owner or bounded recovery deadline")
     card = json.loads(Path(spec["authorization"]["card_path"]).read_text(encoding="utf-8"))
     card_start = datetime.fromisoformat(card["not_before_utc"].replace("Z", "+00:00")).astimezone(UTC)
     card_end = datetime.fromisoformat(card["not_after_utc"].replace("Z", "+00:00")).astimezone(UTC)

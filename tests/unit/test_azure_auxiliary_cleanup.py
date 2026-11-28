@@ -282,23 +282,27 @@ def test_claim_terminal_outcome_cannot_be_retried(tmp_path):
             typed_404_identity=WATCHER)
 
 
-def test_unknown_group_reconciliation_appends_separate_receipt_without_rewriting_history(tmp_path):
+@pytest.mark.parametrize("late_recovery", [False, True])
+def test_unknown_group_reconciliation_appends_separate_receipt_without_rewriting_history(tmp_path, late_recovery):
     spec = _spec(tmp_path)
     cohort = AuxiliaryCleanupCohort(spec)
     for index, owner in enumerate(spec["owners"]):
         cohort.register_absent(owner, baseline_sha256=hashlib.sha256(f"b{index}".encode()).hexdigest(),
             activity_sha256=hashlib.sha256(f"a{index}".encode()).hexdigest(), deadline_monotonic=100.0)
-    claim_id = cohort.claim_leaf(now_monotonic=1.0, bounded_recovery_deadline_monotonic=90.0)
+    claim_now = 101.0 if late_recovery else 1.0
+    bounded = 120.0 if late_recovery else None
+    claim_id = cohort.claim_leaf(now_monotonic=claim_now, bounded_recovery_deadline_monotonic=bounded)
     leaf_hash = hashlib.sha256(b"leaf typed 404").hexdigest()
     unknown_hash = hashlib.sha256(b"immediate group exists true").hexdigest()
+    leaf_now, group_claim_now, group_outcome_now = ((102.0, 103.0, 104.0) if late_recovery else (2.0, 3.0, 4.0))
     cohort.record_outcome(claim_id, action="leaf_delete", identity=WATCHER, outcome="succeeded",
-        evidence_sha256=leaf_hash, now_monotonic=2.0, typed_404_identity=WATCHER,
-        bounded_recovery_deadline_monotonic=90.0)
-    assert cohort.claim_group(claim_id, now_monotonic=3.0,
-        bounded_recovery_deadline_monotonic=90.0)
+        evidence_sha256=leaf_hash, now_monotonic=leaf_now, typed_404_identity=WATCHER,
+        bounded_recovery_deadline_monotonic=bounded)
+    assert cohort.claim_group(claim_id, now_monotonic=group_claim_now,
+        bounded_recovery_deadline_monotonic=bounded)
     cohort.record_outcome(claim_id, action="group_delete", identity=GROUP, outcome="unknown",
-        evidence_sha256=unknown_hash, now_monotonic=4.0,
-        bounded_recovery_deadline_monotonic=90.0)
+        evidence_sha256=unknown_hash, now_monotonic=group_outcome_now,
+        bounded_recovery_deadline_monotonic=bounded)
     original = cohort.path.read_bytes()
     original_state = cohort.read_snapshot()
     proofs = {}
@@ -325,6 +329,7 @@ def test_unknown_group_reconciliation_appends_separate_receipt_without_rewriting
     payload["receipt_sha256"] = hashlib.sha256(canonical(payload)).hexdigest()
     receipt_path = cohort.append_unknown_group_reconciliation(payload)
     assert receipt_path.is_file()
+    assert "group_delete_finished_monotonic" not in payload
     assert cohort.path.read_bytes() == original
     after = cohort.read_snapshot()
     assert after["claim"] == original_state["claim"]
