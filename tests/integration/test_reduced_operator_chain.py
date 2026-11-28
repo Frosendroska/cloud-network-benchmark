@@ -367,6 +367,31 @@ def _synthetic_identity_command(argv, **kwargs):
     raise AssertionError(f"unexpected identity command: {command!r}")
 
 
+def _install_exact_temp_ledger_snapshot(source: Path, destination: Path, *, scope_id: str):
+    """Create a real ledger lock, then install immutable bytes under that lock."""
+    from cloud_network_benchmark.admission import BudgetLedger, load_cost_inputs, _release_ledger_lock
+    destination.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    bootstrap = load_cost_inputs(Path(__file__).parents[1] / "fixtures/f11/cost-inputs.json")
+    book = BudgetLedger(destination, scope_id=scope_id,
+        utc_now=lambda: datetime.now(timezone.utc), monotonic_now=time.monotonic,
+        controller_session_id="v2-pair-integration-temp-copy")
+    book.initialize(bootstrap)
+    raw = source.read_bytes()
+    fd = book._lock()
+    try:
+        install = destination.with_name(destination.name + ".exact-install")
+        with install.open("wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        install.chmod(0o600)
+        os.replace(install, destination)
+        destination.chmod(0o600)
+    finally:
+        _release_ledger_lock(fd)
+    return book
+
+
 def test_reduced_operator_chain_generates_and_activates_typed_draft(
         repository_root, tmp_path, monkeypatch, request):
     from cloud_network_benchmark import campaign_inputs
@@ -994,7 +1019,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         from cloud_network_benchmark.lifecycle_runtime import build_admission_request
         proof_dir = tmp_path / "v2-identical-pair-reservation"
         proof_dir.mkdir(mode=0o700)
-        proof_path = _private_copy(str(copied_ledger_path), proof_dir, full_ledger=True)
+        proof_path = proof_dir / "ledger.json"
+        _install_exact_temp_ledger_snapshot(copied_ledger_path, proof_path,
+            scope_id=stage["scope_id"])
         proof_book = BudgetLedger(proof_path, scope_id=stage["scope_id"], utc_now=lambda: now,
             monotonic_now=time.monotonic, controller_session_id=stage["controller_session_id"])
         proof_state = proof_book._read()
@@ -1062,7 +1089,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         from cloud_network_benchmark.contracts.common import Provider
         open_dir = tmp_path / "v2-open-cleanup-negative"
         open_dir.mkdir(mode=0o700)
-        open_path = _private_copy(str(proof_path), open_dir, full_ledger=True)
+        open_path = open_dir / "ledger.json"
+        _install_exact_temp_ledger_snapshot(proof_path, open_path, scope_id=stage["scope_id"])
         open_book = BudgetLedger(open_path, scope_id=stage["scope_id"], utc_now=lambda: now,
             monotonic_now=time.monotonic, controller_session_id=stage["controller_session_id"])
         marker = tmp_path / "SYNTHETIC-TEMP-CLEANUP-OPEN.txt"
