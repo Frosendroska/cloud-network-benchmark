@@ -1336,12 +1336,15 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     if native_history and retry_cap_removal_path:
         # Negative only: derive the candidate shape from the production snapshot,
         # then prove a real retained predecessor with reopened cleanup blocks it.
+        # Keep the genuine current typed card/stage context so history validation
+        # reaches the predecessor state check rather than rejecting a forged card.
         successor_snapshot = copy.deepcopy(authorized_record["financial"])
-        successor_snapshot["authority"]["sha256"] = "f" * 64
-        successor_snapshot["stage_id"] = "SYNTHETIC-O4-CLEANUP-NEGATIVE"
-        successor_snapshot["gross_eur"] = successor_snapshot["cash_eur"] = "0"
-        successor_snapshot["providers_eur"] = dict.fromkeys(
-            successor_snapshot["providers_eur"], "0")
+        if not o21_mode:
+            successor_snapshot["authority"]["sha256"] = "f" * 64
+            successor_snapshot["stage_id"] = "SYNTHETIC-O4-CLEANUP-NEGATIVE"
+            successor_snapshot["gross_eur"] = successor_snapshot["cash_eur"] = "0"
+            successor_snapshot["providers_eur"] = dict.fromkeys(
+                successor_snapshot["providers_eur"], "0")
         predecessor_id, _predecessor = next((rid, record) for rid, record
             in ledger_state["reservations"].items()
             if record.get("financial", {}).get("continuation_authorization", {}).get("sha256")
