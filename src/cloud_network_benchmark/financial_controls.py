@@ -10,6 +10,7 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, Mapping
 
@@ -68,6 +69,20 @@ def _unique(pairs):
             raise FinancialError('financial_duplicate_key')
         result[key] = value
     return result
+
+
+@lru_cache(maxsize=2)
+def _closed_ledger_anchor_summary(raw: bytes) -> tuple[Any, bool, bool]:
+    """Parse only the immutable anchor fields after each Source hash check."""
+    state = json.loads(raw, object_pairs_hook=_unique,
+        parse_constant=lambda _: (_ for _ in ()).throw(FinancialError('financial_amount_invalid')))
+    if not isinstance(state, dict):
+        raise FinancialError('financial_source_invalid')
+    revision = state.get('revision')
+    if isinstance(revision, bool) or not isinstance(revision, int):
+        raise FinancialError('financial_source_invalid')
+    return (revision, state.get('cleanup_open') == [],
+            state.get('cleanup_blocked') == [])
 
 
 class StrictModel(BaseModel):
@@ -647,7 +662,8 @@ def _validate_bounded_successor_timing_v2(
         if not isinstance(anchor, dict) or set(anchor) != {'path', 'revision', 'sha256'}:
             raise ValueError('invalid closed ledger anchor')
         anchor_ref = Source(path=anchor['path'], sha256=anchor['sha256'])
-        closed_ledger = json.loads(anchor_ref.read(), object_pairs_hook=_unique)
+        closed_ledger_revision, cleanup_open_empty, cleanup_blocked_empty = (
+            _closed_ledger_anchor_summary(anchor_ref.read()))
         unlaunched_ref = Source.model_validate(payload['unlaunched_preparation_closeout'])
         unlaunched_payload = unlaunched_ref.json()
         superseded_data = preparation['supersedes_unused_preparation_proposal']
@@ -668,7 +684,6 @@ def _validate_bounded_successor_timing_v2(
     quote_name = 'fresh-price-'
     if (not isinstance(preparation.get('current_closed_ledger_anchor'), dict)
             or not isinstance(preparation.get('standing_human_sources'), dict)
-            or not isinstance(closed_ledger, dict)
             or Path(preparation_ref.path).parent != Path(ref.path).parent
             or not Path(preparation_ref.path).name.startswith(preparation_name)
             or not Path(preparation_ref.path).name.endswith('.json')
@@ -795,8 +810,8 @@ def _validate_bounded_successor_timing_v2(
             or payload.get('proposed_period_only_not_a_passing_run_or_standalone_launch_approval') is not True
             or payload.get('shared_ledger_and_all_retained_commitments_rechecked_for_each_case') is not True
             or payload.get('typed_card_and_both_parent_timing_quote_source_binding_required') is not True
-            or closed_ledger.get('revision') != anchor.get('revision')
-            or closed_ledger.get('cleanup_open') != [] or closed_ledger.get('cleanup_blocked') != []):
+            or closed_ledger_revision != anchor.get('revision')
+            or not cleanup_open_empty or not cleanup_blocked_empty):
         raise FinancialError('financial_amendment_invalid')
     if (price_source.path, price_source.sha256) != (quote_ref.path, quote_ref.sha256):
         normalized = price_source.json()

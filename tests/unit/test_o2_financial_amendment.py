@@ -756,6 +756,43 @@ def test_successor_timing_v2_rejects_unowned_source_path(tmp_path):
             now=now, end=now, existing_authorization=False)
 
 
+def test_closed_anchor_summary_reuses_verified_bytes_and_rechecks_source(tmp_path):
+    raw = json.dumps({"revision": 870, "cleanup_open": [], "cleanup_blocked": [],
+        "reservations": {"retained": {"financial": {"gross_eur": "1.00"}}}},
+        sort_keys=True).encode()
+    path = tmp_path / "closed-anchor.json"
+    path.write_bytes(raw)
+    source = fc.Source(path=str(path), sha256=hashlib.sha256(raw).hexdigest())
+    fc._closed_ledger_anchor_summary.cache_clear()
+    try:
+        first = fc._closed_ledger_anchor_summary(source.read())
+        second = fc._closed_ledger_anchor_summary(source.read())
+        assert first == second == (870, True, True)
+        assert fc._closed_ledger_anchor_summary.cache_info().misses == 1
+        assert fc._closed_ledger_anchor_summary.cache_info().hits == 1
+
+        path.write_text(json.dumps({"revision": 870, "cleanup_open": ["x"],
+            "cleanup_blocked": []}), encoding="utf-8")
+        with pytest.raises(fc.FinancialError, match="financial_source_changed"):
+            fc._closed_ledger_anchor_summary(source.read())
+        assert fc._closed_ledger_anchor_summary.cache_info().hits == 1
+    finally:
+        fc._closed_ledger_anchor_summary.cache_clear()
+
+
+def test_closed_anchor_summary_rejects_duplicate_and_open_cleanup_state():
+    fc._closed_ledger_anchor_summary.cache_clear()
+    try:
+        duplicate = b'{"revision":870,"revision":871,"cleanup_open":[],"cleanup_blocked":[]}'
+        with pytest.raises(fc.FinancialError, match="financial_duplicate_key"):
+            fc._closed_ledger_anchor_summary(duplicate)
+        open_cleanup = json.dumps({"revision": 870, "cleanup_open": ["x"],
+            "cleanup_blocked": []}, sort_keys=True).encode()
+        assert fc._closed_ledger_anchor_summary(open_cleanup) == (870, False, True)
+    finally:
+        fc._closed_ledger_anchor_summary.cache_clear()
+
+
 @pytest.mark.parametrize("mutation,expected", [
     ("missing_timing", "financial_amendment_invalid"),
     ("wrong_budget_source", "financial_amendment_invalid"),
