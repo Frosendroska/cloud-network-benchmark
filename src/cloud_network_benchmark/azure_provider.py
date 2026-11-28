@@ -3875,8 +3875,22 @@ def _register_expiry_impl(deployment: ProviderDeploymentInput, request: ExpiryRe
         provider_metadata=StructuredEvidence(value=metadata))
 
 
+def _remaining_registered_expiry_budget_seconds(options: AzureRuntimeOptions, expiry: ExpiryEvidence,
+        provision_deadline_monotonic: float, clock: Callable[[], float],
+        utc_now: Callable[[], datetime]) -> float:
+    """Return remaining provision/cap/registered-stop time without moving any anchor."""
+    deadline = min(options.cap_deadline_monotonic,
+        options.workflow_stage_deadline_monotonic
+        if options.workflow_stage_deadline_monotonic is not None else options.cap_deadline_monotonic,
+        provision_deadline_monotonic)
+    return min(deadline - clock(),
+        (expiry.expires_at.value - utc_now().astimezone(UTC)).total_seconds())
+
+
 def _verify_registered_expiry(deployment: ProviderDeploymentInput, options: AzureRuntimeOptions, root: Path,
-                              runner: CommandRunner, clock: Callable[[], float], now: datetime) -> None:
+                              runner: CommandRunner, clock: Callable[[], float], now: datetime,
+                              utc_now: Callable[[], datetime],
+                              provision_deadline_monotonic: float) -> None:
     expiry = deployment.expiry.value
     if expiry is None or not expiry.provider_metadata.value:
         raise ValueError("registered expiry metadata is missing")
@@ -3933,7 +3947,34 @@ def _verify_registered_expiry(deployment: ProviderDeploymentInput, options: Azur
             or assignment.get("scope","").lower()!=m.get("resource_group_id","").lower()
             or assignment.get("roleDefinitionId","").lower()!=m.get("role_definition_id","").lower()):
         raise RuntimeError("registered expiry role assignment is absent or changed")
-    roles = json.loads(_command(runner, options, root, ["az", "role", "definition", "list", "--name", m["resource_group"]+"-deallocate-only", "--output", "json"], "expiry_role_definition_recheck", clock).stdout or "[]")
+    role_list_argv = ["az", "role", "definition", "list", "--name", m["resource_group"]+"-deallocate-only", "--output", "json"]
+    role_read_deadline = min(provision_deadline_monotonic,
+        options.workflow_stage_deadline_monotonic
+        if options.workflow_stage_deadline_monotonic is not None else provision_deadline_monotonic)
+    role_read_options = options.model_copy(update={
+        "workflow_stage_deadline_monotonic": role_read_deadline})
+    roles: Any
+    while True:
+        role_result = _command(runner, role_read_options, root, role_list_argv,
+            "expiry_role_definition_recheck", clock)
+        if not role_result.stdout.strip():
+            raise RuntimeError("registered expiry custom role readback is blank or malformed")
+        try:
+            roles = json.loads(role_result.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("registered expiry custom role readback is malformed") from exc
+        if not isinstance(roles, list) or any(not isinstance(item, dict) for item in roles):
+            raise RuntimeError("registered expiry custom role readback is malformed")
+        if roles:
+            break
+        remaining = _remaining_registered_expiry_budget_seconds(
+            options, expiry, provision_deadline_monotonic, clock, utc_now)
+        if remaining <= 0.25:
+            break
+        time.sleep(min(1.0, remaining - 0.25))
+        if _remaining_registered_expiry_budget_seconds(
+                options, expiry, provision_deadline_monotonic, clock, utc_now) <= 0.25:
+            break
     role = next((x for x in roles if x.get("id", "").lower() == m.get("role_definition_id", "").lower()), None)
     permissions = role.get("permissions", []) if role else []
     if (role is None or [scope.lower() for scope in role.get("assignableScopes",[])] != [m["resource_group_id"].lower()] or len(permissions) != 1
@@ -4173,7 +4214,8 @@ def provision(deployment: ProviderDeploymentInput, options: AzureRuntimeOptions,
     try:
         _tf(root,options,runner,clock,"terraform/azure/pair","init","-input=false",action="pair_init")
         # Expiry readbacks and pair initialization may consume meaningful cap time.
-        _verify_registered_expiry(deployment,options,root,runner,clock,now)
+        _verify_registered_expiry(deployment,options,root,runner,clock,now,utc_now,
+            provision_deadline_monotonic)
         fresh_utc=utc_now().astimezone(UTC); fresh_mono=clock()
         _validate_request(deployment,options,fresh_utc,fresh_mono,require_registered=True)
         if provision_deadline_monotonic-fresh_mono <= 0:

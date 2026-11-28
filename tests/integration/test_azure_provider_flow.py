@@ -449,11 +449,14 @@ class AutomationRunner:
     def __init__(self, deployment_input, options_input, now, fail_at=None, publish_delay=0, bad_key_for=None, wrong_vm_id_for=None,
                  stale_nonce_for=None, image_architecture="x64", wrong_role_definition=False,
                  image_publisher="Canonical", image_offer=None, image_sku=None, vm_image_mismatch=False,
+                 expiry_role_definition_empty_reads=0, expiry_role_definition_failure=None,
                  image_os="Linux", module_recheck=None, marketplace_response=None, schedule_timezone=None):
         self.d=deployment_input; self.o=options_input; self.now=now; self.fail_at=fail_at; self.publish_delay=publish_delay; self.bad_key_for=bad_key_for; self.wrong_vm_id_for=wrong_vm_id_for
         self.stale_nonce_for=stale_nonce_for; self.image_architecture=image_architecture; self.wrong_role_definition=wrong_role_definition
         self.image_publisher=image_publisher; self.image_offer=image_offer; self.image_sku=image_sku; self.vm_image_mismatch=vm_image_mismatch
         self.image_os=image_os; self.module_recheck=module_recheck; self.marketplace_response=marketplace_response
+        self.expiry_role_definition_empty_reads=expiry_role_definition_empty_reads
+        self.expiry_role_definition_failure=expiry_role_definition_failure
         self.schedule_timezone=schedule_timezone
         self.publish_reads=0; self.requests=[]; self.script=""; self.schedule={}; self.binding={}; self.tamper_recheck=None
         self.name=_slug(deployment_input)
@@ -518,7 +521,26 @@ class AutomationRunner:
         elif request.action_type=="role_definition_readback":
             out=json.dumps([{"id":self.role_id,"assignableScopes":[self.group_id],"permissions":[{"actions":["Microsoft.Compute/virtualMachines/read","Microsoft.Compute/virtualMachines/instanceView/read","Microsoft.Compute/virtualMachines/deallocate/action"],"notActions":[],"dataActions":[],"notDataActions":[]}]}])
         elif request.action_type=="expiry_role_definition_recheck":
-            out=json.dumps([{"id":self.role_id,"assignableScopes":[self.group_id],"permissions":[{"actions":["Microsoft.Compute/virtualMachines/read","Microsoft.Compute/virtualMachines/instanceView/read","Microsoft.Compute/virtualMachines/deallocate/action"],"notActions":[],"dataActions":[],"notDataActions":[]}]}])
+            if self.expiry_role_definition_failure=="authorization":
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
+                    started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=1,stdout="",
+                    stderr="ERROR: (AuthorizationFailed) role definition readback denied")
+            if self.expiry_role_definition_failure=="malformed":
+                out="{"
+            elif self.expiry_role_definition_failure=="blank":
+                out=""
+            elif self.expiry_role_definition_failure in {"wrong_identity","broader"}:
+                role={"id":self.role_id,"assignableScopes":[self.group_id],"permissions":[{"actions":[
+                    "Microsoft.Compute/virtualMachines/read","Microsoft.Compute/virtualMachines/instanceView/read",
+                    "Microsoft.Compute/virtualMachines/deallocate/action"],"notActions":[],"dataActions":[],"notDataActions":[]}]}
+                if self.expiry_role_definition_failure=="wrong_identity": role["id"] += "-foreign"
+                else: role["permissions"][0]["actions"].append("Microsoft.Compute/virtualMachines/delete")
+                out=json.dumps([role])
+            elif self.expiry_role_definition_empty_reads!=0:
+                if self.expiry_role_definition_empty_reads>0: self.expiry_role_definition_empty_reads-=1
+                out="[]"
+            else:
+                out=json.dumps([{"id":self.role_id,"assignableScopes":[self.group_id],"permissions":[{"actions":["Microsoft.Compute/virtualMachines/read","Microsoft.Compute/virtualMachines/instanceView/read","Microsoft.Compute/virtualMachines/deallocate/action"],"notActions":[],"dataActions":[],"notDataActions":[]}]}])
         elif request.action_type=="automation_module_readback": out=json.dumps({"properties":{"provisioningState":"Succeeded","version":"3.0.0"}})
         elif request.action_type=="expiry_module_recheck": out=json.dumps(self.module_recheck if self.module_recheck is not None else {"properties":{"provisioningState":"Succeeded","version":"3.0.0"}})
         elif request.action_type in {"automation_account_readback","expiry_account_recheck"}: out=json.dumps({"location":self.d.vm_a.region,"identity":{"type":"SystemAssigned","principalId":"00000000-0000-0000-0000-000000000003"}})
@@ -3936,6 +3958,90 @@ def test_provision_rechecks_schedule_binding_and_role_before_pair_apply(reposito
     result=provision(registered,o,runner,clock=lambda:2.0,utc_now=lambda:now+timedelta(seconds=1))
     assert result.cleanup_required and result.deployment is None and result.failures
     assert "pair_apply" not in [r.action_type for r in runner.requests]
+
+
+def test_provision_retries_only_empty_expiry_role_recheck_until_exact_role_appears(
+        repository_root: Path,tmp_path: Path,monkeypatch):
+    d=deployment(repository_root); now=datetime.now(timezone.utc)
+    o=options(tmp_path,d.admission.priority)
+    o=AzureRuntimeOptions.model_validate({**o.model_dump(),"retry_end_at":now+timedelta(minutes=17)})
+    registration=AutomationRunner(d,o,now)
+    expiry=register_expiry(d,expiry_request(d,o,now+timedelta(minutes=16)),o,registration,
+        clock=lambda:1.,utc_now=lambda:now)
+    runner=AutomationRunner(d,o,now,expiry_role_definition_empty_reads=1)
+    runner.script=registration.script; runner.schedule=registration.schedule; runner.binding=registration.binding
+    runner.publish_reads=registration.publish_reads
+    mono=[2.]; wall=[now+timedelta(seconds=1)]
+    def fake_sleep(seconds):
+        mono[0]+=seconds; wall[0]+=timedelta(seconds=seconds); runner.now=wall[0]
+    monkeypatch.setattr(azure_provider.time,"sleep",fake_sleep)
+    registered=d.model_copy(update={"expiry":type(d.expiry)(value=expiry)})
+    result=provision(registered,o,runner,clock=lambda:mono[0],utc_now=lambda:wall[0])
+    actions=[request.action_type for request in runner.requests]
+    assert result.deployment is not None and result.cleanup_required, result.failures
+    assert actions.count("expiry_role_definition_recheck")==2
+    assert actions.count("pair_apply")==1
+
+
+def test_provision_stops_empty_expiry_role_rechecks_at_original_stage_deadline(
+        repository_root: Path,tmp_path: Path,monkeypatch):
+    d=deployment(repository_root); now=datetime.now(timezone.utc)
+    d=d.model_copy(update={"provisioning_timeout_seconds":1.5})
+    o=options(tmp_path,d.admission.priority)
+    o=AzureRuntimeOptions.model_validate({**o.model_dump(),"retry_end_at":now+timedelta(minutes=17)})
+    registration=AutomationRunner(d,o,now)
+    expiry=register_expiry(d,expiry_request(d,o,now+timedelta(minutes=16)),o,registration,
+        clock=lambda:1.,utc_now=lambda:now)
+    runner=AutomationRunner(d,o,now,expiry_role_definition_empty_reads=-1)
+    runner.script=registration.script; runner.schedule=registration.schedule; runner.binding=registration.binding
+    runner.publish_reads=registration.publish_reads
+    mono=[2.]; wall=[now+timedelta(seconds=1)]
+    registered=d.model_copy(update={"expiry":type(d.expiry)(value=expiry)})
+    assert registered.admission.workflow_profile is None
+    assert o.workflow_stage_deadline_monotonic is None
+    original_run=runner.run
+    observed=[]
+    def run(request):
+        observed.append((mono[0],request.action_type,request.timeout_seconds))
+        result=original_run(request)
+        if request.action_type=="pair_init":
+            mono[0]+=0.1; wall[0]+=timedelta(seconds=0.1); runner.now=wall[0]
+        return result
+    runner.run=run
+    def fake_sleep(seconds):
+        mono[0]+=seconds; wall[0]+=timedelta(seconds=seconds); runner.now=wall[0]
+    monkeypatch.setattr(azure_provider.time,"sleep",fake_sleep)
+    result=provision(registered,o,runner,clock=lambda:mono[0],utc_now=lambda:wall[0])
+    actions=[request.action_type for request in runner.requests]
+    assert result.cleanup_required and result.deployment is None and result.failures
+    assert "registered expiry custom role is absent" in result.failures[0].message
+    rechecks=[(observed_at,timeout) for observed_at,action,timeout in observed
+        if action=="expiry_role_definition_recheck"]
+    assert 1 < len(rechecks) <= 3
+    assert all(observed_at <= 3.5 and timeout <= 3.5-observed_at
+        for observed_at,timeout in rechecks)
+    assert "pair_apply" not in actions
+    assert mono[0] <= 3.5
+
+
+@pytest.mark.parametrize("failure",["wrong_identity","broader","authorization","malformed","blank"])
+def test_provision_never_retries_untrusted_expiry_role_recheck(
+        repository_root: Path,tmp_path: Path,failure):
+    d=deployment(repository_root); now=datetime.now(timezone.utc)
+    o=options(tmp_path,d.admission.priority)
+    o=AzureRuntimeOptions.model_validate({**o.model_dump(),"retry_end_at":now+timedelta(minutes=17)})
+    registration=AutomationRunner(d,o,now)
+    expiry=register_expiry(d,expiry_request(d,o,now+timedelta(minutes=16)),o,registration,
+        clock=lambda:1.,utc_now=lambda:now)
+    runner=AutomationRunner(d,o,now,expiry_role_definition_failure=failure)
+    runner.script=registration.script; runner.schedule=registration.schedule; runner.binding=registration.binding
+    runner.publish_reads=registration.publish_reads
+    registered=d.model_copy(update={"expiry":type(d.expiry)(value=expiry)})
+    result=provision(registered,o,runner,clock=lambda:2.,utc_now=lambda:now+timedelta(seconds=1))
+    actions=[request.action_type for request in runner.requests]
+    assert result.cleanup_required and result.deployment is None and result.failures
+    assert actions.count("expiry_role_definition_recheck")==1
+    assert "pair_apply" not in actions
 
 
 @pytest.mark.parametrize("module", [
