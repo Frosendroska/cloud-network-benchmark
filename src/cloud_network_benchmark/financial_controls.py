@@ -2092,27 +2092,145 @@ def _validate_o3_predecessor_terminal(state: Mapping[str, Any], reservation_id: 
             raise FinancialError('financial_continuation_predecessor_open')
 
 
+def _verified_settlement_amounts(record: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Decimal] | None:
+    """Use lower actuals only after every provider has final sourced billing and closed cleanup."""
+    reservation_id = record.get('reservation_id')
+    providers = set(record.get('plan', {}).get('providers', ()))
+    bills = record.get('provider_billing')
+    if (not providers or not isinstance(bills, Mapping) or set(bills) != providers
+            or record.get('cleanup_open') is not False or record.get('lifecycle_terminal') is not True
+            or record.get('provider_cleanup') != {name: True for name in providers}
+            or reservation_id in state.get('cleanup_open', ())
+            or reservation_id in state.get('cleanup_blocked', ())
+            or reservation_id in state.get('budget_blocked', ())):
+        return None
+    events = state.get('events')
+    if not isinstance(events, Mapping):
+        return None
+    provider_events = {provider: [] for provider in providers}
+    final_events = {}
+    for event_id, candidate in events.items():
+        cp = candidate.get('payload') if isinstance(candidate, Mapping) else None
+        if not isinstance(cp, Mapping) or cp.get('reservation_id') != reservation_id:
+            continue
+        provider = cp.get('provider')
+        if provider in provider_events:
+            provider_events[provider].append(candidate)
+            final_events[event_id] = candidate
+    actuals: dict[str, Decimal] = {}
+    for provider in providers:
+        bill = bills.get(provider)
+        if not isinstance(bill, Mapping) or bill.get('final') is not True:
+            return None
+        event = final_events.get(bill.get('event_id'))
+        payload = event.get('payload') if isinstance(event, Mapping) else None
+        if not isinstance(payload, Mapping):
+            return None
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        try:
+            Source(path=payload.get('source_path', ''), sha256=payload.get('source_sha256', '')).read()
+        except (FinancialError, ValueError, OSError):
+            return None
+        if (event.get('digest') != digest or payload.get('reservation_id') != reservation_id
+                or payload.get('provider') != provider or payload.get('actual') is not True
+                or payload.get('billing_final') is not True
+                or payload.get('billing_amount_kind') != 'cumulative'
+                or payload.get('incurred_usd') is None):
+            return None
+        try:
+            actual = amount(payload['incurred_usd'])
+            if actual != amount(bill.get('actual_usd') or 0):
+                return None
+        except (FinancialError, TypeError, ValueError):
+            return None
+        actuals[provider] = actual
+        cleanup_bound = False
+        for candidate in provider_events[provider]:
+            cp = candidate.get('payload') if isinstance(candidate, Mapping) else None
+            if not isinstance(cp, Mapping) or cp.get('reservation_id') != reservation_id or cp.get('provider') != provider:
+                continue
+            if candidate.get('digest') != hashlib.sha256(json.dumps(cp, sort_keys=True).encode()).hexdigest():
+                continue
+            try:
+                Source(path=cp.get('source_path', ''), sha256=cp.get('source_sha256', '')).read()
+            except (FinancialError, ValueError, OSError):
+                continue
+            if (cp.get('cleanup_verified_absent') is True and cp.get('billable_resources_present') is False
+                    and isinstance(cp.get('absence_evidence_id'), str) and cp.get('absence_evidence_id').strip()
+                    and isinstance(cp.get('absent_resource_ids'), list) and cp.get('absent_resource_ids')
+                    and all(isinstance(item, str) and item.strip() for item in cp.get('absent_resource_ids', []))
+                    and len(set(cp.get('absent_resource_ids', []))) == len(cp.get('absent_resource_ids', []))):
+                cleanup_bound = True
+                break
+        if not cleanup_bound:
+            return None
+    return actuals
+
+
+def record_exposure_eur(record: Mapping[str, Any], financial: Mapping[str, Any], *, rate: Decimal,
+                        settlement_actuals: Mapping[str, Decimal] | None = None) -> dict[str, Any]:
+    """Return gross and per-provider liability for one already-validated ledger row."""
+    reserved_usd = amount(record['reserved_cost_usd'])
+    incurred_usd = amount(record.get('incurred_usd', 0))
+    retained_margin = max(amount(financial['gross_eur'])
+        - liability(reserved_usd * amount(financial['rate'])), Decimal(0))
+    conservative = max(amount(financial['gross_eur']),
+        liability(max(reserved_usd, incurred_usd) * rate) + retained_margin)
+    provider_amounts: dict[str, Decimal] = {}
+    for provider in record['plan']['providers']:
+        reserved = sum((amount(component['amount_usd']) for component in
+            record['plan']['cost_envelopes'][provider]['components'].values()), Decimal(0))
+        reserved = reserved.quantize(Decimal('.0001'), rounding=ROUND_CEILING)
+        margin = max(amount(financial['providers_eur'][provider])
+            - liability(reserved * amount(financial['rate'])), Decimal(0))
+        if settlement_actuals is None:
+            billing = record.get('provider_billing', {}).get(provider, {})
+            dollars = max(reserved, amount(billing.get('actual_usd') or 0),
+                amount(billing.get('estimate_usd') or 0))
+            provider_amounts[provider] = max(amount(financial['providers_eur'][provider]),
+                liability(dollars * rate) + margin)
+        else:
+            provider_amounts[provider] = liability(amount(settlement_actuals[provider]) * rate) + margin
+    gross = sum(provider_amounts.values(), Decimal(0)) if settlement_actuals is not None else conservative
+    return {'gross_eur': gross, 'providers_eur': provider_amounts,
+        'settled': settlement_actuals is not None}
+
+
+def derive_record_exposures_eur(state: Mapping[str, Any], *, scope_id: str,
+                                rate: Decimal) -> list[dict[str, Any]]:
+    """Read-only validated per-record exposure projection shared by admission and card drafts."""
+    records = list(state.get('reservations', {}).values())
+    if any(not isinstance(record.get('financial'), dict) for record in records):
+        raise FinancialError('financial_legacy_liability_unconverted')
+    for record in records:
+        validate_stored_commitment(record, scope_id=scope_id)
+    effective_rate = max([amount(rate)] + [amount(r['financial']['rate']) for r in records])
+    rows = []
+    for record in records:
+        financial = record['financial']
+        if record.get('financial_terminal_state') == 'cancelled_unused':
+            continue
+        settlement = _verified_settlement_amounts(record, state)
+        exposure = record_exposure_eur(record, financial, rate=effective_rate,
+            settlement_actuals=settlement)
+        rows.append({'reservation_id': record.get('reservation_id'),
+            'batch_id': financial['batch_id'], 'stage_id': financial['stage_id'],
+            'financial': financial, **exposure})
+    return rows
+
+
 def check_shared_finances(state: dict, snapshot: dict, *, remaining_usd: Decimal) -> None:
     """Called under the SAME exclusive ledger lock as the USD reservation."""
     records = list(state['reservations'].values())
-    if any(not isinstance(r.get('financial'), dict) for r in records):
-        raise FinancialError('financial_legacy_liability_unconverted')
-    for record in records:
-        validate_stored_commitment(record, scope_id=state['scope_id'])
+    exposures = derive_record_exposures_eur(state, scope_id=state['scope_id'], rate=amount(snapshot['rate']))
     all_prior = [r['financial'] for r in records]
     _validate_o2_batch_identity(all_prior, snapshot)
     if snapshot.get('continuation_authorization') is not None:
         _validate_o3_continuation_history(state, snapshot)
-    prior_records = [r for r in records if r.get('financial_terminal_state') != 'cancelled_unused']
-    prior = [r['financial'] for r in prior_records]
-    records = [r for r in records if r.get('financial_terminal_state') != 'cancelled_unused']
     caps = Caps.model_validate(snapshot['caps'])
-    # Never release original maxima or allow later FX changes to discount old exposure.
+    # Preserve unresolved maxima and apply the highest reviewed FX rate to old exposure.
     rate = max([amount(snapshot['rate'])] + [amount(f['rate']) for f in all_prior])
-    gross = [max(amount(f['gross_eur']),
-        liability(max(amount(r['reserved_cost_usd']), amount(r.get('incurred_usd', 0))) * rate)
-        + max(amount(f['gross_eur']) - liability(amount(r['reserved_cost_usd']) * amount(f['rate'])), Decimal(0)))
-             for r, f in zip(records, prior)]
+    gross = [exposure['gross_eur'] for exposure in exposures]
     external = max([amount(snapshot['external_gross_eur'])] + [amount(f['external_gross_eur']) for f in all_prior])
     cash_external = max([amount(snapshot['external_cash_eur'])] + [amount(f['external_cash_eur']) for f in all_prior])
     future = liability(remaining_usd * rate)
@@ -2125,23 +2243,14 @@ def check_shared_finances(state: dict, snapshot: dict, *, remaining_usd: Decimal
     if cash > ceiling(caps.personal_cash_eur):
         raise FinancialError('financial_cash_ceiling_exceeded')
     for label, cap in [('batch_id', caps.batch_eur), ('stage_id', caps.stage_eur)]:
-        used = sum((g for f, g in zip(prior, gross) if f[label] == snapshot[label]), Decimal(0))
+        used = sum((exposure['gross_eur'] for exposure in exposures
+                    if exposure[label] == snapshot[label]), Decimal(0))
         if used + amount(snapshot['gross_eur']) > ceiling(cap):
             raise FinancialError('financial_' + label + '_ceiling_exceeded')
     for provider, value in snapshot['providers_eur'].items():
         used = Decimal(0)
-        for r, f in zip(records, prior):
-            if provider not in f['providers_eur']:
-                continue
-            reserved = sum((amount(c['amount_usd']) for c in
-                r['plan']['cost_envelopes'][provider]['components'].values()), Decimal(0))
-            reserved = reserved.quantize(Decimal('.0001'), rounding=ROUND_CEILING)
-            billing = r.get('provider_billing', {}).get(provider, {})
-            dollars = max(reserved, amount(billing.get('actual_usd') or 0), amount(billing.get('estimate_usd') or 0))
-            # Preserve the original fixed-fee/rounding margin while revaluing all
-            # unsettled USD exposure at the highest reviewed conservative rate.
-            margin = max(amount(f['providers_eur'][provider]) - liability(reserved * amount(f['rate'])), Decimal(0))
-            used += max(amount(f['providers_eur'][provider]), liability(dollars * rate) + margin)
+        for exposure in exposures:
+            used += amount(exposure['providers_eur'].get(provider, 0))
         if used + amount(value) > ceiling(caps.providers_eur[provider]):
             raise FinancialError('financial_provider_ceiling_exceeded')
 

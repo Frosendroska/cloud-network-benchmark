@@ -372,6 +372,110 @@ def test_final_billing_and_all_provider_absence_release_only_proved_unused_fundi
             billing_final=True,occurred_at=datetime(2026,10,22,0,4,tzinfo=timezone.utc),source_path="local/conflict.json"))
 
 
+
+def test_source_verified_final_settlement_reduces_shared_exposure_but_open_cleanup_does_not(tmp_path):
+    from cloud_network_benchmark.financial_controls import check_shared_finances, FinancialError
+    path = tmp_path / "settled-ledger.json"
+    book = ledger(path)
+    costs = load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json")
+    book.initialize(costs)
+    _reserve_same_claim_in_process((str(path), "F11-settled-budget"))
+    state = book.inspect()
+    rid, rec = next(iter(state["reservations"].items()))
+    provider_costs = {name: str(sum((Decimal(component["amount_usd"]) for component in
+        rec["plan"]["cost_envelopes"][name]["components"].values()), Decimal("0")))
+        for name in rec["plan"]["providers"]}
+    gross = sum((Decimal(value) for value in provider_costs.values()), Decimal("0"))
+    rec["financial"] = {"authority": {"path": costs.source_path, "sha256": costs.payload_sha256},
+        "scope_id": "offline-scope", "rate": "1", "gross_eur": str(gross), "cash_eur": str(gross),
+        "external_gross_eur": "0", "external_cash_eur": "0", "providers_eur": provider_costs,
+        "batch_id": "F11-test", "stage_id": "F11-test",
+        "caps": {"project_eur": "10", "working_eur": "10", "protected_eur": "0",
+            "personal_cash_eur": "10", "run_eur": "10", "batch_eur": "10", "stage_eur": "10",
+            "providers_eur": {name: "10" for name in provider_costs}}}
+    book._write(state)
+    now = datetime(2026, 10, 22, 0, 1, tzinfo=timezone.utc)
+    for provider in (Provider.AWS, Provider.AZURE, Provider.GCP):
+        cleanup = tmp_path / f"cleanup-{provider.value}.json"
+        cleanup.write_text(f"closed:{provider.value}", encoding="utf-8")
+        book.reconcile(Reconciliation(f"settled-cleanup-{provider.value}", rid, provider,
+            hashlib.sha256(cleanup.read_bytes()).hexdigest(), cleanup_verified_absent=True,
+            billable_resources_present=False, occurred_at=now, source_path=str(cleanup),
+            absence_evidence_id=f"absence-{provider.value}",
+            absent_resource_ids=(f"{provider.value}:vm-a", f"{provider.value}:vm-b", f"{provider.value}:expiry")))
+        billing = tmp_path / f"billing-{provider.value}.json"
+        billing.write_text(f"final:{provider.value}:0.01", encoding="utf-8")
+        book.reconcile(Reconciliation(f"settled-billing-{provider.value}", rid, provider,
+            hashlib.sha256(billing.read_bytes()).hexdigest(), incurred_usd=Decimal("0.01"), actual=True,
+            billing_final=True, billing_amount_kind="cumulative", occurred_at=now,
+            source_path=str(billing)))
+    settled = book.inspect()
+    snapshot = dict(settled["reservations"][rid]["financial"])
+    snapshot["gross_eur"] = snapshot["cash_eur"] = "0"
+    snapshot["caps"] = dict(snapshot["caps"], working_eur="0.10", personal_cash_eur="0.10",
+        project_eur="0.10", providers_eur={name: "1.00" for name in snapshot["providers_eur"]},
+        batch_eur="1.00", stage_eur="1.00", protected_eur="0")
+    check_shared_finances(settled, snapshot, remaining_usd=Decimal("0"))
+
+    unknown_billing = json.loads(json.dumps(settled))
+    unknown_billing["reservations"][rid]["provider_billing"]["aws"]["final"] = False
+    with pytest.raises(FinancialError, match="financial_project_ceiling_exceeded"):
+        check_shared_finances(unknown_billing, snapshot, remaining_usd=Decimal("0"))
+
+    missing_source = json.loads(json.dumps(settled))
+    missing_source_path = Path(missing_source["events"]["settled-billing-aws"]["payload"]["source_path"])
+    original_source = missing_source_path.read_bytes()
+    missing_source_path.unlink()
+    try:
+        with pytest.raises(FinancialError, match="financial_project_ceiling_exceeded"):
+            check_shared_finances(missing_source, snapshot, remaining_usd=Decimal("0"))
+    finally:
+        missing_source_path.write_bytes(original_source)
+
+    reopened = json.loads(json.dumps(settled))
+    reopened["reservations"][rid]["provider_cleanup"]["gcp"] = False
+    reopened["reservations"][rid]["cleanup_open"] = True
+    reopened["cleanup_open"].append(rid)
+    with pytest.raises(FinancialError, match="financial_project_ceiling_exceeded"):
+        check_shared_finances(reopened, snapshot, remaining_usd=Decimal("0"))
+
+
+def test_shared_projection_counts_returned_funding_once_with_settled_actuals():
+    from cloud_network_benchmark.financial_controls import record_exposure_eur, liability
+    providers = ("aws", "azure", "gcp")
+    record = {"reserved_cost_usd": "100", "incurred_usd": "1", "provider_billing": {},
+        "plan": {"providers": providers, "cost_envelopes": {
+            "aws": {"components": {"vm": {"amount_usd": "40"}}},
+            "azure": {"components": {"vm": {"amount_usd": "30"}}},
+            "gcp": {"components": {"vm": {"amount_usd": "30"}}}}}}
+    financial = {"gross_eur": "100", "rate": "1", "providers_eur":
+        {"aws": "40", "azure": "30", "gcp": "30"}}
+    exposure = record_exposure_eur(record, financial, rate=Decimal("1"),
+        settlement_actuals={"aws": Decimal("1"), "azure": Decimal("0"), "gcp": Decimal("0")})
+    future_returned_funding = liability(Decimal("99"))
+    assert exposure["gross_eur"] == Decimal("1.00")
+    assert exposure["providers_eur"] == {"aws": Decimal("1.00"), "azure": Decimal("0.00"),
+        "gcp": Decimal("0.00")}
+    assert exposure["gross_eur"] + future_returned_funding == Decimal("100.00")
+    assert Decimal("100") + future_returned_funding == Decimal("199.00")
+
+
+def test_settled_actual_above_reservation_is_counted_once():
+    from cloud_network_benchmark.financial_controls import record_exposure_eur
+    providers = ("aws", "azure", "gcp")
+    record = {"reserved_cost_usd": "100", "incurred_usd": "120", "provider_billing": {},
+        "plan": {"providers": providers, "cost_envelopes": {
+            "aws": {"components": {"vm": {"amount_usd": "40"}}},
+            "azure": {"components": {"vm": {"amount_usd": "30"}}},
+            "gcp": {"components": {"vm": {"amount_usd": "30"}}}}}}
+    financial = {"gross_eur": "100", "rate": "1", "providers_eur":
+        {"aws": "40", "azure": "30", "gcp": "30"}}
+    exposure = record_exposure_eur(record, financial, rate=Decimal("1"),
+        settlement_actuals={"aws": Decimal("120"), "azure": Decimal("0"), "gcp": Decimal("0")})
+    assert exposure["gross_eur"] == Decimal("120.00")
+    assert sum(exposure["providers_eur"].values()) == Decimal("120.00")
+
+
 @pytest.mark.parametrize("actual", [True, False])
 def test_nonfinal_provider_liability_counts_against_budget_and_is_retained(tmp_path, actual):
     path = tmp_path / f"liability-{actual}.json"
