@@ -413,16 +413,19 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         native_history_sha256 = hashlib.sha256(native_history_bytes).hexdigest()
         o9_native_history = native_history_sha256 in {
             "acd22f1eb13de85c24774e8d534a5298b34eadfeb816f76e1c73dfdbd2c9a3db",
-            "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16"}
-        o16_native_history = (native_history_sha256
-            == "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16")
+            "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16",
+            "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252"}
+        o16_native_history = native_history_sha256 in {
+            "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16",
+            "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252"}
         if o9_mode and not (o9_native_history or o16_native_history):
-            raise AssertionError("O9 sources are qualified only against the immutable closed-702 or closed-801 ledger snapshot")
+            raise AssertionError("O9 sources are qualified only against immutable closed-702, closed-801, or closed-810 history")
         if native_history_sha256 not in {
                 "607c3419063ed7ffca718b59b6aa7217c84e49e0103aad9f4ecb83947bef168c",
                 "497e552e6eab32822cffcf4ad857616d3693b04492a45c87d3e50160d6b5513e",
                 "acd22f1eb13de85c24774e8d534a5298b34eadfeb816f76e1c73dfdbd2c9a3db",
-                "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16"}:
+                "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16",
+                "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252"}:
             raise AssertionError("native O3 history snapshot differs from the reviewed closed-ledger pin")
         copied_ledger_path = Path(settings["ledger"]["path"])
         if copied_ledger_path.resolve() == snapshot_path.resolve() or copied_ledger_path.exists():
@@ -439,7 +442,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             raise AssertionError("native closed-702 qualification requires exact O4 and O9 sources")
         if (o16_native_history and (not retry_cap_removal_path or not o9_mode
                 or not o16_ceiling_amendment_path)):
-            raise AssertionError("native closed-801 qualification requires exact O4, O9 and O16 sources")
+            raise AssertionError("native closed-801/810 qualification requires exact O4, O9 and O16 sources")
         continuation_path = Path(continuation_source_path)
         continuation_sha256 = "3d30cf5eeb0b59714ffca6fd91cb315e87e9ae68caa232a11282e71d3d9ed49e"
         guard_path = Path(guard_correction_path)
