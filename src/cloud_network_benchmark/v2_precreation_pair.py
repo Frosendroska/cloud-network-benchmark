@@ -1,7 +1,7 @@
 """Fail-closed review guard for the Nov. 23 v2 precreation S1/S3 pair.
 
-This module is deliberately read-only. A future reviewed change must pin a
-separate exact accounting decision before any mutation API can be enabled.
+Mutation is gated by the separately reviewed, hash-pinned accounting decision
+record; all ledger application remains an explicit caller action.
 """
 from __future__ import annotations
 
@@ -46,7 +46,9 @@ _ALLOCATIONS = {
     "tax": Decimal("0"),
 }
 _RESERVED_COST_USD = Decimal("7.5586")
-_DECISION_SHA256: str | None = None  # Deliberately unpinned: mutation is unavailable.
+_DECISION_SHA256: str | None = (
+    "26cd092e001d1cc32598f8c1f29f2d7cf4b93ac56eaaeb333b621987cb50138f"
+)  # P30/genuine-human-v2-transfer-and-accounting-01.json
 
 
 @dataclass(frozen=True)
