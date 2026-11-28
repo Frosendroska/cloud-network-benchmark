@@ -183,6 +183,109 @@ _UNLAUNCHED_SOURCE_ARTIFACT_HASHES = {
     "306102d70d8e0cd0533e07e8d1ff4f06": ("b1464ed9ae2909e334bc41cd0af32ec3a4d6e4e68e0b843feb3ad1b24772c8d0", "ac19c357425e6ad85a0894d4baae953534438e5daf643a2d0f604b3578e34ceb"),
 }
 
+# O29 remains outside the active legacy allowlist. These immutable identities
+# may only be admitted by a separately reviewed pair validator after a genuine
+# human accounting Source is supplied and pinned in code. No runtime field,
+# proof-file hash, or CLI flag can activate this branch.
+_O29_RESERVATION_IDS = (
+    "532df16ff48090ee1b542faf2f61afcb",
+    "1f6933ca1b753a0f3ea379a73a912279",
+)
+_O29_STAGE_ID = "acceptance-20261128T153451Z-8a8ba8d6"
+_O29_SOURCE_COMMIT = "27dee5e829e18d81585fcd6280f13ab21920ff5e"
+_O29_SOURCE_TREE = "d6f9ddbc0763c7a7fc3c79dd6ff679af50cce754"
+_O29_LEDGER_SHA256 = "855925002c4d2507a136df5c1ff9732e3501513c28b029211b4c015163274b3c"
+_O29_LEDGER_COUNTS = {"reservations": 151, "claims": 151, "campaign_claims": 151,
+    "events": 376, "source_history": 247}
+_O29_CLOSEOUT_SHA256 = "f4a2edfadf6fba9b20846b26bf99d7427147cbba1111848206f4ec33aabb0820"
+_O29_TERMINAL_JOURNAL_SHA256 = "661eb052e569379b097b9b8c02ce0d1c2ec5fb45ba2450ef81b5d7d30758f33c"
+_O29_RECOVERY_SHA256S = {
+    _O29_RESERVATION_IDS[0]: "c37bed718005f0dbf6c1cfccd47007c8253a5c05321f176d0baa7401a5b70bc4",
+    _O29_RESERVATION_IDS[1]: "4baaaf7d68f98d4ded3c3dabfa528e28c95c285d52cbc1ca33fbcd89878d1855",
+}
+_O29_MEMBER_IDENTITIES = {
+    _O29_RESERVATION_IDS[0]: {
+        "attempt_id": "20261128T153451Z-exp-903-66d35a0e",
+        "stage_id": _O29_STAGE_ID,
+        "entry_id": "V-S1",
+        "config_id": "exp-903-acceptance",
+        "cap_started_at": "2026-11-28T15:45:15.517395+00:00",
+        "cap_start_monotonic": 1491138.306796962,
+    },
+    _O29_RESERVATION_IDS[1]: {
+        "attempt_id": "20261128T153451Z-exp-003-667a49f1",
+        "stage_id": _O29_STAGE_ID,
+        "entry_id": "V-S3",
+        "config_id": "exp-003-acceptance",
+        "cap_started_at": "2026-11-28T15:45:17.840894+00:00",
+        "cap_start_monotonic": 1491140.630296985,
+    },
+}
+_O29_ACCOUNTING_AUTHORIZATION_PIN: Mapping[str, str] | None = {
+    "path": "/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/fixed-batch-KoPvIO/protected-compact/overnight-acceptance-O29-20261128/genuine-human-unused-accounting-correction-O29-01.json",
+    "sha256": "9a402b4af8628231f3860d9916479558ddee70eac7c0f828a213c910e461024b",
+}
+_O29_PAIR_INTERNAL_CONTEXT_TOKEN = object()
+_O29_APPROVAL_CONVERSATION_ID = "01a20a74-68db-7c63-8c72-0fae7131a531"
+_O29_APPROVAL_TURN_ID = "call_782dea8951864253bd382f4e491ba986"
+_O29_APPROVAL_MESSAGE_SHA256 = "09fac55ab22ef45a5b2e5ddf7197f77ae20a2b3a319a902b9f89063e18479a27"
+_O29_APPROVAL_ANSWER = "Authorize this O29-only accounting correction and funding reuse"
+
+
+def _require_o29_accounting_pin(reservation_id: str) -> None:
+    if reservation_id not in _O29_RESERVATION_IDS:
+        return
+    if _O29_ACCOUNTING_AUTHORIZATION_PIN is None:
+        raise ValueError("O29 pair cancellation is inactive: genuine accounting Source pin is absent")
+    raise ValueError("O29 members require the exact pair preview/cancel entrypoint")
+
+
+def _o29_pair_accounting_incomplete(state: Mapping[str, Any]) -> bool:
+    """Block new reservations after a partial O29 cancellation transaction."""
+    reservations = state.get("reservations", {})
+    events = state.get("events", {})
+    present = [rid for rid in _O29_RESERVATION_IDS if rid in reservations]
+    event_started = any(f"cancel-unused:{rid}" in events for rid in _O29_RESERVATION_IDS)
+    if not present and not event_started:
+        return False
+    records = [reservations[rid] for rid in present]
+    started = event_started or any(record.get("financial_terminal_state") is not None
+        or record.get("financial_cancellation") is not None for record in records)
+    if not started:
+        return False
+    if set(present) != set(_O29_RESERVATION_IDS):
+        return True
+    for rid in _O29_RESERVATION_IDS:
+        record = reservations[rid]
+        cancellation = record.get("financial_cancellation", {})
+        event_id = f"cancel-unused:{rid}"
+        event = events.get(event_id, {}) if isinstance(events, Mapping) else {}
+        payload = event.get("payload", {}) if isinstance(event, Mapping) else {}
+        proof = cancellation.get("proof", {}) if isinstance(cancellation, Mapping) else {}
+        verified = proof.get("verified_evidence", {}) if isinstance(proof, Mapping) else {}
+        if not isinstance(verified, Mapping):
+            verified = {}
+        artifacts = verified.get("artifacts", []) if isinstance(verified, Mapping) else []
+        event_digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        source_artifact_ok = isinstance(artifacts, list) and any(
+            isinstance(artifact, Mapping)
+            and artifact.get("kind") == "user_accounting_authorization"
+            and artifact.get("path") == (_O29_ACCOUNTING_AUTHORIZATION_PIN or {}).get("path")
+            and artifact.get("sha256") == (_O29_ACCOUNTING_AUTHORIZATION_PIN or {}).get("sha256")
+            for artifact in artifacts)
+        if (record.get("financial_terminal_state") != "cancelled_unused"
+                or not isinstance(cancellation, Mapping)
+                or cancellation.get("status") != "cancelled_unused"
+                or cancellation.get("event_id") != event_id
+                or verified.get("accounting_source_sha256") != (_O29_ACCOUNTING_AUTHORIZATION_PIN or {}).get("sha256")
+                or not source_artifact_ok
+                or payload.get("event_type") != "cancelled_unused"
+                or payload.get("reservation_id") != rid
+                or payload.get("proof_sha256") != cancellation.get("proof_sha256")
+                or event.get("digest") != event_digest):
+            return True
+    return False
+
 # Read-only native Linux observations documenting three same-UID host services
 # whose cwd links are protected by the container. These are exact process
 # identities and ancestry chains, never PID/command-name allowlists. The
@@ -248,6 +351,18 @@ class UnlaunchedCancellationEvidence:
     azure_anchor_sha256: str | None = None
     azure_settings_path: str | None = None
     azure_settings_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class O29PairCancellationEvidence:
+    """Exact two-member request for the inactive O29 cancellation extension."""
+    expected_ledger_sha256: str
+    original_ledger_path: str
+    closeout_path: str
+    closeout_sha256: str
+    authority_source_path: str
+    authority_source_sha256: str
+    members: tuple[UnlaunchedCancellationEvidence, UnlaunchedCancellationEvidence]
 
 
 def _utc(value: datetime) -> datetime:
@@ -730,14 +845,25 @@ def _cancellation_json(path_text: str, expected_sha256: str, label: str) -> Mapp
     return value
 
 
+def _cancellation_spec(reservation_id: str) -> tuple[str, str, str, str] | None:
+    legacy = _UNLAUNCHED_RESERVATIONS.get(reservation_id)
+    if legacy is not None:
+        return legacy
+    identity = _O29_MEMBER_IDENTITIES.get(reservation_id)
+    if identity is None:
+        return None
+    return (identity["stage_id"], identity["entry_id"], identity["attempt_id"], identity["config_id"])
+
+
 def _cancellation_lock_paths(recovery: Mapping[str, Any], stage_id: str,
                             expected_entry: str) -> tuple[Path, Path]:
     """Derive the two locks held by campaign.py from the immutable provider journals."""
     rows = recovery.get("providers")
     if not isinstance(rows, list) or len(rows) != 3:
         raise ValueError("recovery artifact lacks lock-binding provider rows")
-    if not any(spec[0] == stage_id and spec[1] == expected_entry
-            for spec in _UNLAUNCHED_RESERVATIONS.values()):
+    if not any(spec is not None and spec[0] == stage_id and spec[1] == expected_entry
+            for reservation_id in (*_UNLAUNCHED_RESERVATIONS, *_O29_RESERVATION_IDS)
+            if (spec := _cancellation_spec(reservation_id))):
         raise ValueError("stage is outside the pinned cancellation scope")
     roots: set[Path] = set()
     for row in rows:
@@ -763,6 +889,366 @@ def _cancellation_lock_paths(recovery: Mapping[str, Any], stage_id: str,
     stage_root = roots.pop()
     state_root = stage_root.parent
     return state_root / ".campaign-driver.lock", stage_root / "campaign-journal.lock"
+
+
+def _load_o29_accounting_source(proof: O29PairCancellationEvidence) -> Mapping[str, Any]:
+    pin = _O29_ACCOUNTING_AUTHORIZATION_PIN
+    if pin is None:
+        raise ValueError("O29 pair cancellation is inactive: genuine accounting Source pin is absent")
+    if not isinstance(pin, Mapping) or set(pin) != {"path", "sha256"}:
+        raise ValueError("O29 accounting Source pin is malformed")
+    path, digest = pin.get("path"), pin.get("sha256")
+    if (not isinstance(path, str) or not isinstance(digest, str)
+            or proof.authority_source_path != path or proof.authority_source_sha256 != digest
+            or digest != _O29_ACCOUNTING_AUTHORIZATION_PIN.get("sha256")):
+        raise ValueError("O29 accounting Source differs from the reviewed code pin")
+    source = _cancellation_json(path, digest, "O29 accounting authorization Source")
+    expected_keys = {
+        "schema_version", "kind", "evidence_id", "approved_by", "approved_at_utc",
+        "decision", "source_message", "scope", "limits", "authorizes_new_run",
+        "authorizes_provider_calls", "authorizes_reserve_release", "claims_invoice_zero",
+    }
+    if set(source) != expected_keys:
+        raise ValueError("O29 accounting Source has unknown or missing fields")
+    source_message = source.get("source_message")
+    scope = source.get("scope")
+    limits = source.get("limits")
+    if (source.get("schema_version") != 1
+            or source.get("kind") != "genuine-human-o29-unused-accounting-cancellation"
+            or not isinstance(source.get("evidence_id"), str) or not source["evidence_id"].strip()
+            or not isinstance(source.get("approved_by"), str) or not source["approved_by"].strip()
+            or not isinstance(source.get("approved_at_utc"), str)
+            or source.get("decision") != "authorize_exact_o29_pair_cancellation_and_funding_reuse"
+            or not isinstance(source_message, Mapping)
+            or set(source_message) != {"verbatim_text", "raw_message_sha256", "conversation_id", "turn_id"}
+            or not isinstance(source_message.get("verbatim_text"), list)
+            or len(source_message["verbatim_text"]) != 1
+            or not isinstance(source_message.get("conversation_id"), str)
+            or source_message.get("conversation_id") != _O29_APPROVAL_CONVERSATION_ID
+            or source_message.get("turn_id") != _O29_APPROVAL_TURN_ID
+            or source.get("authorizes_new_run") is not False
+            or source.get("authorizes_provider_calls") is not False
+            or source.get("authorizes_reserve_release") is not False
+            or source.get("claims_invoice_zero") is not False):
+        raise ValueError("O29 accounting Source is not an exact cancellation-only human decision")
+    message_item = source_message["verbatim_text"][0]
+    if (not isinstance(message_item, Mapping)
+            or set(message_item) != {"questionItemId", "question", "answer"}
+            or message_item.get("questionItemId") != _O29_APPROVAL_TURN_ID
+            or message_item.get("answer") != _O29_APPROVAL_ANSWER
+            or not isinstance(message_item.get("question"), str)
+            or not all(term in message_item["question"].lower()
+                for term in ("o29", "700", "16", "8", "15.14", "reuse"))):
+        raise ValueError("O29 accounting Source does not retain the exact pair-specific user answer")
+    if source_message.get("raw_message_sha256") != _O29_APPROVAL_MESSAGE_SHA256:
+        raise ValueError("O29 direct human message hash mismatch")
+    if not source_message["conversation_id"] or not source_message["turn_id"]:
+        raise ValueError("O29 source message does not bind its exact conversation and turn")
+    try:
+        approved_at = datetime.fromisoformat(source["approved_at_utc"].replace("Z", "+00:00"))
+        _utc(approved_at)
+    except (TypeError, ValueError):
+        raise ValueError("O29 accounting Source approval time is invalid") from None
+    expected_scope = {
+        "reservation_ids": list(_O29_RESERVATION_IDS),
+        "stage_id": _O29_STAGE_ID,
+        "source_commit": _O29_SOURCE_COMMIT,
+        "source_tree": _O29_SOURCE_TREE,
+        "ledger_sha256": _O29_LEDGER_SHA256,
+        "closeout_sha256": _O29_CLOSEOUT_SHA256,
+        "terminal_journal_sha256": _O29_TERMINAL_JOURNAL_SHA256,
+        "recovery_sha256s": _O29_RECOVERY_SHA256S,
+    }
+    if scope != expected_scope:
+        raise ValueError("O29 accounting Source scope differs from the exact pinned pair")
+    if limits != {"project_eur": "700", "batch_eur": "16", "parent_eur": "8",
+                  "new_reserve_release_eur": "0"}:
+        raise ValueError("O29 accounting Source changes an existing financial bound")
+    return source
+
+
+def _load_o29_closeout(proof: O29PairCancellationEvidence) -> Mapping[str, Any]:
+    if (proof.closeout_sha256 != _O29_CLOSEOUT_SHA256
+            or proof.expected_ledger_sha256 != _O29_LEDGER_SHA256):
+        raise ValueError("O29 pair proof does not bind the immutable closed979 inputs")
+    closeout = _cancellation_json(proof.closeout_path, proof.closeout_sha256, "O29 closeout")
+    if (closeout.get("stage_id") != _O29_STAGE_ID
+            or closeout.get("source_revision") != _O29_SOURCE_COMMIT
+            or closeout.get("source_tree") != _O29_SOURCE_TREE):
+        raise ValueError("O29 closeout stage/source/tree identity mismatch")
+    rows = closeout.get("reservation_rows")
+    if not isinstance(rows, list) or len(rows) != 2:
+        raise ValueError("O29 closeout must contain exactly two reservation rows")
+    by_id = {row.get("reservation_id"): row for row in rows if isinstance(row, Mapping)}
+    if set(by_id) != set(_O29_RESERVATION_IDS):
+        raise ValueError("O29 closeout reservation pair mismatch")
+    for rid, row in by_id.items():
+        if (row.get("cleanup_open") is not False or row.get("lifecycle_terminal") is not True
+                or row.get("provider_cleanup") != {"aws": True, "azure": True, "gcp": True}):
+            raise ValueError("O29 closeout does not prove complete sourced cleanup")
+    return closeout
+
+
+def _verify_o29_owner(proof: UnlaunchedCancellationEvidence,
+                      recovery: Mapping[str, Any], *, stage_id: str,
+                      entry_id: str, attempt_id: str) -> tuple[Mapping[str, Any], Path, Path]:
+    owner = _cancellation_json(proof.controller_quiescence_path,
+        proof.controller_quiescence_sha256, "O29 controller quiescence")
+    driver_path, journal_path = _cancellation_lock_paths(recovery, stage_id, entry_id)
+    if (str(driver_path) != proof.campaign_driver_lock_path
+            or str(journal_path) != proof.campaign_lock_path):
+        raise ValueError("O29 campaign lock paths differ from recovery journals")
+    scan = owner.get("proc_scan", {})
+    rows = scan.get("processes") if isinstance(scan, Mapping) else None
+    locks = owner.get("locks", {})
+    try:
+        observed = datetime.fromisoformat(owner["observed_at"].replace("Z", "+00:00"))
+        fresh = abs((datetime.now(timezone.utc) - _utc(observed)).total_seconds()) <= 90
+    except (TypeError, ValueError, KeyError):
+        fresh = False
+    valid_rows = isinstance(rows, list) and all(
+        isinstance(row, Mapping) and type(row.get("pid")) is int and row["pid"] > 0
+        and type(row.get("uid")) is int and row["uid"] >= 0
+        and type(row.get("start_ticks")) is int and row["start_ticks"] > 0
+        and isinstance(row.get("cwd"), str) and bool(row["cwd"])
+        and isinstance(row.get("cmdline_sha256"), str) and len(row["cmdline_sha256"]) == 64
+        and isinstance(row.get("ancestry_pids"), list)
+        and all(type(pid) is int and pid > 0 for pid in row["ancestry_pids"])
+        and row.get("attempt_scope_match") is False for row in rows)
+    pids = [row["pid"] for row in rows] if valid_rows else []
+    expected_locks = (("driver", driver_path), ("journal", journal_path))
+    if (owner.get("attempt_id") != attempt_id
+            or owner.get("controller_session_id") != recovery.get("controller_session_id")
+            or owner.get("state") != "terminal" or owner.get("active_processes") != []
+            or not fresh or not valid_rows or len(set(pids)) != len(pids)
+            or scan.get("proc_root") != "/proc" or scan.get("complete") is not True
+            or scan.get("attempt_id") != attempt_id or not scan.get("boot_id")
+            or type(scan.get("uid")) is not int or scan.get("process_count") != len(rows)
+            or not isinstance(locks, Mapping)):
+        raise ValueError("O29 controller is not quiescent or its full /proc proof is incomplete")
+    for key, path in expected_locks:
+        item = locks.get(key)
+        if (not isinstance(item, Mapping) or item.get("path") != str(path)
+                or item.get("held_exclusive") is not True
+                or type(item.get("device")) is not int or type(item.get("inode")) is not int):
+            raise ValueError("O29 controller proof lacks both original exclusive lock identities")
+    return owner, driver_path, journal_path
+
+
+def _verify_o29_member_proof(proof: UnlaunchedCancellationEvidence,
+                             record: Mapping[str, Any], *,
+                             source: Mapping[str, Any],
+                             current_ledger_sha256: str) -> dict[str, Any]:
+    rid = proof.reservation_id
+    identity = _O29_MEMBER_IDENTITIES.get(rid)
+    if identity is None:
+        raise ValueError("reservation is outside the exact O29 pair")
+    stage_id, entry_id, attempt_id, config_id = (
+        identity["stage_id"], identity["entry_id"], identity["attempt_id"], identity["config_id"])
+    if (proof.expected_ledger_sha256 != current_ledger_sha256
+            or proof.source_commit != _O29_SOURCE_COMMIT or proof.source_tree != _O29_SOURCE_TREE
+            or proof.terminal_journal_sha256 != _O29_TERMINAL_JOURNAL_SHA256
+            or proof.recovery_sha256 != _O29_RECOVERY_SHA256S[rid]
+            or proof.authority_receipt_path != _O29_ACCOUNTING_AUTHORIZATION_PIN["path"]
+            or proof.authority_receipt_sha256 != _O29_ACCOUNTING_AUTHORIZATION_PIN["sha256"]):
+        raise ValueError("O29 member proof differs from its immutable pair/source pins")
+    terminal = _cancellation_json(proof.terminal_journal_path,
+        proof.terminal_journal_sha256, "O29 terminal journal")
+    recovery = _cancellation_json(proof.recovery_path,
+        proof.recovery_sha256, "O29 lifecycle recovery")
+    if (recovery.get("attempt_id") != attempt_id or recovery.get("reservation_id") != rid
+            or terminal.get("stage_id") != stage_id):
+        raise ValueError("O29 member stage, attempt, or reservation identity mismatch")
+
+    request = record.get("request", {})
+    evidence = record.get("evidence", {})
+    cap = evidence.get("cap_started_at", {})
+    try:
+        cap_started = _utc(datetime.fromisoformat(str(cap.get("value", "")).replace("Z", "+00:00")))
+    except (TypeError, ValueError):
+        cap_started = None
+    if (record.get("reservation_id") != rid
+            or request.get("campaign_id") != attempt_id or request.get("config_id") != config_id
+            or request.get("selected_providers") != ["aws", "azure", "gcp"]
+            or evidence.get("reservation_id", {}).get("value") != rid
+            or evidence.get("campaign_id") != attempt_id or evidence.get("state") != "reserved"
+            or cap_started is None
+            or cap_started.isoformat(timespec="microseconds") != identity["cap_started_at"]
+            or record.get("cap_start_monotonic") != identity["cap_start_monotonic"]):
+        raise ValueError("O29 original reservation identity or cap start differs from its exact pin")
+    financial = record.get("financial", {})
+    binding = financial.get("binding", {}) if isinstance(financial, Mapping) else {}
+    runtime = binding.get("runtime", {}) if isinstance(binding, Mapping) else {}
+    runtime_source = runtime.get("runtime_source", {}) if isinstance(runtime, Mapping) else {}
+    input_digests = terminal.get("input_digests", {}).get(entry_id, {})
+    if (financial.get("stage_id") != stage_id or binding.get("campaign_id") != attempt_id
+            or binding.get("config_id") != config_id
+            or binding.get("config_sha256") != input_digests.get("config_path")
+            or binding.get("cost_sha256") != request.get("source_sha256")
+            or binding.get("run_ids") != record.get("child_identities")
+            or runtime.get("implementation_revision") != _O29_SOURCE_COMMIT
+            or runtime.get("initialized_revisions") != [_O29_SOURCE_COMMIT]
+            or runtime_source.get("sha256") != input_digests.get("runtime_config_path")):
+        raise ValueError("O29 original financial/runtime binding mismatch")
+
+    entry = terminal.get("entries", {}).get(entry_id)
+    result = entry.get("result") if isinstance(entry, Mapping) else None
+    provider_results = result.get("provider_results") if isinstance(result, Mapping) else None
+    if (not isinstance(entry, Mapping) or entry.get("state") != "failed"
+            or not isinstance(result, Mapping) or result.get("cleanup_open") is not False
+            or not isinstance(provider_results, Mapping)
+            or set(provider_results) != {"aws", "azure", "gcp"}):
+        raise ValueError("O29 terminal journal does not prove all-provider failed protection")
+    for provider, outcome in provider_results.items():
+        failure = outcome.get("primary_failure") if isinstance(outcome, Mapping) else None
+        if (not isinstance(failure, str) or f"{provider} protect failed" not in failure
+                or "operator inspection required before saved-plan apply" not in failure
+                or "deadline expired" not in failure
+                or any(marker in failure.lower() for marker in (
+                    "accepted review", "accepted-review", "apply succeeded", "creation_may_have_started"))):
+            raise ValueError("O29 terminal provider outcome is not the pinned pre-apply protection failure")
+        if provider == "azure" and "expiry_registration" not in failure:
+            raise ValueError("O29 Azure failure lacks its original expiry-registration prefix")
+
+    providers = recovery.get("providers")
+    children = record.get("child_identities", {})
+    if (not isinstance(providers, list) or len(providers) != 3
+            or {row.get("provider") for row in providers if isinstance(row, Mapping)}
+                != {"aws", "azure", "gcp"}):
+        raise ValueError("O29 recovery does not contain all three providers")
+    for row in providers:
+        provider = row["provider"]
+        if (row.get("deployment_id") != f"{children.get(provider)}-deployment"
+                or row.get("expiry_registered") is not False
+                or row.get("creation_may_have_started") is not False
+                or row.get("cleanup_open") is not False):
+            raise ValueError("O29 recovery reports expiry, creation, or cleanup liability")
+    owner, driver, journal = _verify_o29_owner(proof, recovery,
+        stage_id=stage_id, entry_id=entry_id, attempt_id=attempt_id)
+    return {
+        "proof_type": "pinned_o29_proven_unused_member_v1", "reservation_id": rid,
+        "attempt_id": attempt_id, "stage_id": stage_id, "entry_id": entry_id,
+        "source_commit": _O29_SOURCE_COMMIT, "source_tree": _O29_SOURCE_TREE,
+        "accounting_source_sha256": _O29_ACCOUNTING_AUTHORIZATION_PIN["sha256"],
+        "controller_owner_binding": {"attempt_id": attempt_id,
+            "controller_session_id": recovery.get("controller_session_id"),
+            "state": "terminal", "driver_lock": dict(owner["locks"]["driver"]),
+            "journal_lock": dict(owner["locks"]["journal"])},
+        "artifacts": [
+            {"kind": "terminal_journal", "path": proof.terminal_journal_path,
+             "sha256": proof.terminal_journal_sha256},
+            {"kind": "lifecycle_recovery", "path": proof.recovery_path,
+             "sha256": proof.recovery_sha256},
+            {"kind": "controller_quiescence", "path": proof.controller_quiescence_path,
+             "sha256": proof.controller_quiescence_sha256},
+            {"kind": "user_accounting_authorization", "path": proof.authority_receipt_path,
+             "sha256": proof.authority_receipt_sha256},
+        ],
+    }
+
+
+def _load_o29_pair_context(proof: O29PairCancellationEvidence) -> dict[str, Any]:
+    if not isinstance(proof, O29PairCancellationEvidence):
+        raise ValueError("typed O29 pair cancellation evidence is required")
+    source = _load_o29_accounting_source(proof)
+    closeout = _load_o29_closeout(proof)
+    original = _cancellation_json(proof.original_ledger_path,
+        _O29_LEDGER_SHA256, "O29 original ledger snapshot")
+    if (not isinstance(proof.members, tuple) or len(proof.members) != 2
+            or tuple(member.reservation_id for member in proof.members) != _O29_RESERVATION_IDS):
+        raise ValueError("O29 request must contain the exact ordered two-member proof pair")
+    if (len(original.get("reservations", {})) != _O29_LEDGER_COUNTS["reservations"]
+            or len(original.get("claims", {})) != _O29_LEDGER_COUNTS["claims"]
+            or len(original.get("campaign_claims", {})) != _O29_LEDGER_COUNTS["campaign_claims"]
+            or len(original.get("events", {})) != _O29_LEDGER_COUNTS["events"]
+            or len(original.get("source_history", [])) != _O29_LEDGER_COUNTS["source_history"]
+            or original.get("cleanup_open") != [] or original.get("cleanup_blocked") != []):
+        raise ValueError("O29 original ledger snapshot counts or cleanup status differ from closed979")
+    for member in proof.members:
+        if (member.expected_ledger_sha256 != _O29_LEDGER_SHA256
+                or member.source_commit != _O29_SOURCE_COMMIT or member.source_tree != _O29_SOURCE_TREE
+                or member.terminal_journal_sha256 != _O29_TERMINAL_JOURNAL_SHA256
+                or member.recovery_sha256 != _O29_RECOVERY_SHA256S[member.reservation_id]
+                or member.authority_receipt_path != proof.authority_source_path
+                or member.authority_receipt_sha256 != proof.authority_source_sha256):
+            raise ValueError("O29 member proofs do not share the exact source and evidence pins")
+    return {"source": source, "closeout": closeout, "original": original,
+        "original_ledger_sha256": _O29_LEDGER_SHA256, "proof": proof}
+
+
+def _validate_o29_pair_ledger_state(original: Mapping[str, Any],
+                                    current: Mapping[str, Any]) -> tuple[str, ...]:
+    """Accept only the original ledger or its exact one/two member cancellation evolution."""
+    reservations0 = original.get("reservations", {})
+    reservations = current.get("reservations", {})
+    if not isinstance(reservations0, Mapping) or not isinstance(reservations, Mapping):
+        raise ValueError("O29 ledger reservation map is malformed")
+    if set(reservations0) != set(reservations):
+        raise ValueError("O29 cancellation recovery cannot add or remove reservation rows")
+    changed_members: list[str] = []
+    for rid in _O29_RESERVATION_IDS:
+        record = reservations.get(rid)
+        if not isinstance(record, Mapping):
+            raise ValueError("O29 pair reservation row is missing")
+        if record.get("financial_terminal_state") == "cancelled_unused":
+            changed_members.append(rid)
+    if len(changed_members) not in {0, 1, 2}:
+        raise ValueError("O29 partial cancellation state is invalid")
+    for rid in reservations0:
+        if rid not in _O29_RESERVATION_IDS and reservations[rid] != reservations0[rid]:
+            raise ValueError("O29 recovery found unrelated ledger reservation changes")
+    allowed_top = {"revision", "reservations", "events", "funding_remaining"}
+    if any(current.get(key) != value for key, value in original.items() if key not in allowed_top):
+        raise ValueError("O29 recovery found unrelated ledger source/history/claim changes")
+    events0 = original.get("events", {})
+    events = current.get("events", {})
+    if not isinstance(events0, Mapping) or not isinstance(events, Mapping):
+        raise ValueError("O29 event history is malformed")
+    if any(events.get(key) != value for key, value in events0.items()):
+        raise ValueError("O29 recovery changed historical ledger events")
+    expected_event_ids = {f"cancel-unused:{rid}" for rid in changed_members}
+    if set(events) - set(events0) != expected_event_ids:
+        raise ValueError("O29 recovery found non-pair ledger events")
+    if current.get("revision") != original.get("revision") + len(changed_members):
+        raise ValueError("O29 cancellation ledger revision is not the exact member sequence")
+    for rid in _O29_RESERVATION_IDS:
+        current_record = reservations[rid]
+        original_record = reservations0[rid]
+        if rid in changed_members:
+            cancellation = current_record.get("financial_cancellation", {})
+            if cancellation.get("reservation_snapshot") != original_record:
+                raise ValueError("O29 cancellation changed its original reservation snapshot")
+            event_id = f"cancel-unused:{rid}"
+            event_payload = events[event_id].get("payload", {})
+            restoration = {key: _decimal(value) for key, value in
+                cancellation.get("restored_funding_by_bucket", {}).items()}
+            original_moves = {key: _decimal(value) for key, value in
+                original_record.get("funding_moves", {}).items()}
+            event_digest = hashlib.sha256(json.dumps(event_payload, sort_keys=True).encode()).hexdigest()
+            if (cancellation.get("status") != "cancelled_unused"
+                    or cancellation.get("event_id") != event_id
+                    or restoration != original_moves
+                    or cancellation.get("proof_sha256") != event_payload.get("proof_sha256")
+                    or events[event_id].get("digest") != event_digest
+                    or cancellation.get("prior_released_usd") != str(_decimal(original_record.get("released_usd", "0")))
+                    or cancellation.get("prior_released_by_bucket") != dict(original_record.get("released_by_bucket", {}))):
+                raise ValueError("O29 cancellation event, proof, or original funding delta is inconsistent")
+        elif current_record != original_record:
+            raise ValueError("O29 pending member differs from its original reservation row")
+    remaining0 = original.get("funding_remaining", {})
+    remaining = current.get("funding_remaining", {})
+    if not isinstance(remaining0, Mapping) or not isinstance(remaining, Mapping):
+        raise ValueError("O29 funding balances are malformed")
+    expected_remaining = {key: _decimal(value) for key, value in remaining0.items()}
+    for rid in changed_members:
+        for bucket, amount in reservations0[rid].get("funding_moves", {}).items():
+            expected_remaining[bucket] = expected_remaining.get(bucket, Decimal(0)) + _decimal(amount)
+    if ({key: _decimal(value) for key, value in remaining.items()} != expected_remaining):
+        raise ValueError("O29 cancellation funding does not equal exact original restoration")
+    incomplete = _o29_pair_accounting_incomplete(current)
+    if incomplete != (len(changed_members) == 1):
+        raise ValueError("O29 pair accounting terminal state disagrees with member events")
+    return tuple(changed_members)
 
 
 def _proc_identity(proc: Path, pid: int) -> dict[str, Any]:
@@ -946,6 +1432,7 @@ def _live_proc_quiescence(stage_id: str, attempt_id: str,
 def _verify_unlaunched_cancellation_proof(proof: UnlaunchedCancellationEvidence,
                                           record: Mapping[str, Any]) -> dict[str, Any]:
     reservation_id = proof.reservation_id
+    _require_o29_accounting_pin(reservation_id)
     spec = _UNLAUNCHED_RESERVATIONS.get(reservation_id)
     if spec is None:
         raise ValueError("reservation is outside the reviewed unlaunched cancellation scope")
@@ -1397,8 +1884,10 @@ class BudgetLedger:
 
     def _acquire_campaign_locks(self, proof: UnlaunchedCancellationEvidence,
                                 recovery: Mapping[str, Any], owner: Mapping[str, Any]) -> list[int]:
-        stage_id = _UNLAUNCHED_RESERVATIONS[proof.reservation_id][0]
-        entry_id = _UNLAUNCHED_RESERVATIONS[proof.reservation_id][1]
+        spec = _cancellation_spec(proof.reservation_id)
+        if spec is None:
+            raise ValueError("reservation is outside the reviewed unlaunched cancellation scope")
+        stage_id, entry_id = spec[0], spec[1]
         driver, journal = _cancellation_lock_paths(recovery, stage_id, entry_id)
         if str(driver) != proof.campaign_driver_lock_path or str(journal) != proof.campaign_lock_path:
             raise ValueError("campaign lock paths do not match original recovery journal locations")
@@ -1446,8 +1935,77 @@ class BudgetLedger:
         """Apply one reviewed source-bound terminal cancellation transaction."""
         return self._cancel_proven_unlaunched(proof, preview=False)
 
+    def preview_proven_unlaunched_pair(self,
+                                       proof: O29PairCancellationEvidence) -> Mapping[str, Any]:
+        """Read-only exact-pair preview; O29 authority and source pins are mandatory."""
+        context = _load_o29_pair_context(proof)
+        current = self.inspect()
+        completed = _validate_o29_pair_ledger_state(context["original"], current)
+        current_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        results = []
+        for member in proof.members:
+            member_proof = member.__class__(**{**member.__dict__,
+                "expected_ledger_sha256": current_sha})
+            if member.reservation_id in completed:
+                # The existing per-member terminal event is checked by the
+                # established stable-identity/idempotence path.
+                results.append(self._cancel_proven_unlaunched(member_proof, preview=True,
+                    _o29_pair_context=context, _o29_pair_token=_O29_PAIR_INTERNAL_CONTEXT_TOKEN))
+            else:
+                results.append(self._cancel_proven_unlaunched(member_proof, preview=True,
+                    _o29_pair_context=context, _o29_pair_token=_O29_PAIR_INTERNAL_CONTEXT_TOKEN))
+        return {"status": "pair_partial_recovery_preview" if completed else "pair_eligible_proven_unused",
+            "reservation_ids": list(_O29_RESERVATION_IDS), "members": results,
+            "completed_member_ids": list(completed), "ledger_sha256": current_sha,
+            "new_reservations_blocked_until_both_terminal": bool(completed)}
+
+    def cancel_proven_unlaunched_pair(self,
+                                     proof: O29PairCancellationEvidence) -> Mapping[str, Any]:
+        """Cancel the exact O29 pair through two durable, idempotent member transactions.
+
+        The admission gate blocks all new reservations after the first durable
+        member event and until both member events are terminal and consistent.
+        Repeating this exact pair request resumes a partial second member safely.
+        """
+        context = _load_o29_pair_context(proof)
+        state = self.inspect()
+        completed = list(_validate_o29_pair_ledger_state(context["original"], state))
+        member_results: dict[str, Mapping[str, Any]] = {}
+        try:
+            for member in proof.members:
+                current = self.inspect()
+                _validate_o29_pair_ledger_state(context["original"], current)
+                current_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+                member_proof = member.__class__(**{**member.__dict__,
+                    "expected_ledger_sha256": current_sha})
+                member_results[member.reservation_id] = self._cancel_proven_unlaunched(
+                    member_proof, preview=False, _o29_pair_context=context,
+                    _o29_pair_token=_O29_PAIR_INTERNAL_CONTEXT_TOKEN)
+        except Exception as exc:
+            current = self.inspect()
+            completed = list(_validate_o29_pair_ledger_state(context["original"], current))
+            if completed and len(completed) < len(_O29_RESERVATION_IDS):
+                return {"status": "pair_cancellation_incomplete",
+                    "completed_member_ids": completed,
+                    "pending_member_ids": [rid for rid in _O29_RESERVATION_IDS if rid not in completed],
+                    "reason": str(exc), "new_reservations_blocked_until_both_terminal": True,
+                    "recovery": "rerun the same exact pair proof after resolving the reported evidence gate"}
+            if len(completed) == len(_O29_RESERVATION_IDS):
+                return {"status": "pair_cancelled_unused", "reservation_ids": list(_O29_RESERVATION_IDS),
+                    "idempotent_after_commit": True,
+                    "new_reservations_blocked_until_both_terminal": False}
+            raise
+        final_state = self.inspect()
+        final_completed = _validate_o29_pair_ledger_state(context["original"], final_state)
+        if set(final_completed) != set(_O29_RESERVATION_IDS):
+            raise ValueError("O29 pair transaction did not reach both terminal accounting events")
+        return {"status": "pair_cancelled_unused", "reservation_ids": list(_O29_RESERVATION_IDS),
+            "members": member_results, "new_reservations_blocked_until_both_terminal": False}
+
     def _cancel_proven_unlaunched(self, proof: UnlaunchedCancellationEvidence, *, preview: bool,
-                                  _prevalidated_evidence: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+                                  _prevalidated_evidence: Mapping[str, Any] | None = None,
+                                  _o29_pair_context: Mapping[str, Any] | None = None,
+                                  _o29_pair_token: object | None = None) -> Mapping[str, Any]:
         """Restore one exact reviewed allocation after verifying terminal no-launch evidence.
 
         This is a separate terminal accounting event. It neither writes billing
@@ -1455,6 +2013,27 @@ class BudgetLedger:
         """
         if not isinstance(proof, UnlaunchedCancellationEvidence):
             raise ValueError("typed unlaunched cancellation evidence is required")
+        if proof.reservation_id in _O29_RESERVATION_IDS:
+            if (_o29_pair_token is not _O29_PAIR_INTERNAL_CONTEXT_TOKEN
+                    or _prevalidated_evidence is not None or not isinstance(_o29_pair_context, Mapping)
+                    or not isinstance(_o29_pair_context.get("proof"), O29PairCancellationEvidence)):
+                _require_o29_accounting_pin(proof.reservation_id)
+                raise ValueError("O29 member cancellation requires the validated pair entrypoint")
+            _o29_pair_context = _load_o29_pair_context(_o29_pair_context["proof"])
+            pair_member = next((item for item in _o29_pair_context["proof"].members
+                if item.reservation_id == proof.reservation_id), None)
+            if pair_member is None:
+                raise ValueError("O29 member proof is outside the validated pair request")
+            expected_member = dict(pair_member.__dict__)
+            supplied_member = dict(proof.__dict__)
+            expected_member.pop("expected_ledger_sha256", None)
+            supplied_member.pop("expected_ledger_sha256", None)
+            if expected_member != supplied_member:
+                raise ValueError("O29 member proof differs from the validated pair proof")
+        else:
+            if _o29_pair_context is not None or _o29_pair_token is not None:
+                raise ValueError("pair cancellation context is only valid for the exact O29 pair")
+            _require_o29_accounting_pin(proof.reservation_id)
         proof_base = {"reservation_id": proof.reservation_id,
             "expected_ledger_sha256": _hash(proof.expected_ledger_sha256, "expected ledger sha256"),
             "source_commit": proof.source_commit, "source_tree": proof.source_tree,
@@ -1477,8 +2056,16 @@ class BudgetLedger:
             rec = state["reservations"].get(proof.reservation_id)
             if rec is None:
                 raise ValueError("reservation identity mismatch")
-            verified = (_verify_unlaunched_cancellation_proof(proof, rec)
-                if _prevalidated_evidence is None else dict(_prevalidated_evidence))
+            if proof.reservation_id in _O29_RESERVATION_IDS:
+                _validate_o29_pair_ledger_state(_o29_pair_context["original"], state)
+            if _prevalidated_evidence is not None:
+                verified = dict(_prevalidated_evidence)
+            elif proof.reservation_id in _O29_RESERVATION_IDS:
+                verified = _verify_o29_member_proof(proof, rec,
+                    source=_o29_pair_context["source"],
+                    current_ledger_sha256=hashlib.sha256(self.path.read_bytes()).hexdigest())
+            else:
+                verified = _verify_unlaunched_cancellation_proof(proof, rec)
             # Controller inventory files and their fresh live scans can differ
             # between an idempotent retry. Bind stable terminal/recovery/source/
             # authority facts and the exact lock owner identity separately.
@@ -1496,9 +2083,11 @@ class BudgetLedger:
                 if prior_event.get("payload", {}).get("stable_identity_sha256") != stable_digest:
                     raise ValueError("cancellation evidence conflicts with the existing terminal event")
                 return rec["financial_cancellation"]
+            cancellation_spec = _cancellation_spec(proof.reservation_id)
+            if cancellation_spec is None:
+                raise ValueError("reservation is outside the reviewed unlaunched cancellation scope")
             verified["live_proc_quiescence"] = _live_proc_quiescence(
-                _UNLAUNCHED_RESERVATIONS[proof.reservation_id][0],
-                _UNLAUNCHED_RESERVATIONS[proof.reservation_id][2], proof.reservation_id)
+                cancellation_spec[0], cancellation_spec[2], proof.reservation_id)
             proof_payload = {**proof_base, "verified_evidence": verified}
             proof_digest = hashlib.sha256(json.dumps(proof_payload, sort_keys=True).encode()).hexdigest()
             actual_ledger_sha256 = hashlib.sha256(self.path.read_bytes()).hexdigest()
@@ -1754,6 +2343,9 @@ class BudgetLedger:
             state = self._read()
             if state.get("budget_blocked"):
                 return AdmissionDecision("rejected", False, None, ("budget_exhausted",), state["revision"])
+            if _o29_pair_accounting_incomplete(state):
+                return AdmissionDecision("rejected", False, None,
+                    ("accounting_pair_incomplete",), state["revision"])
             mode = ExperimentMode(campaign.mode)
             key = request.campaign_id if mode in {ExperimentMode.CALIBRATION, ExperimentMode.DIAGNOSTIC_DAY} or request.schedule_entry_id.value is None else request.schedule_entry_id.value
             plan_payload = {"scope": plan.execution_scope, "prerequisites": dict(plan.prerequisites),
@@ -2407,6 +2999,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     c.add_argument("--controller-session-id",required=True)
     c.add_argument("--proof",required=True,type=Path,help="private JSON UnlaunchedCancellationEvidence object")
     c.add_argument("--apply",action="store_true",help="apply the terminal accounting event; default is read-only preview")
+    cp=sub.add_parser("cancel-unused-pair",help="review or apply the exact source-bound O29 accounting pair")
+    cp.add_argument("--ledger",required=True,type=Path)
+    cp.add_argument("--scope-id",required=True)
+    cp.add_argument("--controller-session-id",required=True)
+    cp.add_argument("--proof",required=True,type=Path,help="private JSON O29PairCancellationEvidence object")
+    cp.add_argument("--apply",action="store_true",help="apply both terminal events; default is read-only preview")
     args=parser.parse_args(argv)
     try:
         if args.command == "cancel-unused":
@@ -2418,6 +3016,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 controller_session_id=args.controller_session_id)
             report = (ledger.cancel_proven_unlaunched(proof) if args.apply
                 else ledger.preview_proven_unlaunched(proof))
+            print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+            return 0
+        if args.command == "cancel-unused-pair":
+            if args.proof.is_symlink() or not args.proof.is_file():
+                raise ValueError("pair cancellation proof file must be a regular non-symlink file")
+            payload = json.loads(args.proof.read_text(encoding="utf-8"))
+            members = tuple(UnlaunchedCancellationEvidence(**item) for item in payload.pop("members", ()))
+            pair = O29PairCancellationEvidence(**{**payload, "members": members})
+            ledger = BudgetLedger(args.ledger, scope_id=args.scope_id,
+                utc_now=lambda: datetime.now(timezone.utc), monotonic_now=time.monotonic,
+                controller_session_id=args.controller_session_id)
+            report = (ledger.cancel_proven_unlaunched_pair(pair) if args.apply
+                else ledger.preview_proven_unlaunched_pair(pair))
             print(json.dumps(report, sort_keys=True, separators=(",", ":")))
             return 0
         now=datetime.fromisoformat(args.now.replace("Z","+00:00")); _utc(now)
