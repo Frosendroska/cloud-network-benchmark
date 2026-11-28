@@ -616,10 +616,12 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                     execution_scope=args.execution_scope, campaign_id=initialized.campaign_id,
                     run_ids={k: v.run_id for k, v in children.items()},
                     admission_status=lifecycle.admission_status,
+                    registration_gate_started_monotonic=lifecycle.registration_gate_started_monotonic,
                     reservation_id=(lifecycle.reservation_evidence.reservation_id.value
                         if lifecycle.reservation_evidence is not None else None),
                     providers={provider: {"execution_state": item.execution_state,
                         "cleanup_state": item.cleanup_state, "primary_failure": item.primary_failure,
+                        "stage_diagnostics": item.stage_diagnostics,
                         "prepare_failure_evidence": _prepare_failure_projection(
                             children[provider].run_id, provider, item.values.get("prepare"))
                             if provider in children else None,
@@ -768,9 +770,11 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
             "error":str(exc),"external_calls":len(runner.actions) if runner is not None else 0}
         if lifecycle is not None:
             error_report.update(primary_failure=lifecycle.primary_failure,
+                registration_gate_started_monotonic=lifecycle.registration_gate_started_monotonic,
                 campaign_id=initialized.campaign_id,run_ids={key:value.run_id for key,value in children.items()},
                 providers={key:{"execution_state":value.execution_state,"cleanup_state":value.cleanup_state,
                     "primary_failure":value.primary_failure,"secondary_failures":value.secondary_failures,
+                    "stage_diagnostics":value.stage_diagnostics,
                     "prepare_failure_evidence":_prepare_failure_projection(
                         children[key].run_id,key,value.values.get("prepare")) if key in children else None,
                     "measurement_failure_evidence":_measurement_failure_projection(

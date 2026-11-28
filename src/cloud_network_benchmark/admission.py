@@ -183,6 +183,17 @@ _UNLAUNCHED_SOURCE_ARTIFACT_HASHES = {
     "306102d70d8e0cd0533e07e8d1ff4f06": ("b1464ed9ae2909e334bc41cd0af32ec3a4d6e4e68e0b843feb3ad1b24772c8d0", "ac19c357425e6ad85a0894d4baae953534438e5daf643a2d0f604b3578e34ceb"),
 }
 
+# Narrow O26 S1 closeout correction. These source hashes pin the published
+# original closeout and its three provider receipts; this does not authorize
+# any other O26 reservation or imply final provider billing.
+_O26_S1_RESERVATION = "ac6abe2edd69d4adf312ef0910dc94f2"
+_O26_S1_CLOSEOUT_SHA256 = "dfdfc05607f348a6812ce31e15c3ccc85e167aaa988ab8566758f07a8eff56d9"
+_O26_S1_RECEIPTS = {
+    "aws": "431fef9235c0cda5aee831c691ade638ba56a209445d053886a9021e9fd5ec22",
+    "azure": "9ee2c14db184904f50203b2f739f59d5ed3580869000838449f41c6ff15a7147",
+    "gcp": "2b04e80432c0f0797ae3b6081d2f84752ed92b53e77a69fa2831bc189223269f",
+}
+
 # O29 remains outside the active legacy allowlist. These immutable identities
 # may only be admitted by a separately reviewed pair validator after a genuine
 # human accounting Source is supplied and pinned in code. No runtime field,
@@ -2280,6 +2291,181 @@ class BudgetLedger:
             for campaign_fd in reversed(campaign_fds):
                 fcntl.flock(campaign_fd, fcntl.LOCK_UN); os.close(campaign_fd)
 
+    def retire_o26_s1_and_withdraw(self, *, expected_ledger_sha256: str,
+            closeout_path: str, closeout_sha256: str,
+            receipt_paths: Mapping[str, str]) -> Mapping[str, Any]:
+        """Atomically retire the source-proven-unused O26 S1 hold and withdraw its exact allocation.
+
+        The operation is deliberately one-row and source-pinned. It appends one
+        history event, records the gross retirement, and debits exactly the
+        same funding buckets in the same locked ledger write, so the released
+        allocation never becomes spendable headroom.
+        """
+        expected_ledger_sha256 = _hash(expected_ledger_sha256, "expected ledger sha256")
+        closeout_sha256 = _hash(closeout_sha256, "closeout sha256")
+        if closeout_sha256 != _O26_S1_CLOSEOUT_SHA256 or set(receipt_paths) != set(_O26_S1_RECEIPTS):
+            raise ValueError("O26 S1 source set is outside the pinned reconciliation")
+        closeout = _cancellation_json(closeout_path, closeout_sha256, "O26 closeout")
+        if (closeout.get("kind") != "failed-acceptance-attempt-physical-cleanup-and-liability-closeout"
+                or closeout.get("real_vms_deployed") != 0
+                or closeout.get("budget_holds_released_or_reset") is not False
+                or closeout.get("stage_id") != "acceptance-20261128T130953Z-5b9f1be2"
+                or _O26_S1_RESERVATION not in {row.get("reservation_id") for row in closeout.get("reservation_rows", [])}):
+            raise ValueError("O26 closeout does not prove the pinned no-VM terminal state")
+        receipts: dict[str, Mapping[str, Any]] = {}
+        for provider, digest in _O26_S1_RECEIPTS.items():
+            receipt = _cancellation_json(receipt_paths[provider], digest, f"O26 S1 {provider} receipt")
+            if (receipt.get("provider") != provider
+                    or receipt.get("reservation_id") != _O26_S1_RESERVATION
+                    or receipt.get("absence_proved") is not True
+                    or receipt.get("cleanup_result", {}).get("cleanup_state") != "succeeded"):
+                raise ValueError(f"O26 S1 {provider} receipt does not prove cleanup absence")
+            receipts[provider] = receipt
+
+        event_id = f"cancel-unused:{_O26_S1_RESERVATION}"
+        idempotency_key = "o26-s1-retire-withdraw-v1"
+        fd = self._lock()
+        try:
+            raw_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+            state = self._read()
+            if state.get("scope_id") != self.scope_id or state.get("scope_id") != "thesis-primary":
+                raise ValueError("ledger scope changed")
+            prior = state["events"].get(event_id)
+            if prior is not None:
+                p = prior.get("payload", {})
+                rec = state["reservations"].get(_O26_S1_RESERVATION, {})
+                cancellation = rec.get("financial_cancellation", {})
+                if raw_sha != expected_ledger_sha256:
+                    raise ValueError("ledger snapshot changed; refresh against the current ledger")
+                if (p.get("reservation_id") != _O26_S1_RESERVATION
+                        or p.get("source_sha256s") != _O26_S1_RECEIPTS
+                        or p.get("event_type") != "cancelled_unused"
+                        or p.get("idempotency_key") != idempotency_key
+                        or p.get("withdrawn_by_bucket") != cancellation.get("restored_funding_by_bucket")
+                        or cancellation.get("event_id") != event_id
+                        or cancellation.get("status") != "cancelled_unused"
+                        or prior.get("digest") != hashlib.sha256(
+                            json.dumps(p, sort_keys=True).encode()).hexdigest()):
+                    raise ValueError("idempotency key conflicts with existing history")
+                return p
+            if raw_sha != expected_ledger_sha256:
+                raise ValueError("ledger snapshot changed; refresh against the current ledger")
+            rec = state["reservations"].get(_O26_S1_RESERVATION)
+            if rec is None or rec.get("financial_terminal_state") or rec.get("financial_cancellation"):
+                raise ValueError("O26 S1 is absent or already financially terminal")
+            providers = {"aws", "azure", "gcp"}
+            if (set(rec.get("plan", {}).get("providers", ())) != providers
+                    or rec.get("request", {}).get("campaign_id") != "20261128T130953Z-exp-903-671c59e9"
+                    or rec.get("lifecycle_terminal") is not True or rec.get("cleanup_open") is not False
+                    or rec.get("provider_cleanup") != {p: True for p in providers}
+                    or rec.get("creation_claims")
+                    or any(isinstance(claim, Mapping) and claim.get("reservation_id") == _O26_S1_RESERVATION
+                           for claim in state.get("claims", {}).values())
+                    or rec.get("expiry_fingerprint") or rec.get("expiry_registered")):
+                raise ValueError("O26 S1 has creation, lifecycle, or cleanup liabilities")
+            for provider, receipt in receipts.items():
+                eid = f"cleanup-{_O26_S1_RESERVATION}-{provider}-{_O26_S1_RECEIPTS[provider][:16]}"
+                event = state["events"].get(eid, {}).get("payload", {})
+                if (event.get("reservation_id") != _O26_S1_RESERVATION
+                        or event.get("provider") != provider
+                        or event.get("source_sha256") != _O26_S1_RECEIPTS[provider]
+                        or event.get("absence_evidence_id") is None
+                        or event.get("cleanup_verified_absent") is not True
+                        or event.get("billable_resources_present") is not False
+                        or receipt.get("absence_proved") is not True):
+                    raise ValueError(f"current ledger lacks the original {provider} absence event")
+            billing = rec.get("provider_billing", {})
+            if (set(billing) != providers or any(row.get("final")
+                    or _decimal(row.get("actual_usd") or "0") > 0
+                    or _decimal(row.get("estimate_usd") or "0") > 0 for row in billing.values())
+                    or _decimal(rec.get("incurred_usd", "0")) != 0
+                    or _decimal(rec.get("released_usd", "0")) != 0):
+                raise ValueError("O26 S1 has billing or prior release; final billing reconciliation is required")
+            original = {b: _decimal(v) for b, v in rec.get("funding_moves", {}).items()}
+            total = sum(original.values(), Decimal("0"))
+            if (not original or any(amount < 0 for amount in original.values())
+                    or total <= 0 or total > _decimal(rec["reserved_cost_usd"])):
+                raise ValueError("O26 S1 funding allocation is invalid")
+            restored = {bucket: str(amount) for bucket, amount in sorted(original.items())}
+            snapshot_sha = hashlib.sha256(json.dumps(rec, sort_keys=True,
+                separators=(",", ":")).encode()).hexdigest()
+            verified = {"proof_type": "o26_s1_zero_creation_and_cleanup_v1",
+                "closeout_sha256": _O26_S1_CLOSEOUT_SHA256,
+                "source_sha256s": dict(_O26_S1_RECEIPTS),
+                "artifacts": [{"kind": "o26_closeout", "path": closeout_path,
+                    "sha256": _O26_S1_CLOSEOUT_SHA256}] + [
+                    {"kind": f"{provider}_absence_receipt", "path": str(Path(receipt_paths[provider])),
+                     "sha256": digest} for provider, digest in sorted(_O26_S1_RECEIPTS.items())]}
+            proof_payload = {"reservation_id": _O26_S1_RESERVATION,
+                "expected_ledger_sha256": expected_ledger_sha256,
+                "idempotency_key": idempotency_key,
+                "verified_evidence": verified}
+            proof_digest = hashlib.sha256(json.dumps(proof_payload, sort_keys=True).encode()).hexdigest()
+            stable_payload = {"reservation_id": _O26_S1_RESERVATION,
+                "idempotency_key": idempotency_key,
+                "closeout_sha256": _O26_S1_CLOSEOUT_SHA256,
+                "source_sha256s": dict(_O26_S1_RECEIPTS)}
+            stable_digest = hashlib.sha256(json.dumps(stable_payload, sort_keys=True).encode()).hexdigest()
+            event_payload = {"event_type": "cancelled_unused",
+                "reservation_id": _O26_S1_RESERVATION, "idempotency_key": idempotency_key,
+                "proof_sha256": proof_digest, "reservation_snapshot_sha256": snapshot_sha,
+                "stable_identity_sha256": stable_digest,
+                "restored_funding_by_bucket": restored,
+                "source_sha256s": dict(_O26_S1_RECEIPTS),
+                "expected_ledger_sha256": expected_ledger_sha256,
+                "closeout_sha256": _O26_S1_CLOSEOUT_SHA256,
+                "retired_reserved_cost_usd": str(_decimal(rec["reserved_cost_usd"])),
+                "withdrawn_by_bucket": restored,
+                "withdrawn_usd": str(total), "net_funding_remaining_delta_usd": "0"}
+            for bucket, amount in original.items():
+                if amount == 0 and bucket not in state["funding_remaining"]:
+                    continue
+                if amount > 0 and bucket not in state["funding_remaining"]:
+                    raise ValueError("original funding bucket is missing")
+                available = _decimal(state["funding_remaining"].get(bucket, "0"))
+                if available < 0:
+                    raise ValueError("current funding bucket is negative")
+            # Preserve the original funding history while preventing this release
+            # from becoming newly spendable: restore and withdraw under one lock.
+            prior_released_usd = str(_decimal(rec.get("released_usd", "0")))
+            prior_released_by_bucket = dict(rec.get("released_by_bucket", {}))
+            prior_released_by_bucket_present = "released_by_bucket" in rec
+            rec["released_by_bucket"] = {b: str(_decimal(rec.get("released_by_bucket", {}).get(b, "0")) + v)
+                for b, v in original.items()}
+            rec["released_usd"] = str(_decimal(rec.get("released_usd", "0")) + _decimal(rec["reserved_cost_usd"]))
+            rec["financial_terminal_state"] = "cancelled_unused"
+            for bucket, amount in original.items():
+                if amount == 0 and bucket not in state["funding_remaining"]:
+                    continue
+                available = _decimal(state["funding_remaining"].get(bucket, "0"))
+                restored_balance = available + amount
+                withdrawn_balance = restored_balance - amount
+                if (restored_balance < amount or withdrawn_balance != available
+                        or withdrawn_balance < 0):
+                    raise ValueError("exact restored funding cannot be withdrawn safely")
+                state["funding_remaining"][bucket] = str(withdrawn_balance)
+            rec["financial_cancellation"] = {"status": "cancelled_unused",
+                "event_id": event_id, "proof_sha256": proof_digest,
+                "proof": proof_payload, "reservation_snapshot_sha256": snapshot_sha,
+                "prior_released_usd": prior_released_usd,
+                "prior_released_by_bucket": prior_released_by_bucket,
+                "prior_released_by_bucket_present": prior_released_by_bucket_present,
+                "restored_funding_by_bucket": restored,
+                "restored_funding_usd": str(total),
+                "withdrawn_by_bucket": restored,
+                "closeout_sha256": _O26_S1_CLOSEOUT_SHA256}
+            # Snapshot the untouched source row, before terminal fields and
+            # release counters, as the existing cancellation invariant expects.
+            rec["financial_cancellation"]["reservation_snapshot"] = {
+                key: value for key, value in rec.items()
+                if key not in {"financial_terminal_state", "financial_cancellation", "released_usd", "released_by_bucket"}}
+            digest = hashlib.sha256(json.dumps(event_payload, sort_keys=True).encode()).hexdigest()
+            state["events"][event_id] = {"digest": digest, "payload": event_payload}
+            self._write(state)
+            return event_payload
+        finally:
+            _release_ledger_lock(fd)
+
     def reconcile_cost_source(self, inputs: CostInputs, review_evidence: Mapping[str, Any]) -> Mapping[str, Any]:
         """Switch dated cost inputs only with a durable, source-linked human review record."""
         inputs = _validated_cost_inputs(inputs)
@@ -3129,6 +3315,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     a.add_argument("--project-scope-id",required=True,help="scope bound to private observed and forecast records")
     a.add_argument("--reported-observation",required=True,type=Path,help="private user-reported account-level observation JSON")
     a.add_argument("--forecasts",required=True,type=Path,help="private source-bound stage forecast rows JSON")
+    o=sub.add_parser("retire-o26-s1-withdraw",help="retire the exact source-pinned O26 S1 unused hold and withdraw its allocation")
+    o.add_argument("--ledger",required=True,type=Path)
+    o.add_argument("--scope-id",required=True)
+    o.add_argument("--controller-session-id",required=True)
+    o.add_argument("--expected-ledger-sha256",required=True)
+    o.add_argument("--closeout",required=True,type=Path)
+    o.add_argument("--aws-receipt",required=True,type=Path)
+    o.add_argument("--azure-receipt",required=True,type=Path)
+    o.add_argument("--gcp-receipt",required=True,type=Path)
+    o.add_argument("--apply",action="store_true",help="apply the atomic transaction; without this flag, fail closed")
     args=parser.parse_args(argv)
     try:
         if args.command == "cancel-unused":
@@ -3164,6 +3360,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = build_accounting_report(state, args.reported_observation, args.forecasts,
                 expected_scope_id=args.project_scope_id)
             print(json.dumps(render_accounting_report(report), sort_keys=True, separators=(",", ":")))
+            return 0
+        if args.command == "retire-o26-s1-withdraw":
+            if not args.apply:
+                raise ValueError("--apply is required; obtain a fresh reviewed ledger hash first")
+            ledger = BudgetLedger(args.ledger, scope_id=args.scope_id,
+                utc_now=lambda: datetime.now(timezone.utc), monotonic_now=time.monotonic,
+                controller_session_id=args.controller_session_id)
+            report = ledger.retire_o26_s1_and_withdraw(
+                expected_ledger_sha256=args.expected_ledger_sha256,
+                closeout_path=str(args.closeout), closeout_sha256=_O26_S1_CLOSEOUT_SHA256,
+                receipt_paths={"aws": str(args.aws_receipt), "azure": str(args.azure_receipt),
+                    "gcp": str(args.gcp_receipt)})
+            print(json.dumps(report, sort_keys=True, separators=(",", ":")))
             return 0
         now=datetime.fromisoformat(args.now.replace("Z","+00:00")); _utc(now)
         report=preview(args.schedule,args.config_map,args.cost_inputs,now,root=Path.cwd())

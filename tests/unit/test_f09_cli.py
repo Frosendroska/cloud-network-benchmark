@@ -136,9 +136,13 @@ def test_run_cli_retains_redacted_measurement_failure_when_archive_is_incomplete
                         "stderr": "remote inventory failed; api_token=do-not-persist"}}],
                 "source_id": "must-not-appear",
             })},
-        primary_failure="aws measure failed (adapter reported measure unsuccessful)")
+        primary_failure="aws measure failed (adapter reported measure unsuccessful)",
+        stage_diagnostics={"claim": {"stage": "claim", "origin": "stage_fit_denied",
+            "exception_type": "TimeoutError", "reason_codes": ["workflow_time_insufficient"],
+            "callback_entered": False}})
     lifecycle = LifecycleResult(provider_results={"aws": provider_result}, completed=False,
         primary_failure=provider_result.primary_failure, admission_status="reserved",
+        registration_gate_started_monotonic=1502748.068971685,
         reservation_evidence=SimpleNamespace(reservation_id=SimpleNamespace(value="synthetic-reservation")))
     monkeypatch.setattr(orchestration, "run_lifecycle", lambda **_k: lifecycle)
     monkeypatch.setattr(lifecycle_projection, "finalize_production_batch", lambda **_k: {})
@@ -168,6 +172,10 @@ def test_run_cli_retains_redacted_measurement_failure_when_archive_is_incomplete
     assert "unredacted-vm-id" not in serialized and "private-command" not in serialized
     assert "private-vm-id" not in serialized and "must-not-appear" not in serialized
     assert report["finalization_failure"]["message"] == "archive sink did not return a verified complete provider receipt"
+    assert report["registration_gate_started_monotonic"] == 1502748.068971685
+    assert report["providers"]["aws"]["stage_diagnostics"]["claim"] == {
+        "stage": "claim", "origin": "stage_fit_denied", "exception_type": "TimeoutError",
+        "reason_codes": ["workflow_time_insufficient"], "callback_entered": False}
 
 
 def test_measurement_failure_projection_keeps_adapter_exception_and_redacts_secret():
