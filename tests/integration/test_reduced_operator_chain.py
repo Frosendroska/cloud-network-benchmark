@@ -920,10 +920,10 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                     ledger_lock_events.append({"event": "released", "thread": threading.current_thread().name,
                         "real_perf_seconds": released_at, "held_seconds": released_at - held_from,
                         "provider_stage": getattr(ledger_operation_context, "value", None)})
-                # Synthetic command/archive boundaries complete immediately;
-                # yield briefly after the real unlock so queued TEMP-ledger
-                # workers can contend before this thread starts another call.
-                time.sleep(0.005)
+                # Synthetic command/archive boundaries complete immediately.
+                # Yield beyond the production lock's 10 ms poll interval after
+                # the real unlock so queued TEMP-ledger workers can run.
+                time.sleep(0.02)
             return result
         return original_ledger_flock(fd, operation)
 
