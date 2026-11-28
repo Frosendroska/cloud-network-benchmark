@@ -688,7 +688,8 @@ def _synthetic_o29_pair(tmp_path, monkeypatch, book):
     monkeypatch.setattr(admission, "_O29_TERMINAL_JOURNAL_SHA256", terminal_hash)
     monkeypatch.setattr(admission, "_O29_MEMBER_IDENTITIES", identities)
     monkeypatch.setattr(admission, "_O29_APPROVAL_CONVERSATION_ID", "SYNTHETIC-ONLY")
-    monkeypatch.setattr(admission, "_O29_APPROVAL_TURN_ID", "SYNTHETIC-ONLY-TURN")
+    monkeypatch.setattr(admission, "_O29_APPROVAL_TURN_ID", "questionItemId:SYNTHETIC-ONLY-TURN")
+    monkeypatch.setattr(admission, "_O29_APPROVAL_QUESTION_ITEM_ID", "SYNTHETIC-ONLY-TURN")
     monkeypatch.setattr(admission, "_O29_APPROVAL_MESSAGE_SHA256", "8" * 64)
     monkeypatch.setattr(admission, "_O29_APPROVAL_ANSWER", "SYNTHETIC TEST ONLY")
 
@@ -785,15 +786,19 @@ def _synthetic_o29_pair(tmp_path, monkeypatch, book):
         "source_commit": source_commit, "source_tree": source_tree,
         "ledger_sha256": ledger_hash, "closeout_sha256": closeout_hash,
         "terminal_journal_sha256": terminal_hash, "recovery_sha256s": recovery_hashes}
+    verbatim_text = json.dumps([{"questionItemId": "SYNTHETIC-ONLY-TURN",
+        "question": "SYNTHETIC O29 700 16 8 15.14 reuse test only",
+        "answer": "SYNTHETIC TEST ONLY"}])
+    message_hash = hashlib.sha256(verbatim_text.encode("utf-8")).hexdigest()
+    monkeypatch.setattr(admission, "_O29_APPROVAL_MESSAGE_SHA256", message_hash)
     source = {"schema_version": 1,
         "kind": "genuine-human-o29-unused-accounting-cancellation",
         "evidence_id": "SYNTHETIC-ONLY-O29", "approved_by": "SYNTHETIC TEST ONLY",
         "approved_at_utc": datetime.now(timezone.utc).isoformat(),
         "decision": "authorize_exact_o29_pair_cancellation_and_funding_reuse",
-        "source_message": {"verbatim_text": [{"questionItemId": "SYNTHETIC-ONLY-TURN",
-            "question": "SYNTHETIC O29 700 16 8 15.14 reuse test only",
-            "answer": "SYNTHETIC TEST ONLY"}], "raw_message_sha256": "8" * 64,
-            "conversation_id": "SYNTHETIC-ONLY", "turn_id": "SYNTHETIC-ONLY-TURN"},
+        "source_message": {"verbatim_text": verbatim_text, "raw_message_sha256": message_hash,
+            "conversation_id": "SYNTHETIC-ONLY",
+            "turn_id": "questionItemId:SYNTHETIC-ONLY-TURN"},
         "scope": scope, "limits": {"project_eur": "700", "batch_eur": "16",
             "parent_eur": "8", "new_reserve_release_eur": "0"},
         "authorizes_new_run": False, "authorizes_provider_calls": False,

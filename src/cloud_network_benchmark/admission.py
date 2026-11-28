@@ -227,7 +227,8 @@ _O29_ACCOUNTING_AUTHORIZATION_PIN: Mapping[str, str] | None = {
 }
 _O29_PAIR_INTERNAL_CONTEXT_TOKEN = object()
 _O29_APPROVAL_CONVERSATION_ID = "01a20a74-68db-7c63-8c72-0fae7131a531"
-_O29_APPROVAL_TURN_ID = "call_782dea8951864253bd382f4e491ba986"
+_O29_APPROVAL_TURN_ID = 'questionItemId:["request_user_input_async","call_782dea8951864253bd382f4e491ba986",0]'
+_O29_APPROVAL_QUESTION_ITEM_ID = '["request_user_input_async","call_782dea8951864253bd382f4e491ba986",0]'
 _O29_APPROVAL_MESSAGE_SHA256 = "09fac55ab22ef45a5b2e5ddf7197f77ae20a2b3a319a902b9f89063e18479a27"
 _O29_APPROVAL_ANSWER = "Authorize this O29-only accounting correction and funding reuse"
 
@@ -950,8 +951,7 @@ def _load_o29_accounting_source(proof: O29PairCancellationEvidence) -> Mapping[s
             or source.get("decision") != "authorize_exact_o29_pair_cancellation_and_funding_reuse"
             or not isinstance(source_message, Mapping)
             or set(source_message) != {"verbatim_text", "raw_message_sha256", "conversation_id", "turn_id"}
-            or not isinstance(source_message.get("verbatim_text"), list)
-            or len(source_message["verbatim_text"]) != 1
+            or not isinstance(source_message.get("verbatim_text"), str)
             or not isinstance(source_message.get("conversation_id"), str)
             or source_message.get("conversation_id") != _O29_APPROVAL_CONVERSATION_ID
             or source_message.get("turn_id") != _O29_APPROVAL_TURN_ID
@@ -960,17 +960,26 @@ def _load_o29_accounting_source(proof: O29PairCancellationEvidence) -> Mapping[s
             or source.get("authorizes_reserve_release") is not False
             or source.get("claims_invoice_zero") is not False):
         raise ValueError("O29 accounting Source is not an exact cancellation-only human decision")
-    message_item = source_message["verbatim_text"][0]
+    verbatim_text = source_message["verbatim_text"]
+    if hashlib.sha256(verbatim_text.encode("utf-8")).hexdigest() != _O29_APPROVAL_MESSAGE_SHA256:
+        raise ValueError("O29 direct human message hash mismatch")
+    try:
+        message_items = json.loads(verbatim_text)
+    except (TypeError, ValueError):
+        raise ValueError("O29 direct human message is not valid JSON text") from None
+    if not isinstance(message_items, list) or len(message_items) != 1:
+        raise ValueError("O29 direct human message must encode exactly one question and answer")
+    message_item = message_items[0]
     if (not isinstance(message_item, Mapping)
             or set(message_item) != {"questionItemId", "question", "answer"}
-            or message_item.get("questionItemId") != _O29_APPROVAL_TURN_ID
+            or message_item.get("questionItemId") != _O29_APPROVAL_QUESTION_ITEM_ID
             or message_item.get("answer") != _O29_APPROVAL_ANSWER
             or not isinstance(message_item.get("question"), str)
             or not all(term in message_item["question"].lower()
                 for term in ("o29", "700", "16", "8", "15.14", "reuse"))):
         raise ValueError("O29 accounting Source does not retain the exact pair-specific user answer")
     if source_message.get("raw_message_sha256") != _O29_APPROVAL_MESSAGE_SHA256:
-        raise ValueError("O29 direct human message hash mismatch")
+        raise ValueError("O29 direct human message hash field mismatch")
     if not source_message["conversation_id"] or not source_message["turn_id"]:
         raise ValueError("O29 source message does not bind its exact conversation and turn")
     try:

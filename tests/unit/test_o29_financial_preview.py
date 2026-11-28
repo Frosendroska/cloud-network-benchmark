@@ -102,9 +102,16 @@ def test_o29_authority_schema_uses_only_a_test_temporary_source_pin(tmp_path, mo
     import cloud_network_benchmark.admission as admission
 
     monkeypatch.setattr(admission, "_O29_APPROVAL_CONVERSATION_ID", "SYNTHETIC-TEST-CONVERSATION")
-    monkeypatch.setattr(admission, "_O29_APPROVAL_TURN_ID", "SYNTHETIC-TEST-TURN")
+    turn_id = "questionItemId:SYNTHETIC-TEST-TURN"
+    question_item_id = "SYNTHETIC-TEST-TURN"
+    monkeypatch.setattr(admission, "_O29_APPROVAL_TURN_ID", turn_id)
+    monkeypatch.setattr(admission, "_O29_APPROVAL_QUESTION_ITEM_ID", question_item_id)
     monkeypatch.setattr(admission, "_O29_APPROVAL_ANSWER", "SYNTHETIC TEST ONLY")
-    monkeypatch.setattr(admission, "_O29_APPROVAL_MESSAGE_SHA256", "a" * 64)
+    verbatim_text = json.dumps([{"questionItemId": question_item_id,
+        "question": "SYNTHETIC O29 700 EUR 16 8 15.14 reuse test only",
+        "answer": "SYNTHETIC TEST ONLY"}])
+    message_digest = hashlib.sha256(verbatim_text.encode("utf-8")).hexdigest()
+    monkeypatch.setattr(admission, "_O29_APPROVAL_MESSAGE_SHA256", message_digest)
     source = {
         "schema_version": 1,
         "kind": "genuine-human-o29-unused-accounting-cancellation",
@@ -113,12 +120,10 @@ def test_o29_authority_schema_uses_only_a_test_temporary_source_pin(tmp_path, mo
         "approved_at_utc": "2026-11-28T00:00:00+00:00",
         "decision": "authorize_exact_o29_pair_cancellation_and_funding_reuse",
         "source_message": {
-            "verbatim_text": [{"questionItemId": "SYNTHETIC-TEST-TURN",
-                "question": "SYNTHETIC O29 700 EUR 16 8 15.14 reuse test only",
-                "answer": "SYNTHETIC TEST ONLY"}],
-            "raw_message_sha256": "a" * 64,
+            "verbatim_text": verbatim_text,
+            "raw_message_sha256": message_digest,
             "conversation_id": "SYNTHETIC-TEST-CONVERSATION",
-            "turn_id": "SYNTHETIC-TEST-TURN",
+            "turn_id": turn_id,
         },
         "scope": {
             "reservation_ids": list(admission._O29_RESERVATION_IDS),
@@ -148,6 +153,20 @@ def test_o29_authority_schema_uses_only_a_test_temporary_source_pin(tmp_path, mo
         str(source_path), digest, ())
 
     assert admission._load_o29_accounting_source(request)["evidence_id"] == "SYNTHETIC-TEST-ONLY"
+    source["source_message"]["verbatim_text"] = json.loads(verbatim_text)
+    source_path.write_text(json.dumps(source, sort_keys=True), encoding="utf-8")
+    array_digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    monkeypatch.setattr(admission, "_O29_ACCOUNTING_AUTHORIZATION_PIN",
+        {"path": str(source_path), "sha256": array_digest})
+    array_request = admission.O29PairCancellationEvidence(
+        admission._O29_LEDGER_SHA256, "/unused/original-ledger.json",
+        "/unused/closeout.json", admission._O29_CLOSEOUT_SHA256,
+        str(source_path), array_digest, ())
+    with pytest.raises(ValueError, match="exact cancellation-only human decision"):
+        admission._load_o29_accounting_source(array_request)
+    monkeypatch.setattr(admission, "_O29_ACCOUNTING_AUTHORIZATION_PIN",
+        {"path": str(source_path), "sha256": digest})
+    source["source_message"]["verbatim_text"] = verbatim_text
     source["limits"]["new_reserve_release_eur"] = "1"
     source_path.write_text(json.dumps(source, sort_keys=True), encoding="utf-8")
     with pytest.raises(ValueError, match="artifact hash mismatch"):
