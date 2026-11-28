@@ -844,7 +844,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     # Enter the public frozen activation, actual supervisor/CLI code and the
     # reviewed per-provider command and Terraform-plan boundaries.
     import yaml
-    from cloud_network_benchmark import lifecycle_adapters, lifecycle_cli
+    from cloud_network_benchmark import lifecycle_adapters, lifecycle_cli, lifecycle_remote
     from cloud_network_benchmark import admission as admission_module
     from cloud_network_benchmark.admission import BudgetLedger
     from cloud_network_benchmark import gcs_archive
@@ -867,6 +867,10 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     ledger_lock_guard = threading.Lock()
     ledger_lock_waits = {}
     ledger_lock_holds = {}
+    # Test-only attribution: identify which real provider-stage callback owns a
+    # ledger lock wait, and retain its untouched returned outcome for diagnosis.
+    ledger_operation_context = threading.local()
+    retrieve_stage_observations = []
     import fcntl as real_fcntl
     original_ledger_flock = real_fcntl.flock
 
@@ -893,7 +897,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                     with ledger_lock_guard:
                         ledger_lock_events.append({"event": "acquire_timeout_edge",
                             "thread": threading.current_thread().name, "real_perf_seconds": now_real,
-                            "wait_seconds": elapsed})
+                            "wait_seconds": elapsed,
+                            "provider_stage": getattr(ledger_operation_context, "value", None)})
                 raise
             now_real = time.perf_counter()
             with ledger_lock_guard:
@@ -901,7 +906,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 ledger_lock_holds[key] = now_real
                 if now_real - started >= 0.01:
                     ledger_lock_events.append({"event": "acquired", "thread": threading.current_thread().name,
-                        "real_perf_seconds": now_real, "wait_seconds": now_real - started})
+                        "real_perf_seconds": now_real, "wait_seconds": now_real - started,
+                        "provider_stage": getattr(ledger_operation_context, "value", None)})
             return result
         if operation & real_fcntl.LOCK_UN:
             now_real = time.perf_counter()
@@ -912,12 +918,49 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 released_at = time.perf_counter()
                 with ledger_lock_guard:
                     ledger_lock_events.append({"event": "released", "thread": threading.current_thread().name,
-                        "real_perf_seconds": released_at, "held_seconds": released_at - held_from})
+                        "real_perf_seconds": released_at, "held_seconds": released_at - held_from,
+                        "provider_stage": getattr(ledger_operation_context, "value", None)})
             return result
         return original_ledger_flock(fd, operation)
 
     monkeypatch.setattr(admission_module, "fcntl", SimpleNamespace(flock=observed_ledger_flock,
         LOCK_EX=real_fcntl.LOCK_EX, LOCK_NB=real_fcntl.LOCK_NB, LOCK_UN=real_fcntl.LOCK_UN))
+
+    original_remote_stage_builder = lifecycle_remote.build_provider_remote_stages
+    def observe_retrieve_stage(provider, action):
+        def wrapped(*args, **kwargs):
+            previous = getattr(ledger_operation_context, "value", None)
+            context = {"provider": str(provider), "stage": "retrieve",
+                "thread": threading.current_thread().name}
+            ledger_operation_context.value = context
+            started = time.perf_counter()
+            try:
+                outcome = action(*args, **kwargs)
+                retrieve_stage_observations.append({"provider": str(provider),
+                    "stage": "retrieve", "thread": threading.current_thread().name,
+                    "elapsed_seconds": time.perf_counter() - started,
+                    "outcome_type": f"{type(outcome).__module__}.{type(outcome).__qualname__}",
+                    "outcome_repr": repr(outcome)})
+                return outcome
+            except BaseException as exc:
+                retrieve_stage_observations.append({"provider": str(provider),
+                    "stage": "retrieve", "thread": threading.current_thread().name,
+                    "elapsed_seconds": time.perf_counter() - started,
+                    "exception_type": f"{type(exc).__module__}.{type(exc).__qualname__}",
+                    "exception_repr": repr(exc),
+                    "traceback": "".join(traceback.format_exception(exc))})
+                raise
+            finally:
+                ledger_operation_context.value = previous
+        return wrapped
+
+    def observe_remote_stage_builder(*args, **kwargs):
+        from dataclasses import replace
+        stages = original_remote_stage_builder(*args, **kwargs)
+        provider = kwargs.get("provider", "unknown")
+        return replace(stages, retrieve=observe_retrieve_stage(provider, stages.retrieve))
+
+    monkeypatch.setattr(lifecycle_remote, "build_provider_remote_stages", observe_remote_stage_builder)
 
     def save_ledger_lock_trace():
         with ledger_lock_guard:
@@ -926,9 +969,11 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         target.write_text(json.dumps({"scope": "synthetic acceptance TEMP ledger only",
             "lock_path": str(ledger_lock_path), "lock_inode": [ledger_lock_stat.st_dev,
                 ledger_lock_stat.st_ino], "production_timeout_seconds": 5.0,
-            "events": events}, sort_keys=True) + "\n", encoding="utf-8")
+            "events": events, "retrieve_stage_observations": retrieve_stage_observations},
+            sort_keys=True) + "\n", encoding="utf-8")
         print("ACTUAL_LEDGER_LOCK_TIMING=" + json.dumps({"path": str(target),
-            "target_lock_events": len(events), "events": events}, sort_keys=True))
+            "target_lock_events": len(events), "events": events,
+            "retrieve_stage_observations": retrieve_stage_observations}, sort_keys=True))
 
     request.addfinalizer(save_ledger_lock_trace)
 
@@ -1128,6 +1173,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     print("ACTUAL_STAGE_FIT_TRACE=" + json.dumps(fit_trace, sort_keys=True, default=str))
     print("ACTUAL_TRANSFER_DEBIT_TRACE=" + json.dumps(transfer_debit_trace, sort_keys=True, default=str))
     print("ACTUAL_ARCHIVE_PUBLISH_ERRORS=" + json.dumps(archive_publish_errors, sort_keys=True))
+    print("ACTUAL_RETRIEVE_STAGE_OBSERVATIONS=" + json.dumps(retrieve_stage_observations,
+        sort_keys=True, default=str))
     if not isinstance(result, dict) or result.get("status") != "dispatched":
         preserve_failed_stage_results("activation_did_not_dispatch")
         raise AssertionError(f"actual activation did not dispatch: {result!r}")
