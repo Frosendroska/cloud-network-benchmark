@@ -2354,7 +2354,31 @@ def _finish_shared_watcher_group(spec: dict[str, Any], options: AzureRuntimeOpti
                 now_monotonic=clock(),
                 bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
             raise TimeoutError("NetworkWatcherRG absence readback exceeded the original operation cap")
-        absent = _command(runner, readback_options, root, absence_argv, "azure_auxiliary_group_absence", clock)
+        absence_action_id = f"azure-{uuid.uuid4()}"
+        try:
+            absent = _command(runner, readback_options, root, absence_argv,
+                "azure_auxiliary_group_absence", clock, action_id=absence_action_id)
+        except (RuntimeError, TimeoutError):
+            # _command journals a dispatched failed result before raising. Bind
+            # the cohort's unknown outcome to that exact row when available.
+            evidence = None
+            try:
+                for row in reversed(_journal_actions(root / "recovery.json")):
+                    request = row.get("request") if isinstance(row, dict) else None
+                    if (isinstance(request, dict)
+                            and request.get("action_id") == absence_action_id
+                            and request.get("action_type") == "azure_auxiliary_group_absence"):
+                        evidence = row
+                        break
+            except (OSError, ValueError, TypeError):
+                evidence = None
+            if evidence is None:
+                evidence = _safe_cleanup_action(options, absent) if absent is not None else _safe_cleanup_action(options, deleted)
+            cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="unknown",
+                evidence_sha256=hashlib.sha256(canonical(evidence)).hexdigest(),
+                now_monotonic=clock(),
+                bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
+            raise RuntimeError("NetworkWatcherRG deletion absence readback failed") from None
         safe_absence = _safe_cleanup_action(options, absent)
         actions.append(safe_absence)
         if absent.stderr.strip() or absent.outcome != "succeeded":
