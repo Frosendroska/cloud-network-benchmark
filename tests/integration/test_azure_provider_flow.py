@@ -2093,6 +2093,7 @@ def _provider_cleanup_baseline(deployment, subscription, *, profile="all_cloud_a
 @pytest.mark.parametrize("final_inventory_mode", [
     "stale_exact_leaf_once", "foreign_child", "wrong_type_leaf", "incomplete_inventory", "deadline_exhausted",
     "late_stale_exact_leaf_once", "expired_recovery_deadline", "expired_approval_card",
+    "group_absence_stale_once", "group_absence_deadline_exhausted",
 ])
 def test_authorized_shared_watcher_cleanup_deletes_one_leaf_then_one_empty_group(
         repository_root: Path, tmp_path: Path, monkeypatch, final_inventory_mode):
@@ -2170,16 +2171,28 @@ def test_authorized_shared_watcher_cleanup_deletes_one_leaf_then_one_empty_group
                 retained = json.loads((Path(__file__).parents[1] / "fixtures/azure/shared-watcher-activity-retained-schema.json").read_text())
                 return result(stdout=json.dumps(retained["group_get"]["body"]))
             if action == "azure_auxiliary_group_absence":
+                runner.group_absence_reads = getattr(runner, "group_absence_reads", 0) + 1
+                if final_inventory_mode == "group_absence_stale_once" and runner.group_absence_reads == 1:
+                    return result(stdout="true")
+                if final_inventory_mode == "group_absence_deadline_exhausted":
+                    return result(stdout="true")
                 return result(stdout="false")
             return result()
 
     runner = Runner()
     final_inventory_reads = [0]
     clock_value = [1100.0]
+    sleep_calls = [0]
     def clock():
         return clock_value[0]
     def sleep(seconds):
-        clock_value[0] = 1500.0 if final_inventory_mode == "deadline_exhausted" else clock_value[0] + seconds
+        if final_inventory_mode == "deadline_exhausted":
+            clock_value[0] = 1500.0
+        elif final_inventory_mode == "group_absence_deadline_exhausted":
+            sleep_calls[0] += 1
+            clock_value[0] = 1499.75
+        else:
+            clock_value[0] += seconds
     monkeypatch.setattr(azure_provider.time, "sleep", sleep)
 
     def inventory(_runner, _options, _root, endpoint, action, _clock, _fields):
@@ -2203,6 +2216,8 @@ def test_authorized_shared_watcher_cleanup_deletes_one_leaf_then_one_empty_group
             elif final_inventory_mode == "foreign_child":
                 rows = [{"id": group_id + "/providers/Microsoft.Network/networkWatchers/foreign",
                     "type": "Microsoft.Network/networkWatchers"}]
+            elif final_inventory_mode in {"group_absence_stale_once", "group_absence_deadline_exhausted"}:
+                rows = []
             else:
                 rows = [{"id": watcher_id, "type": "Microsoft.Compute/virtualMachines"}]
         else:
@@ -2221,7 +2236,8 @@ def test_authorized_shared_watcher_cleanup_deletes_one_leaf_then_one_empty_group
             lambda: 1100.0, lambda: now, state, actions)
     assert runner.watcher_deleted and not runner.group_deleted
     monkeypatch.setattr(azure_provider, "_finish_shared_watcher_group", finish_group)
-    if final_inventory_mode in {"stale_exact_leaf_once", "late_stale_exact_leaf_once"}:
+    if final_inventory_mode in {"stale_exact_leaf_once", "late_stale_exact_leaf_once",
+            "group_absence_stale_once"}:
         late = final_inventory_mode == "late_stale_exact_leaf_once"
         if late:
             # The original owner/cohort deadlines have elapsed. Continue only
@@ -2232,7 +2248,10 @@ def test_authorized_shared_watcher_cleanup_deletes_one_leaf_then_one_empty_group
             clock, lambda: now, state, actions,
             **({"bounded_recovery_deadline_monotonic": 1800.0} if late else {}))
         assert runner.watcher_deleted and runner.group_deleted
-        assert final_inventory_reads[0] == 2
+        assert final_inventory_reads[0] == (2 if final_inventory_mode in {
+            "stale_exact_leaf_once", "late_stale_exact_leaf_once"} else 1)
+        if final_inventory_mode == "group_absence_stale_once":
+            assert runner.group_absence_reads == 2
     elif final_inventory_mode in {"expired_recovery_deadline", "expired_approval_card"}:
         clock_value[0] = 1600.0
         options = options.model_copy(update={"workflow_stage_deadline_monotonic": 1900.0})
@@ -2253,19 +2272,28 @@ def test_authorized_shared_watcher_cleanup_deletes_one_leaf_then_one_empty_group
     else:
         expected_error = ("incomplete collection" if final_inventory_mode == "incomplete_inventory"
             else "original operation cap" if final_inventory_mode == "deadline_exhausted"
+            else "original operation cap" if final_inventory_mode == "group_absence_deadline_exhausted"
             else "not empty after exact watcher absence")
         with pytest.raises((RuntimeError, TimeoutError), match=expected_error):
             azure_provider._cleanup_shared_network_watcher(d, options, runner, tmp_path,
                 clock, lambda: now, state, actions)
-        assert runner.watcher_deleted and not runner.group_deleted
+        assert runner.watcher_deleted
+        assert runner.group_deleted == (final_inventory_mode == "group_absence_deadline_exhausted")
         assert final_inventory_reads[0] == 1
+        if final_inventory_mode == "group_absence_deadline_exhausted":
+            assert runner.group_absence_reads == 1
         saved_claim = cohort.snapshot()["claim"]
-        assert saved_claim["state"] == "group_claimed"
-        assert [row["action"] for row in cohort.snapshot()["outcomes"]] == ["leaf_delete"]
+        assert saved_claim["state"] == ("unknown" if final_inventory_mode ==
+            "group_absence_deadline_exhausted" else "group_claimed")
+        expected_outcomes = (["leaf_delete", "group_delete"]
+            if final_inventory_mode == "group_absence_deadline_exhausted" else ["leaf_delete"])
+        assert [row["action"] for row in cohort.snapshot()["outcomes"]] == expected_outcomes
     assert [r.action_type for r in runner.calls].count("azure_auxiliary_watcher_delete") == 1
     assert [r.action_type for r in runner.calls].count("azure_auxiliary_group_delete") == (
-        1 if final_inventory_mode in {"stale_exact_leaf_once", "late_stale_exact_leaf_once"} else 0)
-    if final_inventory_mode in {"stale_exact_leaf_once", "late_stale_exact_leaf_once"}:
+        1 if final_inventory_mode in {"stale_exact_leaf_once", "late_stale_exact_leaf_once",
+            "group_absence_stale_once", "group_absence_deadline_exhausted"} else 0)
+    if final_inventory_mode in {"stale_exact_leaf_once", "late_stale_exact_leaf_once",
+            "group_absence_stale_once"}:
         assert cohort.snapshot()["claim"]["state"] == "complete"
 
 

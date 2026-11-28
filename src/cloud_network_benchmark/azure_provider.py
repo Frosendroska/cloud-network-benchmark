@@ -2336,16 +2336,50 @@ def _finish_shared_watcher_group(spec: dict[str, Any], options: AzureRuntimeOpti
         _azure_rest("DELETE", group_url),
         "azure_auxiliary_group_delete", clock)
     actions.append(_safe_cleanup_action(options, deleted))
-    absent = _command(runner, options, root,
-        ["az", "group", "exists", "--name", "NetworkWatcherRG", "--output", "json"],
-        "azure_auxiliary_group_absence", clock)
-    actions.append(_safe_cleanup_action(options, absent))
-    if absent.stderr.strip() or absent.stdout.strip().lower() != "false":
-        cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="unknown",
-            evidence_sha256=hashlib.sha256(canonical(_safe_cleanup_action(options, absent))).hexdigest(),
-            now_monotonic=clock(),
-            bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
-        raise RuntimeError("NetworkWatcherRG deletion is not confirmed absent")
+    absence_argv = ["az", "group", "exists", "--name", "NetworkWatcherRG", "--output", "json"]
+    absent = None
+    # Reserve one existing poll interval inside the original bound so a final
+    # unknown outcome can be durably recorded before the cleanup deadline.
+    readback_deadline = group_inventory_deadline - 0.25
+    readback_options = options.model_copy(update={
+        "workflow_stage_deadline_monotonic": min(
+            float(options.workflow_stage_deadline_monotonic)
+            if options.workflow_stage_deadline_monotonic is not None else group_inventory_deadline,
+            readback_deadline)})
+    while True:
+        if float(clock()) >= readback_deadline:
+            evidence = _safe_cleanup_action(options, absent) if absent is not None else _safe_cleanup_action(options, deleted)
+            cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="unknown",
+                evidence_sha256=hashlib.sha256(canonical(evidence)).hexdigest(),
+                now_monotonic=clock(),
+                bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
+            raise TimeoutError("NetworkWatcherRG absence readback exceeded the original operation cap")
+        absent = _command(runner, readback_options, root, absence_argv, "azure_auxiliary_group_absence", clock)
+        safe_absence = _safe_cleanup_action(options, absent)
+        actions.append(safe_absence)
+        if absent.stderr.strip() or absent.outcome != "succeeded":
+            cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="unknown",
+                evidence_sha256=hashlib.sha256(canonical(safe_absence)).hexdigest(),
+                now_monotonic=clock(),
+                bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
+            raise RuntimeError("NetworkWatcherRG deletion absence readback failed")
+        observed_absence = absent.stdout.strip().lower()
+        if observed_absence == "false":
+            break
+        if observed_absence != "true":
+            cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="unknown",
+                evidence_sha256=hashlib.sha256(canonical(safe_absence)).hexdigest(),
+                now_monotonic=clock(),
+                bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
+            raise RuntimeError("NetworkWatcherRG deletion is not confirmed absent")
+        remaining = readback_deadline - float(clock())
+        if remaining <= 0:
+            cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="unknown",
+                evidence_sha256=hashlib.sha256(canonical(safe_absence)).hexdigest(),
+                now_monotonic=clock(),
+                bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
+            raise TimeoutError("NetworkWatcherRG absence readback exceeded the original operation cap")
+        time.sleep(min(0.25, remaining))
     cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="succeeded",
         evidence_sha256=hashlib.sha256(canonical(_safe_cleanup_action(options, absent))).hexdigest(),
         now_monotonic=clock(),
