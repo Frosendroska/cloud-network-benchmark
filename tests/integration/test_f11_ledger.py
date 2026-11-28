@@ -148,6 +148,57 @@ def test_explicit_initialization_persists_scoped_private_ledger(tmp_path):
         book.initialize(costs)
 
 
+def test_source_validation_cache_is_lock_local_and_rechecks_changes_next_operation(
+        tmp_path, monkeypatch):
+    from cloud_network_benchmark.financial_controls import FinancialError, Source
+    from cloud_network_benchmark.admission import _release_ledger_lock
+
+    book = ledger(tmp_path / "ledger.json")
+    book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    source_path = tmp_path / "source.json"
+    original = {"shape": {"items": ["original"]}}
+    source_path.write_text(json.dumps(original), encoding="utf-8")
+    ref = Source(path=str(source_path), sha256=hashlib.sha256(source_path.read_bytes()).hexdigest())
+    real_read_bytes = Path.read_bytes
+    reads = 0
+
+    def counted_read(path):
+        nonlocal reads
+        if path == source_path:
+            reads += 1
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", counted_read)
+    fd = book._lock()
+    try:
+        first = ref.json()
+        first["shape"]["items"].append("caller mutation")
+        assert ref.json() == original
+        assert ref.read() == json.dumps(original).encode()
+        assert reads == 1
+        source_path.write_text(json.dumps({"shape": {"items": ["changed"]}}), encoding="utf-8")
+        assert ref.json() == original
+        assert reads == 1
+    finally:
+        _release_ledger_lock(fd)
+
+    fd = book._lock()
+    try:
+        with pytest.raises(FinancialError, match="financial_source_changed"):
+            ref.read()
+    finally:
+        _release_ledger_lock(fd)
+    assert reads == 2
+
+    source_path.write_text(json.dumps(original), encoding="utf-8")
+    fd = book._lock()
+    try:
+        assert ref.json() == original
+    finally:
+        _release_ledger_lock(fd)
+    assert reads == 3
+
+
 def test_initialization_refuses_dangling_ledger_symlink(tmp_path):
     path = tmp_path / "ledger.json"
     path.symlink_to(tmp_path / "not-created.json")

@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+from contextvars import ContextVar, Token
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from functools import lru_cache
@@ -21,6 +24,29 @@ class FinancialError(ValueError):
     def __init__(self, reason: str):
         self.reason = reason
         super().__init__(reason)
+
+
+_SOURCE_VALIDATION_CACHE_MAX_BYTES = 1024 * 1024
+_SOURCE_VALIDATION_CACHE_MAX_SOURCES = 128
+_SOURCE_VALIDATION_CACHE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "cnb_source_validation_cache", default=None)
+
+
+def _begin_ledger_source_validation_scope() -> Token:
+    """Start one ledger-lock-local source verification cache."""
+    return _SOURCE_VALIDATION_CACHE.set({"bytes": {}, "json": {}, "bytes_total": 0})
+
+
+def _end_ledger_source_validation_scope(token: Token) -> None:
+    _SOURCE_VALIDATION_CACHE.reset(token)
+
+
+def _clear_source_validation_scope_after_fork() -> None:
+    _SOURCE_VALIDATION_CACHE.set(None)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_clear_source_validation_scope_after_fork)
 
 
 def amount(value: Any) -> Decimal:
@@ -94,6 +120,10 @@ class Source(StrictModel):
     sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
 
     def read(self) -> bytes:
+        cache = _SOURCE_VALIDATION_CACHE.get()
+        key = (self.path, self.sha256)
+        if cache is not None and key in cache["bytes"]:
+            return cache["bytes"][key]
         path = Path(self.path)
         if (not path.is_absolute() or not path.is_file()
                 or any(p.is_symlink() for p in (path, *path.parents))):
@@ -101,14 +131,25 @@ class Source(StrictModel):
         raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != self.sha256:
             raise FinancialError('financial_source_changed')
+        if (cache is not None and len(cache["bytes"]) < _SOURCE_VALIDATION_CACHE_MAX_SOURCES
+                and cache["bytes_total"] + len(raw) <= _SOURCE_VALIDATION_CACHE_MAX_BYTES):
+            cache["bytes"][key] = raw
+            cache["bytes_total"] += len(raw)
         return raw
 
     def json(self) -> dict:
+        cache = _SOURCE_VALIDATION_CACHE.get()
+        key = (self.path, self.sha256)
+        if cache is not None and key in cache["json"]:
+            return deepcopy(cache["json"][key])
         value = json.loads(self.read(), object_pairs_hook=_unique,
                           parse_constant=lambda _: (_ for _ in ()).throw(FinancialError('financial_amount_invalid')))
         if not isinstance(value, dict):
             raise FinancialError('financial_source_invalid')
-        return value
+        if cache is None or key not in cache["bytes"]:
+            return value
+        cache["json"][key] = value
+        return deepcopy(value)
 
 
 class CheckedSource(Source):

@@ -32,7 +32,8 @@ from .contracts.common import Evidence, ExperimentMode, Provider, StringEvidence
 from .scheduling import assess_provider_skew, inspect_schedule, load_schedule
 from .financial_controls import (FinancialError, legacy_usd_budget_exceeded,
     validate_paid_financial_plan, check_shared_finances, revalidate_financial_record,
-    validate_stored_commitment, transfer_terms)
+    validate_stored_commitment, transfer_terms, _begin_ledger_source_validation_scope,
+    _end_ledger_source_validation_scope)
 from .validation_profiles import PROFILE_SPECS, validate_profile_allowance
 
 
@@ -102,16 +103,18 @@ _LEDGER_LOCK_REGISTRY_PID = os.getpid()
 _LEDGER_LOCK_REGISTRY_GUARD = threading.Lock()
 _LEDGER_LOCK_GATES: dict[tuple[int, int], _FifoLedgerLockGate] = {}
 _LEDGER_LOCK_TICKETS: dict[tuple[int, int], tuple[_FifoLedgerLockGate, int]] = {}
+_LEDGER_SOURCE_SCOPES: dict[tuple[int, int, int], Any] = {}
 
 
 def _reset_ledger_lock_registry_after_fork() -> None:
     """Discard vanished parent-thread tickets in a forked child process."""
     global _LEDGER_LOCK_REGISTRY_PID, _LEDGER_LOCK_REGISTRY_GUARD
-    global _LEDGER_LOCK_GATES, _LEDGER_LOCK_TICKETS
+    global _LEDGER_LOCK_GATES, _LEDGER_LOCK_TICKETS, _LEDGER_SOURCE_SCOPES
     _LEDGER_LOCK_REGISTRY_PID = os.getpid()
     _LEDGER_LOCK_REGISTRY_GUARD = threading.Lock()
     _LEDGER_LOCK_GATES = {}
     _LEDGER_LOCK_TICKETS = {}
+    _LEDGER_SOURCE_SCOPES = {}
 
 
 if hasattr(os, "register_at_fork"):
@@ -138,12 +141,25 @@ def _register_ledger_lock_ticket(fd: int, gate: _FifoLedgerLockGate, ticket: int
         _LEDGER_LOCK_TICKETS[(os.getpid(), fd)] = (gate, ticket)
 
 
+def _register_ledger_source_scope(fd: int, token: Any) -> None:
+    key = (os.getpid(), threading.get_ident(), fd)
+    with _LEDGER_LOCK_REGISTRY_GUARD:
+        _LEDGER_SOURCE_SCOPES[key] = token
+
+
 def _release_ledger_lock(fd: int) -> None:
     """Unlock and close a BudgetLedger fd before advancing its local FIFO gate."""
     with _LEDGER_LOCK_REGISTRY_GUARD:
         ticket = _LEDGER_LOCK_TICKETS.pop((os.getpid(), fd), None)
+        source_token = _LEDGER_SOURCE_SCOPES.pop((os.getpid(), threading.get_ident(), fd), None)
     gate_error = None
+    source_scope_error = None
     try:
+        if source_token is not None:
+            try:
+                _end_ledger_source_validation_scope(source_token)
+            except BaseException as exc:
+                source_scope_error = exc
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
@@ -157,6 +173,8 @@ def _release_ledger_lock(fd: int) -> None:
                 gate_error = exc
     if gate_error is not None:
         raise gate_error
+    if source_scope_error is not None:
+        raise source_scope_error
 
 
 def _hash(value: str, name: str) -> str:
@@ -1766,6 +1784,8 @@ class BudgetLedger:
         entered = False
         locked = False
         registered = False
+        source_scope_token = None
+        source_scope_registered = False
         try:
             if initialize:
                 if os.path.lexists(self.path) or os.path.lexists(self.lock_path):
@@ -1803,8 +1823,13 @@ class BudgetLedger:
                         raise ValueError("ledger_unavailable")
                 except Exception as marker_error:
                     raise ValueError("ledger_unavailable") from marker_error
+            source_scope_token = _begin_ledger_source_validation_scope()
+            _register_ledger_source_scope(fd, source_scope_token)
+            source_scope_registered = True
             return fd
         except BaseException as exc:
+            if source_scope_token is not None and not source_scope_registered:
+                _end_ledger_source_validation_scope(source_scope_token)
             if fd is not None:
                 try:
                     if registered:
