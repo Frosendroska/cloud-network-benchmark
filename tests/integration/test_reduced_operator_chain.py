@@ -390,6 +390,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     synthetic_cal_funding = copy.deepcopy(settings["pricing"]["funding"])
     native_history_source = os.environ.get("CNB_NATIVE_CLOSED_LEDGER_SNAPSHOT_PATH")
     native_history = native_history_source is not None
+    v2_pair_reuse_temp = os.environ.get("CNB_V2_PAIR_REUSE_TEMP_TEST") == "1"
     native_history_bytes = None
     native_funding_base = None
     native_funding_totals = None
@@ -420,6 +421,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             raise AssertionError("native O3 history snapshot must be an existing absolute non-symlink file")
         native_history_bytes = snapshot_path.read_bytes()
         native_history_sha256 = hashlib.sha256(native_history_bytes).hexdigest()
+        if v2_pair_reuse_temp and native_history_sha256 != "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7":
+            raise AssertionError("v2 pair reuse TEMP proof requires the exact O26-corrected closed991 snapshot")
         if (native_history_sha256 ==
                 "88e195c7535c5bacaa3c1e5a5b760539116c57bbacfff4ef2497513f789cd96c"
                 and not o22_mode):
@@ -444,7 +447,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             "88e195c7535c5bacaa3c1e5a5b760539116c57bbacfff4ef2497513f789cd96c",
             "9c349c4a3d90ee2e77271a5bfcc7bb639d4fe70f2e568abe90eeb9d225a83024",
             "d3f43df4a9af7755f08628b64dce5e0aa646cad00a771f3bd5ebc7558ba9bc54",
-            "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d"}
+            "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d",
+            "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7"}
         o16_native_history = native_history_sha256 in {
             "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16",
             "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252",
@@ -452,7 +456,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             "88e195c7535c5bacaa3c1e5a5b760539116c57bbacfff4ef2497513f789cd96c",
             "9c349c4a3d90ee2e77271a5bfcc7bb639d4fe70f2e568abe90eeb9d225a83024",
             "d3f43df4a9af7755f08628b64dce5e0aa646cad00a771f3bd5ebc7558ba9bc54",
-            "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d"}
+            "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d",
+            "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7"}
         if o9_mode and not (o9_native_history or o16_native_history):
             raise AssertionError("O9 sources are qualified only against immutable closed-702, closed-801, or closed-810 history")
         if native_history_sha256 not in {
@@ -465,7 +470,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 "88e195c7535c5bacaa3c1e5a5b760539116c57bbacfff4ef2497513f789cd96c",
                 "9c349c4a3d90ee2e77271a5bfcc7bb639d4fe70f2e568abe90eeb9d225a83024",
                 "d3f43df4a9af7755f08628b64dce5e0aa646cad00a771f3bd5ebc7558ba9bc54",
-                "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d"}:
+                "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d",
+                "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7"}:
             raise AssertionError("native O3 history snapshot differs from the reviewed closed-ledger pin")
         copied_ledger_path = Path(settings["ledger"]["path"])
         if copied_ledger_path.resolve() == snapshot_path.resolve() or copied_ledger_path.exists():
@@ -491,7 +497,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                     "88e195c7535c5bacaa3c1e5a5b760539116c57bbacfff4ef2497513f789cd96c",
                     "9c349c4a3d90ee2e77271a5bfcc7bb639d4fe70f2e568abe90eeb9d225a83024",
                     "d3f43df4a9af7755f08628b64dce5e0aa646cad00a771f3bd5ebc7558ba9bc54",
-                    "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d"}):
+                    "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d",
+                    "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7"}):
             raise AssertionError("native O22 timing qualification requires exact O9/O16 sources and immutable closed-885/901/916/931 history")
         continuation_path = Path(continuation_source_path)
         continuation_sha256 = "3d30cf5eeb0b59714ffca6fd91cb315e87e9ae68caa232a11282e71d3d9ed49e"
@@ -690,8 +697,31 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         execution_window_utc=window, dispatch_window_utc=dispatch_window)
     settings["pricing"]["workflow_profiles"] = [ACCEPTANCE_PROFILE, CALIBRATION_PROFILE]
     if native_history:
-        # Start from exact retained funding moves, then add only the six
-        # candidate provider envelopes built by production cost code.
+        if v2_pair_reuse_temp:
+            from cloud_network_benchmark.v2_precreation_pair import PAIR
+            s1 = retained["reservations"][PAIR[0]["reservation_id"]]
+            s3 = retained["reservations"][PAIR[1]["reservation_id"]]
+            if ({p: row["components"] for p, row in s1["plan"]["cost_envelopes"].items()}
+                    != {p: row["components"] for p, row in s3["plan"]["cost_envelopes"].items()}
+                    or s1["funding_moves"] != s3["funding_moves"]):
+                raise AssertionError("closed v2 pair is not an identical sourced cost case")
+            for provider, envelope in s1["plan"]["cost_envelopes"].items():
+                settings["pricing"]["components"]["acceptance"][provider] = copy.deepcopy(
+                    envelope["components"])
+                settings["pricing"]["result_transfer"]["acceptance"][provider] = copy.deepcopy(
+                    envelope["result_transfer"])
+            aws_support = s1["plan"]["support"]["aws"]
+            aws_input = Path(aws_support["expiry_input_path"])
+            if (not aws_input.is_file() or hashlib.sha256(aws_input.read_bytes()).hexdigest()
+                    != aws_support["expiry_input_sha256"]):
+                raise AssertionError("original AWS expiry support input is unavailable or changed")
+            aws_prices = json.loads(aws_input.read_text(encoding="utf-8"))
+            settings["pricing"]["expiry"]["aws"]["automation_step_price"] = str(
+                aws_prices["automation_step_price"])
+            settings["pricing"]["expiry"]["aws"]["script_second_price"] = str(
+                aws_prices["script_second_price"])
+        # Reconcile to actual retained allocations plus actual free balances.
+        # The v2 case reuses those allocations, so it adds no funding.
         settings["pricing"].pop("pending_eur_reserve_release", None)
         settings["pricing"]["funding"].update(
             {bucket: str(amount) for bucket, amount in native_funding_base.items()})
@@ -707,8 +737,16 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                     if bucket not in candidate_additions:
                         raise AssertionError("candidate run envelope names an unconfigured funding bucket")
                     candidate_additions[bucket] += Decimal(component["amount_usd"])
-        native_funding_totals = {bucket: native_funding_base[bucket] + candidate_additions[bucket]
-            for bucket in native_funding_base}
+        if v2_pair_reuse_temp:
+            expected_reuse = {bucket: sum((Decimal(retained["reservations"][member["reservation_id"]]
+                ["funding_moves"].get(bucket, "0")) for member in PAIR), Decimal("0"))
+                for bucket in native_funding_base}
+            if candidate_additions != expected_reuse:
+                raise AssertionError(f"generated pair cost differs from exact restored funding: {candidate_additions}")
+            native_funding_totals = dict(native_funding_base)
+        else:
+            native_funding_totals = {bucket: native_funding_base[bucket] + candidate_additions[bucket]
+                for bucket in native_funding_base}
         settings["pricing"]["funding"].update(
             {bucket: str(amount) for bucket, amount in native_funding_totals.items()})
     else:
@@ -739,8 +777,40 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             controller_session_id=stage["controller_session_id"])
         temp_ledger.initialize(candidate_costs)
         copied_ledger_path = Path(stage["ledger_path"])
-        copied_ledger_path.write_bytes(native_history_bytes)
-        copied_ledger_path.chmod(0o600)
+        original_free = copy.deepcopy(retained["funding_remaining"])
+        install_fd = temp_ledger._lock()
+        try:
+            install_path = copied_ledger_path.with_name(copied_ledger_path.name + ".exact-install")
+            with install_path.open("wb") as stream:
+                stream.write(native_history_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+            install_path.chmod(0o600)
+            os.replace(install_path, copied_ledger_path)
+            copied_ledger_path.chmod(0o600)
+        finally:
+            from cloud_network_benchmark.admission import _release_ledger_lock
+            _release_ledger_lock(install_fd)
+        if v2_pair_reuse_temp:
+            from cloud_network_benchmark import v2_precreation_pair
+            test_decision_pin = hashlib.sha256(
+                b"cnb-test-only-v2-precreation-pair-reuse-decision-v1").hexdigest()
+            monkeypatch.setattr(v2_precreation_pair, "_DECISION_SHA256", test_decision_pin)
+            pre_reuse_sha256 = hashlib.sha256(native_history_bytes).hexdigest()
+            reuse_result = v2_precreation_pair.apply_v2_precreation_pair_reuse(
+                copied_ledger_path, expected_ledger_sha256=pre_reuse_sha256,
+                stage_log_sha256={member["scenario"]: member["stage_log_sha256"]
+                                  for member in v2_precreation_pair.PAIR},
+                decision_sha256=test_decision_pin)
+            if reuse_result.get("status") != "pair_cancelled_unused":
+                raise AssertionError("TEMP v2 pair restoration did not complete")
+            restored_state = temp_ledger._read()
+            expected_restored_free = {bucket: str(Decimal(original_free.get(bucket, "0"))
+                + sum((Decimal(retained["reservations"][member["reservation_id"]]
+                    ["funding_moves"].get(bucket, "0")) for member in v2_precreation_pair.PAIR), Decimal("0")))
+                for bucket in original_free}
+            if restored_state["funding_remaining"] != expected_restored_free:
+                raise AssertionError("v2 TEMP restore differs from exact original pair allocations")
         reconciliation_source = tmp_path / "SYNTHETIC-OFFLINE-COST-SOURCE-RECONCILIATION.txt"
         reconciliation_source.write_text(
             "SYNTHETIC OFFLINE TEST ONLY; not a price review or launch authority.\n",
@@ -751,6 +821,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             "reviewed_payload_sha256": candidate_costs.payload_sha256,
             "scope_id": stage["scope_id"], "status": "reviewed"}
         temp_ledger.reconcile_cost_source(candidate_costs, review_evidence)
+        if v2_pair_reuse_temp and temp_ledger._read()["funding_remaining"] != expected_restored_free:
+            raise AssertionError("cost-source reconciliation added or removed funding after v2 restoration")
     stage_results = Path(stage["results_root"])
     if stage_results.parent != isolated_results or stage_results.exists() is False:
         raise AssertionError("generated acceptance results must occupy one unique results/<stage-id> directory")
@@ -779,6 +851,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     # Resolve the actual six parent/provider bindings through the same runtime,
     # manifest, config and cost loaders used by financial preflight.
     bindings = []
+    native_pair_inputs = []
     for entry in stage["entries"]:
         assert set(entry["run_ids"]) == {"aws", "azure", "gcp"}
         assert len(set(entry["run_ids"].values())) == 3
@@ -792,6 +865,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             children=children, costs=costs, runtime=runtime,
             controller_session_id=stage["controller_session_id"])
         bindings.append((entry, financial_binding(plan, admission)))
+        if v2_pair_reuse_temp:
+            native_pair_inputs.append((entry, runtime, parent, children, campaign, costs))
         assert set(children) == {"aws", "azure", "gcp"}
         assert Path(entry["private_root"]).is_dir()
 
@@ -908,6 +983,149 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     card_path.write_text(json.dumps(card, sort_keys=True) + "\n")
     settings["approvals"]["paid_authorization"] = {"confirmed": True,
         "source": str(card_path), "sha256": hashlib.sha256(card_path.read_bytes()).hexdigest()}
+
+    if v2_pair_reuse_temp:
+        # Exercise production DRAFT preparation output through the genuine
+        # financial validator and locked reserve API on a second disposable
+        # copy. The typed card is synthetic and scoped only to these six TEMP
+        # identities; no provider runner is invoked by this proof.
+        from cloud_network_benchmark.admission import BudgetLedger
+        from cloud_network_benchmark.financial_controls import validate_paid_financial_plan
+        from cloud_network_benchmark.lifecycle_runtime import build_admission_request
+        proof_dir = tmp_path / "v2-identical-pair-reservation"
+        proof_dir.mkdir(mode=0o700)
+        proof_path = _private_copy(str(copied_ledger_path), proof_dir, full_ledger=True)
+        proof_book = BudgetLedger(proof_path, scope_id=stage["scope_id"], utc_now=lambda: now,
+            monotonic_now=time.monotonic, controller_session_id=stage["controller_session_id"])
+        proof_state = proof_book._read()
+        if proof_state["funding_remaining"] != expected_restored_free:
+            raise AssertionError("separate TEMP reserve fixture did not start with exact restored funds")
+        card_ref = {"evidence_id": "SYNTHETIC-TEMP-ONLY-V2-PAIR-CARD",
+            "source_path": str(card_path),
+            "source_sha256": hashlib.sha256(card_path.read_bytes()).hexdigest()}
+        proof_inputs = []
+        for entry in stage["entries"]:
+            runtime = load_runtime_config(Path(entry["runtime_config_path"]),
+                selected_providers=set(entry["run_ids"]), allow_missing_approval_evidence=True)
+            runtime["approval_evidence"] = {key: card_ref for key in
+                ("paid_authorization", "f10_offline", "quota_review")}
+            parent, children = load_initialized_campaign(Path(entry["parent_manifest_path"]),
+                repository_root=repository_root, config_path=Path(entry["config_path"]))
+            campaign, _ = resolve_campaign(Path(entry["config_path"]), repository_root)
+            costs = load_cost_inputs(Path(entry["cost_inputs_path"]))
+            request_value, plan_value = build_admission_request(campaign=campaign,
+                parent=parent, children=children, costs=costs, runtime=runtime,
+                ledger_state=proof_book._read(),
+                controller_session_id=stage["controller_session_id"])
+            reservation_id = next(member["reservation_id"] for member in __import__(
+                "cloud_network_benchmark.v2_precreation_pair", fromlist=["PAIR"]).PAIR
+                if member["scenario"] == entry["entry_id"].replace("V-", ""))
+            expected_moves = retained["reservations"][reservation_id]["funding_moves"]
+            if {key: str(value) for key, value in plan_value.funding.items()} != expected_moves:
+                raise AssertionError("prepared DRAFT funding differs from its exact original reservation buckets")
+            if validate_paid_financial_plan(plan_value, request_value,
+                    scope_id=stage["scope_id"], now=now) is None:
+                raise AssertionError("DRAFT did not pass the real paid financial plan validator")
+            proof_inputs.append((request_value, plan_value))
+        if len(proof_inputs) != 2 or sum(len(item[1].child_identities) for item in proof_inputs) != 6:
+            raise AssertionError("production DRAFT did not bind exactly two parents and six children")
+
+        # Changed case and added funding are rejected by the same real reserve
+        # path without persisting any state.
+        proof_before_negative = proof_path.read_bytes()
+        base_request, base_plan = proof_inputs[0]
+        changed = base_request.model_copy(update={"campaign_id": "SYNTHETIC-CHANGED-CASE"})
+        if proof_book.reserve(changed, plan=base_plan).status != "rejected":
+            raise AssertionError("changed case unexpectedly passed production admission")
+        extra = dict(base_plan.funding)
+        extra["primary"] = Decimal(extra["primary"]) + Decimal("0.01")
+        from dataclasses import replace
+        if proof_book.reserve(base_request, plan=replace(base_plan, funding=extra)).status != "rejected":
+            raise AssertionError("additional funding unexpectedly passed production admission")
+        if proof_path.read_bytes() != proof_before_negative:
+            raise AssertionError("negative reserve cases changed the TEMP ledger")
+
+        reserved = []
+        for request_value, plan_value in proof_inputs:
+            decision_value = proof_book.reserve(request_value, plan=plan_value)
+            if decision_value.status != "reserved":
+                raise AssertionError(f"identical DRAFT pair reservation failed: {decision_value.reasons}")
+            reserved.append(decision_value.evidence.reservation_id.value)
+        if proof_book._read()["funding_remaining"] != original_free:
+            raise AssertionError("identical DRAFT pair failed to return free balances to pre-v2 values")
+        if len(set(reserved)) != 2:
+            raise AssertionError("production reserve did not create two distinct parent rows")
+
+        # Mark one TEMP reservation cleanup-open through the real reconciliation
+        # API, then prove a further admission fails closed.
+        from cloud_network_benchmark.admission import Reconciliation
+        from cloud_network_benchmark.contracts.common import Provider
+        open_dir = tmp_path / "v2-open-cleanup-negative"
+        open_dir.mkdir(mode=0o700)
+        open_path = _private_copy(str(proof_path), open_dir, full_ledger=True)
+        open_book = BudgetLedger(open_path, scope_id=stage["scope_id"], utc_now=lambda: now,
+            monotonic_now=time.monotonic, controller_session_id=stage["controller_session_id"])
+        marker = tmp_path / "SYNTHETIC-TEMP-CLEANUP-OPEN.txt"
+        marker.write_text("SYNTHETIC TEMP ONLY; cleanup remains unresolved.\n")
+        open_book.reconcile(Reconciliation(event_id="synthetic-open-cleanup-v2-pair",
+            reservation_id=reserved[0], provider=Provider.AWS,
+            source_sha256=hashlib.sha256(marker.read_bytes()).hexdigest(),
+            source_path=str(marker), occurred_at=now, billable_resources_present=True,
+            cleanup_status_reported=True))
+        if open_book.reserve(proof_inputs[1][0], plan=proof_inputs[1][1]).reasons != ("cleanup_open",):
+            raise AssertionError("production admission did not reject the open-cleanup TEMP state")
+
+    if v2_pair_reuse_temp:
+        from dataclasses import replace
+        from cloud_network_benchmark.financial_controls import validate_paid_financial_plan
+        from cloud_network_benchmark.lifecycle_runtime import build_admission_request
+        card_ref = {"evidence_id": "SYNTHETIC-TEMP-ONLY-V2-PAIR-CARD",
+            "source_path": str(card_path),
+            "source_sha256": hashlib.sha256(card_path.read_bytes()).hexdigest()}
+        funding_before_reserve = copy.deepcopy(temp_ledger._read()["funding_remaining"])
+        if funding_before_reserve != expected_restored_free:
+            raise AssertionError("v2 pair was not the sole source of newly available funding")
+        native_reservation_ids = []
+        for entry, runtime, parent, children, campaign, costs in native_pair_inputs:
+            runtime = dict(runtime)
+            runtime["approval_evidence"] = {key: card_ref for key in
+                ("paid_authorization", "f10_offline", "quota_review")}
+            request_value, plan_value = build_admission_request(campaign=campaign,
+                parent=parent, children=children, costs=costs, runtime=runtime,
+                ledger_state=temp_ledger._read(),
+                controller_session_id=stage["controller_session_id"])
+            financial = validate_paid_financial_plan(plan_value, request_value,
+                scope_id=stage["scope_id"], now=now)
+            if financial is None:
+                raise AssertionError("TEMP typed card did not traverse the real paid financial validator")
+            decision = temp_ledger.reserve(request_value, plan=plan_value)
+            if decision.status != "reserved":
+                raise AssertionError(f"TEMP same-pair reservation failed: {decision.reasons}")
+            native_reservation_ids.append(decision.evidence.reservation_id.value)
+        after_reserve = temp_ledger._read()
+        if after_reserve["funding_remaining"] != original_free:
+            raise AssertionError("identical pair reservation did not return TEMP free balances to their original values")
+        if len(native_reservation_ids) != 2 or len(set(native_reservation_ids)) != 2:
+            raise AssertionError("same-pair DRAFT did not create exactly two independent reservations")
+        # A changed case and a top-up request must fail through the real reserve
+        # API without changing the ledger. The source-bound financial card is
+        # intentionally bound only to the just-generated pair.
+        unchanged = copied_ledger_path.read_bytes()
+        entry, runtime, parent, children, campaign, costs = native_pair_inputs[0]
+        runtime = dict(runtime)
+        runtime["approval_evidence"] = {key: card_ref for key in
+            ("paid_authorization", "f10_offline", "quota_review")}
+        request_value, plan_value = build_admission_request(campaign=campaign,
+            parent=parent, children=children, costs=costs, runtime=runtime,
+            ledger_state=after_reserve, controller_session_id=stage["controller_session_id"])
+        changed_request = request_value.model_copy(update={"campaign_id": "CHANGED-CASE-REFUSED"})
+        assert temp_ledger.reserve(changed_request, plan=plan_value).status == "rejected"
+        extra_funding = dict(plan_value.funding)
+        extra_funding["primary"] = Decimal(extra_funding["primary"]) + Decimal("0.01")
+        assert temp_ledger.reserve(request_value, plan=replace(plan_value,
+            funding=extra_funding)).status in {"rejected", "pending"}
+        if copied_ledger_path.read_bytes() != unchanged:
+            raise AssertionError("changed-case or extra-funding refusal mutated TEMP ledger")
 
     # Preserve the canonical $300/$250/$50 raw USD labels while using the
     # source-bound synthetic EUR 400 O2 card only for offline admission.
@@ -1372,6 +1590,22 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 for row in final_journal["entries"].values())):
         raise AssertionError("production replay/reconciliation did not close both acceptance entries: "
             + json.dumps(final_journal, sort_keys=True, default=str))
+
+    if v2_pair_reuse_temp:
+        final_temp_state = temp_ledger._read()
+        if final_temp_state["funding_remaining"] != original_free:
+            raise AssertionError("production paired reserve changed free balances after exact v2 reuse")
+        o26_id = "ac6abe2edd69d4adf312ef0910dc94a2"
+        if final_temp_state["reservations"].get(o26_id) != retained["reservations"].get(o26_id):
+            raise AssertionError("v2/DRAFT qualification changed the already-withdrawn O26 S1 row")
+        from cloud_network_benchmark.v2_precreation_pair import PAIR as V2_PAIR
+        if any(final_temp_state["reservations"][member["reservation_id"]].get(
+                "financial_terminal_state") != "cancelled_unused" for member in V2_PAIR):
+            raise AssertionError("original v2 pair history was not preserved after DRAFT reservations")
+        produced = [record for record in final_temp_state["reservations"].values()
+            if record.get("financial", {}).get("stage_id") == stage["stage_id"]]
+        if len(produced) != 2:
+            raise AssertionError("production DRAFT activation did not reserve exactly two successor parents")
 
     # Reuse the real synthetic ledger state after both parent reservations to
     # prove a newly minted card cannot spend this amendment on another batch.
