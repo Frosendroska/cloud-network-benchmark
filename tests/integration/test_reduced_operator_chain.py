@@ -842,6 +842,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     # reviewed per-provider command and Terraform-plan boundaries.
     import yaml
     from cloud_network_benchmark import lifecycle_adapters, lifecycle_cli
+    from cloud_network_benchmark import admission as admission_module
     from cloud_network_benchmark.admission import BudgetLedger
     from cloud_network_benchmark import gcs_archive
     from cloud_network_benchmark.plan_disclosure import _provider_mirror_snapshot
@@ -850,6 +851,83 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     from tests.unit.test_gcs_archive import FakeGCS
     from tests.integration import test_f09_multi_provider_factory as lifecycle_fixture
     from tests.integration import test_f09_aws_runtime_factory as aws_fixture
+
+    # Record real lock wait/hold times for this one synthetic acceptance ledger.
+    # This observes the unchanged five-second production timeout and never
+    # changes locking behavior or the other campaign/provider locks.
+    ledger_path_for_trace = Path(settings["ledger"]["path"]).resolve(strict=True)
+    if not ledger_path_for_trace.is_relative_to(tmp_path.resolve(strict=True)):
+        raise AssertionError("lock timing observer must bind to the unique pytest TEMP ledger")
+    ledger_lock_path = ledger_path_for_trace.with_name(ledger_path_for_trace.name + ".lock")
+    ledger_lock_stat = ledger_lock_path.stat()
+    ledger_lock_events = []
+    ledger_lock_guard = threading.Lock()
+    ledger_lock_waits = {}
+    ledger_lock_holds = {}
+    import fcntl as real_fcntl
+    original_ledger_flock = real_fcntl.flock
+
+    def observed_ledger_flock(fd, operation):
+        try:
+            info = os.fstat(fd)
+            is_target = (info.st_dev, info.st_ino) == (ledger_lock_stat.st_dev, ledger_lock_stat.st_ino)
+        except OSError:
+            is_target = False
+        if not is_target:
+            return original_ledger_flock(fd, operation)
+        thread_id = threading.get_ident()
+        key = (fd, thread_id)
+        if operation & real_fcntl.LOCK_EX:
+            now_real = time.perf_counter()
+            with ledger_lock_guard:
+                started = ledger_lock_waits.setdefault(key, now_real)
+            try:
+                result = original_ledger_flock(fd, operation)
+            except BlockingIOError:
+                now_real = time.perf_counter()
+                elapsed = now_real - started
+                if elapsed >= 4.75:
+                    with ledger_lock_guard:
+                        ledger_lock_events.append({"event": "acquire_timeout_edge",
+                            "thread": threading.current_thread().name, "real_perf_seconds": now_real,
+                            "wait_seconds": elapsed})
+                raise
+            now_real = time.perf_counter()
+            with ledger_lock_guard:
+                ledger_lock_waits.pop(key, None)
+                ledger_lock_holds[key] = now_real
+                if now_real - started >= 0.01:
+                    ledger_lock_events.append({"event": "acquired", "thread": threading.current_thread().name,
+                        "real_perf_seconds": now_real, "wait_seconds": now_real - started})
+            return result
+        if operation & real_fcntl.LOCK_UN:
+            now_real = time.perf_counter()
+            with ledger_lock_guard:
+                held_from = ledger_lock_holds.pop(key, None)
+            result = original_ledger_flock(fd, operation)
+            if held_from is not None:
+                released_at = time.perf_counter()
+                with ledger_lock_guard:
+                    ledger_lock_events.append({"event": "released", "thread": threading.current_thread().name,
+                        "real_perf_seconds": released_at, "held_seconds": released_at - held_from})
+            return result
+        return original_ledger_flock(fd, operation)
+
+    monkeypatch.setattr(admission_module, "fcntl", SimpleNamespace(flock=observed_ledger_flock,
+        LOCK_EX=real_fcntl.LOCK_EX, LOCK_NB=real_fcntl.LOCK_NB, LOCK_UN=real_fcntl.LOCK_UN))
+
+    def save_ledger_lock_trace():
+        with ledger_lock_guard:
+            events = list(ledger_lock_events[-300:])
+        target = tmp_path / "ledger-lock-timing.json"
+        target.write_text(json.dumps({"scope": "synthetic acceptance TEMP ledger only",
+            "lock_path": str(ledger_lock_path), "lock_inode": [ledger_lock_stat.st_dev,
+                ledger_lock_stat.st_ino], "production_timeout_seconds": 5.0,
+            "events": events}, sort_keys=True) + "\n", encoding="utf-8")
+        print("ACTUAL_LEDGER_LOCK_TIMING=" + json.dumps({"path": str(target),
+            "target_lock_events": len(events), "events": events}, sort_keys=True))
+
+    request.addfinalizer(save_ledger_lock_trace)
 
     archive_publish_errors = []
     original_publish_guest_archive_parts = gcs_archive.publish_guest_archive_parts
