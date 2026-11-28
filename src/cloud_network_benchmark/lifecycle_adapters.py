@@ -399,7 +399,7 @@ def run_remote_f03(connection: Any, request: Any, *, runner: Any, runtime: Guest
                         retrieve=cancellation_status == "process_group_stopped", preserve_cleanup=True)
                 poll_script = ("if test -s " + shlex.quote(str(status_path))
                      + "; then printf 'CNB_STATUS=exited '; cat " + shlex.quote(str(status_path))
-                     + "; elif kill -0 -- -" + str(process_record["process_group"])
+                     + "; elif kill -0 -" + str(process_record["process_group"])
                      + " 2>/dev/null; then printf 'CNB_STATUS=running\\n'; else printf 'CNB_STATUS=absent\\n'; fi; "
                      + "if test -s " + shlex.quote(str(observer_progress_path))
                      + "; then printf 'CNB_OBSERVER_PROGRESS='; cat "

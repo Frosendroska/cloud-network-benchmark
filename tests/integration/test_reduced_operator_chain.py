@@ -420,6 +420,10 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             raise AssertionError("native O3 history snapshot must be an existing absolute non-symlink file")
         native_history_bytes = snapshot_path.read_bytes()
         native_history_sha256 = hashlib.sha256(native_history_bytes).hexdigest()
+        if (native_history_sha256 ==
+                "88e195c7535c5bacaa3c1e5a5b760539116c57bbacfff4ef2497513f789cd96c"
+                and not o22_mode):
+            raise AssertionError("the closed-885 history snapshot is reserved for the pinned O22 timing mode")
         o9_native_history = native_history_sha256 in {
             "acd22f1eb13de85c24774e8d534a5298b34eadfeb816f76e1c73dfdbd2c9a3db",
             "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16",
@@ -428,7 +432,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         o16_native_history = native_history_sha256 in {
             "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16",
             "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252",
-            "bdb731107cb262661829cf159b128e1838150713393745d183f06555b370d86c"}
+            "bdb731107cb262661829cf159b128e1838150713393745d183f06555b370d86c",
+            "88e195c7535c5bacaa3c1e5a5b760539116c57bbacfff4ef2497513f789cd96c"}
         if o9_mode and not (o9_native_history or o16_native_history):
             raise AssertionError("O9 sources are qualified only against immutable closed-702, closed-801, or closed-810 history")
         if native_history_sha256 not in {
@@ -437,7 +442,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 "acd22f1eb13de85c24774e8d534a5298b34eadfeb816f76e1c73dfdbd2c9a3db",
                 "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16",
                 "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252",
-                "bdb731107cb262661829cf159b128e1838150713393745d183f06555b370d86c"}:
+                "bdb731107cb262661829cf159b128e1838150713393745d183f06555b370d86c",
+                "88e195c7535c5bacaa3c1e5a5b760539116c57bbacfff4ef2497513f789cd96c"}:
             raise AssertionError("native O3 history snapshot differs from the reviewed closed-ledger pin")
         copied_ledger_path = Path(settings["ledger"]["path"])
         if copied_ledger_path.resolve() == snapshot_path.resolve() or copied_ledger_path.exists():
@@ -455,9 +461,12 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         if (o16_native_history and (not retry_cap_removal_path or not o9_mode
                 or not o16_ceiling_amendment_path)):
             raise AssertionError("native closed-801/810 qualification requires exact O4, O9 and O16 sources")
-        if (o21_mode or o22_mode) and (not o9_mode or not o16_native_history
+        if o21_mode and (not o9_mode or not o16_native_history
                 or native_history_sha256 != "bdb731107cb262661829cf159b128e1838150713393745d183f06555b370d86c"):
             raise AssertionError("native successor timing qualification requires exact O9/O16 sources and immutable closed-870 history")
+        if o22_mode and (not o9_mode or not o16_native_history
+                or native_history_sha256 != "88e195c7535c5bacaa3c1e5a5b760539116c57bbacfff4ef2497513f789cd96c"):
+            raise AssertionError("native O22 timing qualification requires exact O9/O16 sources and immutable closed-885 history")
         continuation_path = Path(continuation_source_path)
         continuation_sha256 = "3d30cf5eeb0b59714ffca6fd91cb315e87e9ae68caa232a11282e71d3d9ed49e"
         guard_path = Path(guard_correction_path)

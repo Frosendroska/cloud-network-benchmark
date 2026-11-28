@@ -288,6 +288,255 @@ def test_remote_f03_handoff_uses_staged_module_and_validates_downloaded_identity
     assert _typed_outcome("aws", "measure", report)[0] is False
 
 
+@pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="Linux /proc process identity is required")
+def test_remote_f03_generated_status_poll_sees_live_owned_process_group_under_dash(
+        repository_root, tmp_path):
+    import json
+    import os
+    import signal
+    import subprocess
+    import threading
+    import time
+    from datetime import datetime, timedelta, timezone
+    from cloud_network_benchmark.contracts.common import CommandOutcome
+    from cloud_network_benchmark.contracts.execution import CommandResult
+    from cloud_network_benchmark.lifecycle_adapters import GuestRuntimeEvidence, run_remote_f03
+    from cloud_network_benchmark.access import RemoteDeadline
+    from tests.fixtures.f02r.support import connection, result
+
+    connected = connection(tmp_path)
+    base, _clock = _request(repository_root, tmp_path)
+    runtime_root = f"/var/lib/cnb/runtime/{connected.deployment_id}/runtime"
+    digest = package_tree_sha256(repository_root / "src/cloud_network_benchmark")
+    request = type(base).model_validate({**base.model_dump(mode="python"),
+        "identity": connected.identity.model_dump(mode="python"),
+        "observation": {**base.observation.model_dump(mode="python"), "provider": "aws"},
+        "output_root": f"{runtime_root}/results",
+        "package_root": f"{runtime_root}/source/cloud_network_benchmark",
+        "source_revision": "a" * 40, "expected_source_revision": "a" * 40,
+        "package_sha256": digest})
+    runtime = GuestRuntimeEvidence("a" * 40, digest, "b" * 64, runtime_root,
+        "3.12.3", "2.14.0", "6.0.2", ())
+    cancelled = threading.Event()
+    worker = subprocess.Popen(["sh", "-c", "sleep 20 & wait"], start_new_session=True,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        process_group = worker.pid
+        stat = Path(f"/proc/{worker.pid}/stat").read_text()
+        start_ticks = int(stat[stat.rfind(")") + 2:].split()[19])
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except BaseException:
+        os.killpg(worker.pid, signal.SIGKILL)
+        worker.wait(timeout=3)
+        raise
+
+
+    class Runner:
+        def __init__(self):
+            self.live_status = None
+            self.legacy_status = None
+
+        def run(self, command):
+            if command.action_id.startswith("f09-guest-run-"):
+                invocation = command.action_id.removeprefix("f09-guest-run-")
+                return result(command.action_id, json.dumps({
+                    "deployment_id": connected.deployment_id, "invocation_id": invocation,
+                    "pid": worker.pid, "process_group": os.getpgid(worker.pid),
+                    "session_id": os.getsid(worker.pid), "boot_id": boot_id,
+                    "start_ticks": start_ticks}))
+            if command.action_id.startswith("f09-guest-status-"):
+                # Execute the actual poll command emitted by run_remote_f03
+                # with the target's /bin/sh implementation and a live owned group.
+                completed = subprocess.run(["/bin/dash", "-c", command.argv[-1]],
+                    capture_output=True, text=True, check=False)
+                legacy_script = command.argv[-1].replace("kill -0 -", "kill -0 -- -")
+                legacy = subprocess.run(["/bin/dash", "-c", legacy_script],
+                    capture_output=True, text=True, check=False)
+                self.live_status = completed.stdout
+                self.legacy_status = legacy.stdout
+                cancelled.set()
+                return result(command.action_id, completed.stdout,
+                    success=completed.returncode == 0, stderr=completed.stderr)
+            if command.action_id.startswith("f09-guest-cancel-"):
+                return result(command.action_id, "process_group_stopped")
+            if command.action_id.startswith("f09-guest-outcome-"):
+                now = datetime.now(timezone.utc)
+                return CommandResult(action_id=command.action_id,
+                    outcome=CommandOutcome.FAILED, started_at=now, finished_at=now,
+                    duration_seconds=0, exit_code=1, stdout="", stderr="outcome not staged")
+            return result(command.action_id)
+
+    try:
+        runner = Runner()
+        started_mono = time.monotonic()
+        started_utc = datetime.now(timezone.utc)
+        active_deadline = RemoteDeadline(
+            readiness_deadline_monotonic=started_mono + 10,
+            overall_deadline_monotonic=started_mono + 10,
+            cleanup_reserve_seconds=2, cap_started_at=started_utc,
+            cap_expires_at=started_utc + timedelta(seconds=10))
+        report = run_remote_f03(connected, request, runner=runner, runtime=runtime,
+            deadline=active_deadline, clock=time.monotonic, cancel_event=cancelled)
+        assert runner.live_status is not None
+        assert "CNB_STATUS=running" in runner.live_status
+        assert "CNB_STATUS=absent" in runner.legacy_status
+        assert report.failure and "process disappeared" not in report.failure
+    finally:
+        try:
+            os.killpg(process_group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        worker.wait(timeout=3)
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="Linux /proc process identity is required")
+def test_remote_f03_runs_production_wrapper_to_authenticated_terminal_outcome(
+        repository_root, tmp_path):
+    """Run the emitted wrapper, real guest module, status poll, and scoped cleanup locally."""
+    import json
+    import os
+    import shlex
+    import shutil
+    import subprocess
+    import sys
+    import time
+    from datetime import datetime, timedelta, timezone
+    from cloud_network_benchmark.access import RemoteDeadline
+    from cloud_network_benchmark.lifecycle_adapters import (
+        GuestRuntimeEvidence, _stop_remote_f03, run_remote_f03,
+    )
+    from cloud_network_benchmark.lifecycle_guest import GuestOutcome, GuestRequest
+    from tests.fixtures.f02r.support import connection, result
+
+    if shutil.which("setsid") is None or not Path("/bin/dash").is_file():
+        pytest.skip("the production F03 wrapper requires setsid and dash")
+
+    connected = connection(tmp_path)
+    base, _clock = _request(repository_root, tmp_path)
+    connected = connected.model_copy(update={
+        "identity": base.identity, "run_id": base.identity.run_id,
+        "deployment_id": base.identity.deployment_id,
+    })
+    remote_root = tmp_path / "guest-root"
+    package_root = remote_root / "source" / "cloud_network_benchmark"
+    package_root.parent.mkdir(parents=True)
+    shutil.copytree(repository_root / "src/cloud_network_benchmark", package_root)
+    python = remote_root / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    # Use a real executable shim: a symlink to a venv interpreter can retain
+    # the wrong environment when the staged runtime tree is copied.
+    python.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+    python.chmod(0o755)
+    digest = package_tree_sha256(package_root)
+    request = GuestRequest.model_validate({**base.model_dump(mode="python"),
+        "identity": connected.identity.model_dump(mode="python"),
+        "observation": base.observation.model_dump(mode="python"),
+        "output_root": str(remote_root / "results"), "package_root": str(package_root),
+        "effective_deadline_utc": datetime.now(timezone.utc) + timedelta(seconds=35),
+        "safe_remaining_seconds": 35,
+        "source_revision": "a" * 40, "expected_source_revision": "a" * 40,
+        "package_sha256": digest})
+    runtime = GuestRuntimeEvidence("a" * 40, digest, "b" * 64,
+        str(remote_root), "3.12.3", "2.14.0", "6.0.2", ())
+
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    # Trigger an authentic GuestOutcome failure from a local measurement
+    # process; this tests closure and evidence without claiming a benchmark pass.
+    (fake_bin / "sockperf").write_text(
+        "#!/usr/bin/env python3\nimport sys, time\n"
+        "print('Starting test...', flush=True)\ntime.sleep(.2)\nsys.exit(7)\n")
+    (fake_bin / "iperf3").write_text(
+        "#!/usr/bin/env python3\nimport json\n"
+        "print(json.dumps({'start': {'test_start': {'omit': 5}}, "
+        "'server_output_json': {'end': {'sum_received': {'seconds': 15, 'bytes': 1}}}}))\n")
+    for binary in (fake_bin / "sockperf", fake_bin / "iperf3"):
+        binary.chmod(0o755)
+    local_env = os.environ | {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+    request.output_root.mkdir(parents=True)
+
+    class LocalGuestRunner:
+        def __init__(self):
+            self.commands = []
+            self.status_stdout = []
+
+        def run(self, command):
+            self.commands.append(command)
+            action = command.action_id
+            if action.startswith("f09-guest-control-mkdir-"):
+                completed = subprocess.run(["/bin/dash", "-c", command.argv[-1]],
+                    capture_output=True, text=True, env=local_env, timeout=5)
+                return result(action, completed.stdout, completed.returncode == 0, completed.stderr)
+            if action.startswith("f09-guest-request-"):
+                source = Path(command.argv[-2])
+                destination = Path(command.argv[-1].split(":", 1)[1])
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, destination)
+                return result(action)
+            if (action.startswith("f09-guest-run-") or action.startswith("f09-guest-status-")
+                    or action.startswith("f09-guest-cancel-")):
+                completed = subprocess.run(["/bin/dash", "-c", command.argv[-1]],
+                    capture_output=True, text=True, env=local_env, timeout=8)
+                if action.startswith("f09-guest-status-"):
+                    self.status_stdout.append(completed.stdout)
+                return result(action, completed.stdout, completed.returncode == 0, completed.stderr)
+            if action.startswith("f09-guest-outcome-"):
+                source = Path(command.argv[-2].split(":", 1)[1])
+                shutil.copyfile(source, Path(command.argv[-1]))
+                return result(action)
+            raise AssertionError(f"unexpected local guest command: {action}")
+
+    runner = LocalGuestRunner()
+    started_mono = time.monotonic()
+    started_utc = datetime.now(timezone.utc)
+    controller_deadline = RemoteDeadline(
+        readiness_deadline_monotonic=started_mono + 40,
+        overall_deadline_monotonic=started_mono + 40, cleanup_reserve_seconds=5,
+        cap_started_at=started_utc, cap_expires_at=started_utc + timedelta(seconds=40))
+    process_records = []
+    try:
+        report = run_remote_f03(connected, request, runner=runner, runtime=runtime,
+            deadline=controller_deadline, clock=time.monotonic,
+            on_process_record=process_records.append)
+        assert report.failure is None, report.failure
+        assert report.outcome is not None and report.outcome.outcome == "failed"
+        assert report.outcome.identity == request.identity
+        assert report.outcome_source_bytes
+        outcome = GuestOutcome.model_validate_json(report.outcome_source_bytes)
+        assert outcome.identity == request.identity and outcome.outcome == "failed"
+        assert outcome.failures and outcome.commands
+        assert outcome.commands[0]["result"]["exit_code"] == 7
+        status_actions = [item for item in report.actions if "f09-guest-status-" in item.action_id]
+        assert any("CNB_STATUS=running" in item.result["stdout"] for item in status_actions)
+        assert status_actions[-1].result["stdout"].splitlines()[0].strip() == "CNB_STATUS=exited 0"
+        assert any("f09-guest-outcome-" in item.action_id for item in report.actions)
+        process_path = next(remote_root.glob("control/*.process.json"))
+        process_record = json.loads(process_path.read_text(encoding="utf-8"))
+        assert process_records == [process_record]
+        assert process_record["pid"] == process_record["process_group"] == process_record["session_id"]
+    finally:
+        process_record = process_records[0] if process_records else None
+        if process_record is None:
+            process_files = list(remote_root.glob("control/*.process.json"))
+            if process_files:
+                process_record = json.loads(process_files[0].read_text(encoding="utf-8"))
+        if process_record is not None:
+            cleanup_actions = []
+            cleanup_started = time.monotonic()
+            cleanup_utc = datetime.now(timezone.utc)
+            cleanup_deadline = RemoteDeadline(
+                readiness_deadline_monotonic=cleanup_started + 10,
+                overall_deadline_monotonic=cleanup_started + 10, cleanup_reserve_seconds=1,
+                cap_started_at=cleanup_utc, cap_expires_at=cleanup_utc + timedelta(seconds=10))
+            stopped = _stop_remote_f03(connected, process_record,
+                process_record["invocation_id"],
+                process_path=str(remote_root / "control" /
+                    f"{process_record['invocation_id']}.process.json"),
+                runner=runner, deadline=cleanup_deadline,
+                clock=time.monotonic, actions=cleanup_actions)
+            assert stopped == "process_group_stopped", cleanup_actions[-1].result
+
+
 @pytest.mark.parametrize(("source_case", "verified_stop"), [
     ("partial", True), ("missing", True), ("malformed", True),
     ("wrong_identity", True), ("partial", False), ("nonzero_exit", True),
