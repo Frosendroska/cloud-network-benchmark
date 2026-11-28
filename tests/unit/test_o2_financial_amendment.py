@@ -663,6 +663,10 @@ def test_o9_exact_sources_bind_new_ceiling_and_bounded_window(tmp_path, monkeypa
     assert fc.validate_o9_budget_amendment_source(budget) == budget
     start, dispatch_end, execution_end = fc.validate_o9_timing_proposal_source(
         timing, budget_amendment=budget, resume_source=resume)
+    assert fc.validate_continuation_timing_proposal_source(timing,
+        budget_amendment=budget, resume_source=resume, ceiling_amendment=None,
+        retry_scope=None, price_source=None, now=start, end=execution_end,
+        existing_authorization=True) == (start, dispatch_end, execution_end)
     assert start == datetime(2026, 11, 27, 8, 42, 48, tzinfo=timezone.utc)
     assert dispatch_end == datetime(2026, 11, 28, 5, 45, tzinfo=timezone.utc)
     assert execution_end == datetime(2026, 11, 28, 7, 0, tzinfo=timezone.utc)
@@ -702,6 +706,28 @@ def test_o9_exact_sources_bind_new_ceiling_and_bounded_window(tmp_path, monkeypa
     assert fc.legacy_usd_budget_exceeded(Decimal("304.2879978288326933322751497"),
         paid_snapshot, now=now) is False
     assert fc.has_explicit_eur_reserve_release(paid_snapshot, now=now) is False
+
+
+def test_o21_timing_source_rejects_copy_at_unpinned_path():
+    source_path = "/private/tmp/cnb-o21-helper-preparation-20261128/derived-successor-timing-proposal-O21-01.json"
+    source = fc.Source(path=source_path, sha256=fc._O21_TIMING_PROPOSAL_SHA256)
+    assert fc._O21_TIMING_UNBOUND is False
+    now = datetime(2026, 11, 28, 6, 0, tzinfo=timezone.utc)
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_timing_proposal_source(source,
+            budget_amendment=None, resume_source=None, ceiling_amendment=None,
+            retry_scope=None, price_source=None, now=now, end=now,
+            existing_authorization=False)
+
+
+def test_o21_timing_source_rejects_wrong_hash_at_pinned_path():
+    source = fc.Source(path=fc._O21_TIMING_PROPOSAL_PATH, sha256="0" * 64)
+    now = datetime(2026, 11, 28, 6, 0, tzinfo=timezone.utc)
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_timing_proposal_source(source,
+            budget_amendment=None, resume_source=None, ceiling_amendment=None,
+            retry_scope=None, price_source=None, now=now, end=now,
+            existing_authorization=False)
 
 
 @pytest.mark.parametrize("mutation,expected", [

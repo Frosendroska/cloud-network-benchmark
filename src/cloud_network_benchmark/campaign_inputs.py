@@ -609,14 +609,15 @@ def _cumulative_reserve_release_request(request: dict[str, Any]) -> tuple[Decima
 def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
                             now: datetime) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
     """Return non-authorizing draft metadata and, only after approval, the source-bound guard snapshot."""
-    request = settings.get("pricing", {}).get("pending_eur_reserve_release")
-    continuation_ref = settings.get("pricing", {}).get("continuation_authorization")
-    guard_correction_ref = settings.get("pricing", {}).get("legacy_usd_guard_correction")
-    exposure_amendment_ref = settings.get("pricing", {}).get("continuation_exposure_amendment")
-    resume_source_ref = settings.get("pricing", {}).get("continuation_resume_source")
-    budget_amendment_ref = settings.get("pricing", {}).get("continuation_budget_amendment")
-    timing_proposal_ref = settings.get("pricing", {}).get("continuation_timing_proposal")
-    ceiling_amendment_ref = settings.get("pricing", {}).get("continuation_ceiling_amendment")
+    pricing = settings.get("pricing", {})
+    request = pricing.get("pending_eur_reserve_release")
+    continuation_ref = pricing.get("continuation_authorization")
+    guard_correction_ref = pricing.get("legacy_usd_guard_correction")
+    exposure_amendment_ref = pricing.get("continuation_exposure_amendment")
+    resume_source_ref = pricing.get("continuation_resume_source")
+    budget_amendment_ref = pricing.get("continuation_budget_amendment")
+    timing_proposal_ref = pricing.get("continuation_timing_proposal")
+    ceiling_amendment_ref = pricing.get("continuation_ceiling_amendment")
     if request is None:
         if (continuation_ref is None and guard_correction_ref is None
                 and exposure_amendment_ref is None and budget_amendment_ref is None
@@ -630,7 +631,7 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
         from .financial_controls import (FinancialAuthorization, Source,
             _validate_o2_amendment, stamp, validate_o3_continuation_source,
             validate_o3_legacy_usd_guard_source, validate_o4_retry_cap_removal_source,
-            validate_o9_budget_amendment_source, validate_o9_timing_proposal_source,
+            validate_o9_budget_amendment_source, validate_continuation_timing_proposal_source,
             validate_o9_resume_source, validate_o16_ceiling_amendment_source)
         try:
             continuation = Source.model_validate(continuation_ref)
@@ -645,9 +646,16 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
                 if resume_source_ref is not None else None)
             ceiling_amendment = (Source.model_validate(ceiling_amendment_ref)
                 if ceiling_amendment_ref is not None else None)
+            price_path = pricing.get('fresh_readback_path') or pricing.get('source')
+            price_sha = pricing.get('fresh_readback_sha256')
+            if price_sha is None and isinstance(price_path, str) and Path(price_path).is_file():
+                price_sha = _sha(Path(price_path))
+            price_source = (Source(path=str(price_path), sha256=price_sha)
+                if isinstance(price_path, str) and isinstance(price_sha, str) else None)
             validate_o3_continuation_source(continuation, now=now, end=now,
                 resume_source=resume_source, budget_amendment=budget_amendment,
-                timing_proposal=timing_proposal)
+                timing_proposal=timing_proposal, ceiling_amendment=ceiling_amendment,
+                retry_scope=exposure_amendment, price_source=price_source)
             validate_o3_legacy_usd_guard_source(correction)
             if exposure_amendment is not None:
                 validate_o4_retry_cap_removal_source(exposure_amendment)
@@ -659,8 +667,21 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
                     raise ValueError("O9 continuation also requires the preserved exact O4 exposure source")
                 validate_o9_resume_source(resume_source)
                 validate_o9_budget_amendment_source(budget_amendment)
-                validate_o9_timing_proposal_source(timing_proposal,
-                    budget_amendment=budget_amendment, resume_source=resume_source)
+                timing_start, timing_dispatch_end, timing_execution_end = validate_continuation_timing_proposal_source(
+                    timing_proposal, budget_amendment=budget_amendment,
+                    resume_source=resume_source, ceiling_amendment=ceiling_amendment,
+                    retry_scope=exposure_amendment, price_source=price_source,
+                    now=now, end=now)
+                if timing_proposal.sha256 != 'ec371e378160ae644cc6c3eee85166749a7c9bcb0f602b1c92e802ee522949b6':
+                    acceptance = settings.get('stage_inputs', {}).get('acceptance', {})
+                    execution = _profile_execution_window(acceptance, 'acceptance')
+                    dispatch = _profile_dispatch_window(acceptance, 'acceptance', execution)
+                    as_utc = lambda value: stamp(_utc(value, 'O21 acceptance window'))
+                    if ((as_utc(execution['not_before_utc']), as_utc(execution['not_after_utc']))
+                            != (timing_start, timing_execution_end)
+                            or (as_utc(dispatch['not_before_utc']), as_utc(dispatch['not_after_utc']))
+                            != (timing_start, timing_dispatch_end)):
+                        raise ValueError('acceptance execution/dispatch windows differ from the exact O21 timing Source')
             if ceiling_amendment is not None:
                 if budget_amendment is None:
                     raise ValueError("O16 total-ceiling source requires the preserved exact O9 budget source")

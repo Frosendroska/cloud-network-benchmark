@@ -192,6 +192,18 @@ _O4_RETRY_CAP_REMOVAL_SHA256 = 'd42f4e3c76454e5946f73483d57d37c22a88d90e03595701
 _O9_RESUME_SOURCE_SHA256 = 'c57cb62fc9da244d828b0bdc709a3a8676d0b9bc3ad4f1d595ecf086f8800c49'
 _O9_BUDGET_AMENDMENT_SHA256 = '410ce512289aefcd8cb1bf54fa9453d76d726d191937596b9c44e294a5b4dd41'
 _O9_TIMING_PROPOSAL_SHA256 = 'ec371e378160ae644cc6c3eee85166749a7c9bcb0f602b1c92e802ee522949b6'
+# O21 timing uses the same typed Source field, but remains fail-closed until
+# Root supplies the exact quote-bound timing source hash.
+_O21_TIMING_PROPOSAL_SHA256 = 'ef6c830a23b7f89002eb768acc8272d3ad5702199d4097d5947835788c954210'
+_O21_TIMING_PROPOSAL_PATH = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
+    'fixed-batch-KoPvIO/protected-compact/overnight-acceptance-O21-20261128/'
+    'derived-successor-timing-proposal-O21-01.json')
+_O21_FRESH_PRICE_PATH = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
+    'fixed-batch-KoPvIO/protected-compact/overnight-acceptance-O21-20261128/'
+    'fresh-price-O21-renewal-01.json')
+_O21_FRESH_PRICE_SHA256 = '3d971072c677f889bd5c705502f0c729782e0cab90e0bf38261da20a1521201a'
+_O21_PREPARATION_CONTRACT_SHA256 = 'f7b2cab5c5467add428d5c29aac51f4ac0b7d086189900d50aa3e9c9d64063f9'
+_O21_TIMING_UNBOUND = 'UNBOUND' in _O21_TIMING_PROPOSAL_SHA256
 _O16_CEILING_AMENDMENT_SHA256 = '7c2e23e5542316ab6e53e000595542af9912d3887d6ac340e11321e2a6c781c5'
 _O16_REPLY_SHA256 = '2c02acea237042dc7dd0b11c59ff0aca8f41e02f387128296d3722cab7ac8410'
 _O3_LEGACY_USD_GUARD_CORRECTION_SHA256 = '1d273f0a82aafa5f9aa92a5dd8a021d4a5582fb3963a2b76acadff4e8d9e9228'
@@ -267,7 +279,10 @@ def _validate_o3_continuation(card: FinancialAuthorization, *, now: datetime,
         existing_authorization=existing_authorization,
         resume_source=card.continuation_resume_source,
         budget_amendment=card.continuation_budget_amendment,
-        timing_proposal=card.continuation_timing_proposal)
+        timing_proposal=card.continuation_timing_proposal,
+        ceiling_amendment=card.continuation_ceiling_amendment,
+        retry_scope=card.continuation_exposure_amendment,
+        price_source=card.price)
     if card.continuation_budget_amendment is not None:
         if card.continuation_exposure_amendment is None:
             raise FinancialError('financial_amendment_invalid')
@@ -288,7 +303,10 @@ def validate_o3_continuation_source(ref: Source, *, now: datetime, end: datetime
                                     existing_authorization: bool = False,
                                     resume_source: Source | None = None,
                                     budget_amendment: Source | None = None,
-                                    timing_proposal: Source | None = None) -> Source:
+                                    timing_proposal: Source | None = None,
+                                    ceiling_amendment: Source | None = None,
+                                    retry_scope: Source | None = None,
+                                    price_source: Source | None = None) -> Source:
     """Validate the exact S1/S3 continuation source during bounded cost planning."""
     if not isinstance(ref, Source) or ref.sha256 != _O3_CONTINUATION_SHA256:
         raise FinancialError('financial_amendment_invalid')
@@ -316,9 +334,11 @@ def validate_o3_continuation_source(ref: Source, *, now: datetime, end: datetime
             raise FinancialError('financial_amendment_invalid')
         validate_o9_resume_source(resume_source)
         validate_o9_budget_amendment_source(budget_amendment)
-        dispatch_start, dispatch_end, execution_end = validate_o9_timing_proposal_source(
+        dispatch_start, dispatch_end, execution_end = validate_continuation_timing_proposal_source(
             timing_proposal, budget_amendment=budget_amendment,
-            resume_source=resume_source)
+            resume_source=resume_source, ceiling_amendment=ceiling_amendment,
+            retry_scope=retry_scope, price_source=price_source, now=now, end=end,
+            existing_authorization=existing_authorization)
         if (end > execution_end or now > execution_end
                 or (not existing_authorization
                     and not dispatch_start <= now <= dispatch_end)):
@@ -547,6 +567,170 @@ def validate_o9_timing_proposal_source(ref: Source, *, budget_amendment: Source,
     return dispatch_start, dispatch_end, execution_end
 
 
+def validate_continuation_timing_proposal_source(
+        ref: Source, *, budget_amendment: Source, resume_source: Source,
+        ceiling_amendment: Source | None, retry_scope: Source | None,
+        price_source: Source, now: datetime, end: datetime,
+        existing_authorization: bool = False) -> tuple[datetime, datetime, datetime]:
+    """Dispatch to the immutable O9 timing rule or the exact quote-bound O21 rule.
+
+    O9 history remains byte-for-byte governed by its original validator. O21 is
+    deliberately unavailable until its exact source hash and path are pinned.
+    """
+    if not isinstance(ref, Source):
+        raise FinancialError('financial_amendment_invalid')
+    if ref.sha256 == _O9_TIMING_PROPOSAL_SHA256:
+        return validate_o9_timing_proposal_source(ref,
+            budget_amendment=budget_amendment, resume_source=resume_source)
+    if (_O21_TIMING_UNBOUND or ref.sha256 != _O21_TIMING_PROPOSAL_SHA256
+            or ref.path != _O21_TIMING_PROPOSAL_PATH):
+        raise FinancialError('financial_amendment_invalid')
+    if (ceiling_amendment is None or retry_scope is None
+            or not isinstance(price_source, Source)):
+        raise FinancialError('financial_amendment_invalid')
+    validate_o9_resume_source(resume_source)
+    validate_o9_budget_amendment_source(budget_amendment)
+    validate_o16_ceiling_amendment_source(ceiling_amendment,
+        prior_budget_amendment=budget_amendment)
+    validate_o4_retry_cap_removal_source(retry_scope)
+    payload = ref.json()
+    source_root = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
+                   'fixed-batch-KoPvIO/protected-compact')
+    expected_standing_sources = {
+        'standing_resume_source': {'path': source_root + '/overnight-acceptance-O9-20261127/genuine-human-resume-instruction-01.json',
+                   'sha256': _O9_RESUME_SOURCE_SHA256},
+        'prior_budget_source': {'path': source_root + '/overnight-acceptance-O9-20261127/genuine-human-budget-amendment-O9-EUR500-01.json',
+                         'sha256': _O9_BUDGET_AMENDMENT_SHA256},
+        'ceiling_amendment_source': {'path': source_root + '/overnight-acceptance-O16-20261127/genuine-human-budget-amendment-O16-EUR700-01.json',
+                       'sha256': _O16_CEILING_AMENDMENT_SHA256},
+        'retry_scope_source': {'path': source_root + '/overnight-acceptance-O4-20261126/genuine-human-retry-cap-removal-01.json',
+                        'sha256': _O4_RETRY_CAP_REMOVAL_SHA256},
+    }
+    expected_old_timing = {
+        'classification': 'historical_only_not_revived_or_current_launch_authority',
+        'path': source_root + '/overnight-acceptance-O9-20261127/derived-bounded-timing-proposal-O9-01.json',
+        'sha256': _O9_TIMING_PROPOSAL_SHA256}
+    preparation_path = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
+        'fixed-batch-KoPvIO/protected-compact/overnight-acceptance-O21-20261128/'
+        'timing-renewal-readonly-preparation-contract-O21-01.json')
+    expected_caps = {
+        'above_chair_personal_exposure_eur': '400',
+        'absence_confirmation_seconds': 60, 'chair_allowance_eur': '300',
+        'cumulative_personal_cash_eur': '700',
+        'new_reserve_release_eur': '0', 'reimbursement_above_chair_assumed': False,
+        'resource_seconds': 4200, 'review_seconds': 120,
+        'routine_cleanup_seconds': 600, 'run_eur': '8', 'stage_eur': '16',
+        'whole_thesis_eur': '700'}
+    expected_scope = {
+        'CAL': False, 'DAY': False, 'WEEK': False,
+        'allowed_config_ids': ['exp-903-acceptance', 'exp-003-acceptance'],
+        'deliberate_failure_experiments': False, 'one_active_batch_at_a_time': True,
+        'parents': 2, 'pilots': False,
+        'predecessor_terminal_physically_absent_and_liability_reconciled_required': True,
+        'provider_children': 6, 'providers': ['aws', 'azure', 'gcp'],
+        'same_case_successors_within_this_period_only': True,
+        'same_fixed_S1_S3_only': True,
+        'same_fixed_hardware_quantities_placement_protocol_and_measurement_path': True}
+    try:
+        dispatch = payload['dispatch_window_utc']
+        execution = payload['execution_window_utc']
+        derived = stamp(datetime.fromisoformat(payload['derived_at_utc'].replace('Z', '+00:00')))
+        dispatch_start = stamp(datetime.fromisoformat(dispatch['not_before_utc'].replace('Z', '+00:00')))
+        dispatch_end = stamp(datetime.fromisoformat(dispatch['not_after_utc'].replace('Z', '+00:00')))
+        execution_start = stamp(datetime.fromisoformat(execution['not_before_utc'].replace('Z', '+00:00')))
+        execution_end = stamp(datetime.fromisoformat(execution['not_after_utc'].replace('Z', '+00:00')))
+        preparation = payload['preparation_contract']
+        fresh_price = payload['fresh_price_readback']
+        fresh_price_source = Source.model_validate(fresh_price)
+        quote = fresh_price_source.json()
+        quote_completed = stamp(datetime.fromisoformat(quote['completed_at_utc'].replace('Z', '+00:00')))
+        quote_horizon = stamp(datetime.fromisoformat(quote['review_valid_through_utc'].replace('Z', '+00:00')))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise FinancialError('financial_amendment_invalid') from None
+    try:
+        preparation_source = Source.model_validate(preparation)
+        preparation_source.read()
+    except (FinancialError, TypeError, ValueError):
+        raise FinancialError('financial_amendment_invalid') from None
+    price_binding = {'path': fresh_price_source.path, 'sha256': fresh_price_source.sha256}
+    expected_dispatch = (stamp(datetime(2026, 11, 28, 5, 45, tzinfo=timezone.utc)),
+                         stamp(datetime(2026, 11, 28, 7, 45, tzinfo=timezone.utc)))
+    expected_execution = (expected_dispatch[0], stamp(datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc)))
+    now, end = stamp(now), stamp(end)
+    if (payload.get('schema_version') != 1
+            or payload.get('kind') != 'derived-bounded-successor-timing-proposal-v1'
+            or payload.get('proposal_id') != 'O21-20261128-0900'
+            or payload.get('not_a_new_human_message') is not True
+            or payload.get('dispatch_authority') is not False
+            or payload.get('all_prior_cards_requests_resources_and_deadlines_immutable') is not True
+            or payload.get('expired_prior_price_auth_readiness_and_launch_bindings_not_reused_as_current') is not True
+            or payload.get('fresh_authentication_and_readiness_required_immediately_before_each_dispatch') is not True
+            or payload.get('ledger_mutated') is not False
+            or payload.get('funding_applied') is not False
+            or payload.get('resources_created') is not False
+            or payload.get('standing_resume_source') != expected_standing_sources['standing_resume_source']
+            or payload.get('prior_budget_source') != expected_standing_sources['prior_budget_source']
+            or payload.get('ceiling_amendment_source') != expected_standing_sources['ceiling_amendment_source']
+            or payload.get('retry_scope_source') != expected_standing_sources['retry_scope_source']
+            or payload.get('prior_timing_source') != expected_old_timing
+            or preparation != {'path': preparation_path,
+                               'sha256': _O21_PREPARATION_CONTRACT_SHA256}
+            or price_binding != {'path': _O21_FRESH_PRICE_PATH,
+                                 'sha256': _O21_FRESH_PRICE_SHA256}
+            or fresh_price != price_binding
+            or payload.get('price_checked_on') != '2026-11-28'
+            or payload.get('caps') != expected_caps
+            or payload.get('scope') != expected_scope
+            or payload.get('price_review_horizon_utc') != '2026-11-28T09:00:00Z'
+            or (dispatch_start, dispatch_end) != expected_dispatch
+            or (execution_start, execution_end) != expected_execution
+            or dispatch_start != execution_start or dispatch_end >= execution_end
+            or not dispatch_start <= derived <= dispatch_end or derived > now
+            or quote_completed > derived or quote_horizon != execution_end
+            or quote.get('kind') != 'fresh-official-overnight-s1-s3-price-readback-v1'
+            or quote.get('status') != 'UNCHANGED' or quote.get('errors') != []
+            or quote.get('provider_resource_mutations') != 0
+            or quote.get('ledger_writes') != 0 or quote.get('storage_operations') != 0
+            or quote.get('spending_or_dispatch_authority') is not False
+            or quote.get('quantities_and_financial_ceilings_changed') is not False
+            or payload.get('new_reserve_release_authorized') is not False
+            or payload.get('proposed_period_only_not_a_passing_run_or_standalone_launch_approval') is not True
+            or payload.get('shared_ledger_and_all_retained_commitments_rechecked_for_each_case') is not True
+            or payload.get('typed_card_and_both_parent_timing_quote_source_binding_required') is not True
+            or payload.get('predecessor_closeout') != {
+                'path': source_root + '/overnight-acceptance-O20-20261128/O20-CLEANUP-CLOSED-01.json',
+                'sha256': 'dae7f6d5e7067ef8c7a8fda6b5cb92be76edd2256dd1a798e51cb8cfe98a03a8'}
+            or payload.get('closed_ledger_anchor') != {
+                'path': source_root + '/overnight-acceptance-O20-20261128/budget-ledger-O20-closed-870.snapshot.json',
+                'revision': 870,
+                'sha256': 'bdb731107cb262661829cf159b128e1838150713393745d183f06555b370d86c'}):
+        raise FinancialError('financial_amendment_invalid')
+    if not isinstance(price_source, Source):
+        raise FinancialError('financial_price_mismatch')
+    if (price_source.path, price_source.sha256) != (fresh_price_source.path, fresh_price_source.sha256):
+        # Paid cards bind the normalized cost input, whose declared source hash
+        # must still point to the exact quote receipt bound by this timing Source.
+        try:
+            normalized_price = price_source.json()
+        except (FinancialError, TypeError, ValueError):
+            raise FinancialError('financial_price_mismatch') from None
+        if (normalized_price.get('source_sha256') != fresh_price_source.sha256
+                or normalized_price.get('prices_checked_on') != quote_completed.date().isoformat()):
+            raise FinancialError('financial_price_mismatch')
+    if isinstance(price_source, CheckedSource):
+        if (price_source.valid_until.astimezone(timezone.utc) < execution_end
+                or price_source.checked_at.astimezone(timezone.utc).date()
+                   != quote_completed.date()):
+            raise FinancialError('financial_quote_stale')
+        if not existing_authorization:
+            price_source.check(now, execution_end, freshness_at=now)
+    if (not existing_authorization and not dispatch_start <= now <= dispatch_end
+            or (not existing_authorization and now > execution_end)
+            or end > execution_end):
+        raise FinancialError('financial_authorization_expired')
+    return dispatch_start, dispatch_end, execution_end
+
+
 def _validate_o3_epoch_allocation(total_including_candidate: Decimal,
                                   candidate_allocation: Decimal,
                                   exposure_amendment: Source | None) -> None:
@@ -659,8 +843,12 @@ def _validate_o2_amendment(card: FinancialAuthorization, *, now: datetime,
         if budget_ref is None or timing_ref is None or resume_ref is None:
             raise FinancialError('financial_amendment_invalid')
         validate_o9_budget_amendment_source(budget_ref)
-        dispatch_start, dispatch_end, execution_end = validate_o9_timing_proposal_source(
-            timing_ref, budget_amendment=budget_ref, resume_source=resume_ref)
+        dispatch_start, dispatch_end, execution_end = validate_continuation_timing_proposal_source(
+            timing_ref, budget_amendment=budget_ref, resume_source=resume_ref,
+            ceiling_amendment=card.continuation_ceiling_amendment,
+            retry_scope=card.continuation_exposure_amendment,
+            price_source=card.price, now=now, end=end,
+            existing_authorization=existing_authorization)
         try:
             budget_payload = budget_ref.json()
             budget_recorded_at = stamp(datetime.fromisoformat(budget_payload['recorded_at_utc']))
@@ -1042,12 +1230,20 @@ def has_o3_continuation_cost_source(snapshot: Mapping[str, Any] | None, *, now: 
             if snapshot.get('continuation_resume_source') is not None else None)
         ceiling_amendment = (Source.model_validate(snapshot['continuation_ceiling_amendment'])
             if snapshot.get('continuation_ceiling_amendment') is not None else None)
+        price_source = None
+        if timing_proposal is not None and timing_proposal.sha256 == _O21_TIMING_PROPOSAL_SHA256:
+            # The draft path already binds its configured raw quote to the
+            # exact O21 timing Source. Re-derive that same Source here so this
+            # independent funding predicate checks the complete O21 lineage.
+            price_source = Source.model_validate(timing_proposal.json()['fresh_price_readback'])
         scope_id = snapshot.get('scope_id')
         if not isinstance(scope_id, str) or not scope_id.strip():
             return False
         validate_o3_continuation_source(continuation, now=now, end=now,
             resume_source=resume_source,
-            budget_amendment=budget_amendment, timing_proposal=timing_proposal)
+            budget_amendment=budget_amendment, timing_proposal=timing_proposal,
+            ceiling_amendment=ceiling_amendment,
+            retry_scope=exposure_amendment, price_source=price_source)
         if ceiling_amendment is not None:
             if budget_amendment is None:
                 return False
@@ -1131,8 +1327,19 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
             timing_ref = Source.model_validate(candidate_timing_source)
             validate_o9_resume_source(resume_ref)
             validate_o9_budget_amendment_source(budget_ref)
-            validate_o9_timing_proposal_source(timing_ref, budget_amendment=budget_ref,
-                resume_source=resume_ref)
+            candidate_card = (FinancialAuthorization.model_validate(
+                Source.model_validate(snapshot['authority']).json())
+                if timing_ref.sha256 != _O9_TIMING_PROPOSAL_SHA256 else None)
+            validate_continuation_timing_proposal_source(timing_ref,
+                budget_amendment=budget_ref, resume_source=resume_ref,
+                ceiling_amendment=(Source.model_validate(candidate_ceiling_source)
+                    if candidate_ceiling_source is not None else None),
+                retry_scope=(Source.model_validate(candidate_exposure_source)
+                    if candidate_exposure_source is not None else None),
+                price_source=(candidate_card.price if candidate_card is not None else None),
+                now=(candidate_card.approved_at if candidate_card is not None else datetime.now(timezone.utc)),
+                end=(candidate_card.valid_until if candidate_card is not None else datetime.now(timezone.utc)),
+                existing_authorization=True)
         except (FinancialError, TypeError, ValueError):
             raise FinancialError('financial_continuation_history_invalid') from None
     if candidate_ceiling_source is not None:
@@ -1222,8 +1429,12 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
             try:
                 validate_o9_resume_source(card_resume_source)
                 validate_o9_budget_amendment_source(card_budget_source)
-                validate_o9_timing_proposal_source(card_timing_source,
-                    budget_amendment=card_budget_source, resume_source=card_resume_source)
+                validate_continuation_timing_proposal_source(card_timing_source,
+                    budget_amendment=card_budget_source, resume_source=card_resume_source,
+                    ceiling_amendment=card_ceiling_source,
+                    retry_scope=card_exposure_source, price_source=card.price,
+                    now=card.approved_at, end=card.valid_until,
+                    existing_authorization=True)
             except FinancialError:
                 raise FinancialError('financial_continuation_history_invalid') from None
         if card_ceiling_source is not None:
@@ -1519,8 +1730,18 @@ def validate_stored_commitment(record: dict, *, scope_id: str) -> None:
             resume_ref = Source.model_validate(resume_source)
             validate_o9_resume_source(resume_ref)
             validate_o9_budget_amendment_source(budget_ref)
-            validate_o9_timing_proposal_source(timing_ref, budget_amendment=budget_ref,
-                resume_source=resume_ref)
+            stored_card = (FinancialAuthorization.model_validate(
+                Source.model_validate(f['authority']).json())
+                if timing_ref.sha256 != _O9_TIMING_PROPOSAL_SHA256 else None)
+            validate_continuation_timing_proposal_source(timing_ref,
+                budget_amendment=budget_ref, resume_source=resume_ref,
+                ceiling_amendment=(Source.model_validate(f['continuation_ceiling_amendment'])
+                    if f.get('continuation_ceiling_amendment') is not None else None),
+                retry_scope=Source.model_validate(exposure_ref),
+                price_source=(stored_card.price if stored_card is not None else None),
+                now=(stored_card.approved_at if stored_card is not None else datetime.now(timezone.utc)),
+                end=(stored_card.valid_until if stored_card is not None else datetime.now(timezone.utc)),
+                existing_authorization=True)
         except (FinancialError, ValueError, TypeError):
             raise FinancialError('financial_ledger_invalid') from None
     ceiling_amendment = f.get('continuation_ceiling_amendment')

@@ -399,8 +399,10 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     o9_resume_source_path = os.environ.get("CNB_O9_RESUME_SOURCE_PATH")
     o9_budget_amendment_path = os.environ.get("CNB_O9_BUDGET_AMENDMENT_SOURCE_PATH")
     o9_timing_proposal_path = os.environ.get("CNB_O9_TIMING_PROPOSAL_SOURCE_PATH")
+    o21_timing_proposal_path = os.environ.get("CNB_O21_TIMING_SOURCE_PATH")
     o16_ceiling_amendment_path = os.environ.get("CNB_O16_BUDGET_AMENDMENT_SOURCE_PATH")
     o9_mode = all((o9_resume_source_path, o9_budget_amendment_path, o9_timing_proposal_path))
+    o21_mode = bool(o21_timing_proposal_path)
     native_history_sha256 = None
     o9_native_history = False
     o16_native_history = False
@@ -414,10 +416,12 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         o9_native_history = native_history_sha256 in {
             "acd22f1eb13de85c24774e8d534a5298b34eadfeb816f76e1c73dfdbd2c9a3db",
             "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16",
-            "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252"}
+            "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252",
+            "bdb731107cb262661829cf159b128e1838150713393745d183f06555b370d86c"}
         o16_native_history = native_history_sha256 in {
             "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16",
-            "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252"}
+            "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252",
+            "bdb731107cb262661829cf159b128e1838150713393745d183f06555b370d86c"}
         if o9_mode and not (o9_native_history or o16_native_history):
             raise AssertionError("O9 sources are qualified only against immutable closed-702, closed-801, or closed-810 history")
         if native_history_sha256 not in {
@@ -425,7 +429,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 "497e552e6eab32822cffcf4ad857616d3693b04492a45c87d3e50160d6b5513e",
                 "acd22f1eb13de85c24774e8d534a5298b34eadfeb816f76e1c73dfdbd2c9a3db",
                 "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16",
-                "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252"}:
+                "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252",
+                "bdb731107cb262661829cf159b128e1838150713393745d183f06555b370d86c"}:
             raise AssertionError("native O3 history snapshot differs from the reviewed closed-ledger pin")
         copied_ledger_path = Path(settings["ledger"]["path"])
         if copied_ledger_path.resolve() == snapshot_path.resolve() or copied_ledger_path.exists():
@@ -443,6 +448,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         if (o16_native_history and (not retry_cap_removal_path or not o9_mode
                 or not o16_ceiling_amendment_path)):
             raise AssertionError("native closed-801/810 qualification requires exact O4, O9 and O16 sources")
+        if o21_mode and (not o9_mode or not o16_native_history
+                or native_history_sha256 != "bdb731107cb262661829cf159b128e1838150713393745d183f06555b370d86c"):
+            raise AssertionError("native O21 qualification requires exact O9/O16 sources and immutable closed-870 history")
         continuation_path = Path(continuation_source_path)
         continuation_sha256 = "3d30cf5eeb0b59714ffca6fd91cb315e87e9ae68caa232a11282e71d3d9ed49e"
         guard_path = Path(guard_correction_path)
@@ -485,6 +493,31 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                     "sha256": "410ce512289aefcd8cb1bf54fa9453d76d726d191937596b9c44e294a5b4dd41"},
                 "continuation_timing_proposal": {"path": o9_timing_proposal_path,
                     "sha256": "ec371e378160ae644cc6c3eee85166749a7c9bcb0f602b1c92e802ee522949b6"},
+            })
+        if o21_mode:
+            o21_path = Path(o21_timing_proposal_path)
+            o21_sha256 = financial_controls._O21_TIMING_PROPOSAL_SHA256
+            if (financial_controls._O21_TIMING_UNBOUND
+                    or not o21_path.is_absolute() or o21_path.is_symlink()
+                    or not o21_path.is_file()
+                    or hashlib.sha256(o21_path.read_bytes()).hexdigest() != o21_sha256):
+                raise AssertionError("native O21 timing source differs from its exact production pin")
+            o21_payload = json.loads(o21_path.read_text(encoding="utf-8"))
+            quote_source = o21_payload.get("fresh_price_readback", {})
+            if not isinstance(quote_source, dict) or set(quote_source) != {"path", "sha256"}:
+                raise AssertionError("native O21 timing source lacks its exact fresh quote binding")
+            quote_path = Path(quote_source["path"])
+            if (not quote_path.is_absolute() or quote_path.is_symlink()
+                    or not quote_path.is_file()
+                    or hashlib.sha256(quote_path.read_bytes()).hexdigest() != quote_source["sha256"]):
+                raise AssertionError("native O21 fresh quote differs from its timing-source binding")
+            settings["pricing"].update({
+                "continuation_timing_proposal": {"path": str(o21_path), "sha256": o21_sha256},
+                "fresh_readback_path": str(quote_path),
+                "fresh_readback_sha256": quote_source["sha256"],
+                # The offline boundary still uses the fixed synthetic unit
+                # amounts; the source identity is the genuine quote receipt.
+                "source": str(quote_path),
             })
         if o16_native_history:
             ceiling_path = Path(o16_ceiling_amendment_path)
@@ -557,8 +590,15 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             return value.astimezone(tz) if tz is not None else value
     monkeypatch.setattr(campaign_inputs, "datetime", FrozenDateTime)
     lower = (now - timedelta(minutes=1)).isoformat()
-    window = {"not_before_utc": lower,
-        "not_after_utc": (now + timedelta(hours=5)).isoformat()}
+    if o21_mode:
+        window = {"not_before_utc": "2026-11-28T05:45:00+00:00",
+            "not_after_utc": "2026-11-28T09:00:00+00:00"}
+        dispatch_window = {"not_before_utc": "2026-11-28T05:45:00+00:00",
+            "not_after_utc": "2026-11-28T07:45:00+00:00"}
+    else:
+        window = {"not_before_utc": lower,
+            "not_after_utc": (now + timedelta(hours=5)).isoformat()}
+        dispatch_window = dict(window)
     decision = tmp_path / "SYNTHETIC-WAIVER-DECISION.md"
     decision.write_text(
         "## 2026-11-23 Waive deliberate pre-DAY fault, expiry and recovery experiments\n"
@@ -567,7 +607,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         workflow_profile=ACCEPTANCE_PROFILE,
         failure_workflow_profile=FAILURE_PROFILE,
         execution_window_utc=window,
-        dispatch_window_utc=dict(window),
+        dispatch_window_utc=dispatch_window,
         azure_auxiliary_cleanup=True,
         failure_waiver={"confirmed": True, "source": str(decision),
             "sha256": hashlib.sha256(decision.read_bytes()).hexdigest()})
@@ -580,7 +620,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         "source": str(decision), "fields": {"execution_window_utc": window,
             "dispatch_window_utc": dict(window)}}
     settings["approvals"]["paired_acceptance"]["fields"].update(
-        execution_window_utc=window, dispatch_window_utc=dict(window))
+        execution_window_utc=window, dispatch_window_utc=dispatch_window)
     settings["pricing"]["workflow_profiles"] = [ACCEPTANCE_PROFILE, CALIBRATION_PROFILE]
     if native_history:
         # Start from exact retained funding moves, then add only the six
@@ -698,7 +738,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     auth_root = tmp_path / "synthetic-authority"
     auth_root.mkdir()
     _ledger, _plans, card, card_path = synthetic_finances(auth_root, count=2, paid=True)
-    valid_until = (datetime(2026, 11, 28, 7, 0, tzinfo=timezone.utc)
+    valid_until = (datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc)
+        if o21_mode else datetime(2026, 11, 28, 7, 0, tzinfo=timezone.utc)
         if o9_native_history else datetime(2026, 11, 27, 7, 0, tzinfo=timezone.utc))
     card.update(batch_id="fixed-pre-day-v1", stage_id=stage["stage_id"],
         ledger_scope_id=stage["scope_id"], approved_by="SYNTHETIC-OFFLINE-TEST",
@@ -764,6 +805,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         if o9_native_history:
             card["continuation_resume_source"] = settings["pricing"]["continuation_resume_source"]
             card["continuation_budget_amendment"] = settings["pricing"]["continuation_budget_amendment"]
+            card["continuation_timing_proposal"] = settings["pricing"]["continuation_timing_proposal"]
+        if o21_mode:
             card["continuation_timing_proposal"] = settings["pricing"]["continuation_timing_proposal"]
         if o16_native_history:
             ceiling_path = Path(o16_ceiling_amendment_path)
