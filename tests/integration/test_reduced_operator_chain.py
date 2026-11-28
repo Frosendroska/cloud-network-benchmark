@@ -1627,6 +1627,21 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         if final_temp_state["reservations"].get(o26_id) != retained["reservations"].get(o26_id):
             raise AssertionError("v2/DRAFT qualification changed the already-withdrawn O26 S1 row")
         from cloud_network_benchmark.v2_precreation_pair import PAIR as V2_PAIR
+        v2_ids = {member["reservation_id"] for member in V2_PAIR}
+        if any(final_temp_state["reservations"].get(rid) != row
+                for rid, row in retained["reservations"].items() if rid not in v2_ids):
+            raise AssertionError("v2/DRAFT qualification changed a preserved historical reservation")
+        if any(final_temp_state["events"].get(event_id) != event
+                for event_id, event in retained["events"].items()):
+            raise AssertionError("v2/DRAFT qualification changed an original ledger event")
+        if any(final_temp_state["claims"].get(key) != claim
+                for key, claim in retained["claims"].items()):
+            raise AssertionError("v2/DRAFT qualification changed an original reservation claim")
+        if any(final_temp_state.get("campaign_claims", {}).get(key) != claim
+                for key, claim in retained.get("campaign_claims", {}).items()):
+            raise AssertionError("v2/DRAFT qualification changed an original campaign claim")
+        if final_temp_state["source_history"][:len(retained["source_history"])] != retained["source_history"]:
+            raise AssertionError("cost reconciliation did not preserve the original source history prefix")
         if any(final_temp_state["reservations"][member["reservation_id"]].get(
                 "financial_terminal_state") != "cancelled_unused" for member in V2_PAIR):
             raise AssertionError("original v2 pair history was not preserved after DRAFT reservations")
