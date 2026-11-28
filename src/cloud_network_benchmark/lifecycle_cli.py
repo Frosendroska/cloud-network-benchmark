@@ -219,6 +219,88 @@ def _measurement_failure_projection(run_id: str, provider: str, outcome: Any) ->
     return projected
 
 
+def _retrieve_failure_projection(run_id: str, provider: str, outcome: Any) -> dict[str, Any] | None:
+    """Project bounded retrieve-stage failure evidence without request identities."""
+    if (getattr(outcome, "stage", None) != "retrieve"
+            or getattr(outcome, "succeeded", None) is not False):
+        return None
+    evidence = getattr(outcome, "evidence", None)
+    if isinstance(evidence, dict):
+        raw_failure = evidence.get("failure")
+        raw_details = evidence.get("details")
+        raw_actions = evidence.get("actions", ())
+        raw_failures = evidence.get("failures", ())
+    else:
+        raw_failure = getattr(evidence, "failure", None)
+        raw_details = getattr(evidence, "details", None)
+        raw_actions = getattr(evidence, "actions", ())
+        raw_failures = getattr(evidence, "failures", ())
+
+    def safe_detail(value: Any) -> str | None:
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (list, tuple)):
+            messages = []
+            for row in value[:8]:
+                # Pydantic validation errors are (location, message, ...);
+                # locations can contain source values, so retain only message.
+                candidate = row.get("msg") if isinstance(row, dict) else (
+                    row[1] if isinstance(row, (list, tuple)) and len(row) > 1 else None)
+                if isinstance(candidate, str) and candidate:
+                    messages.append(candidate)
+            return "; ".join(messages) if messages else None
+        return None
+
+    failure_text = raw_failure if isinstance(raw_failure, str) else ""
+    prefix = failure_text.split(":", 1)[0] if ":" in failure_text else ""
+    exception_type = prefix if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,79}", prefix) else None
+    actions = list(raw_actions or ())
+    projected_actions = []
+    allowed_action_types = {"ssh", "scp", "command", "gcs_stat", "gcs_upload",
+        "gcs_download", "gcs_delete"}
+    for action in actions[:16]:
+        action_type = getattr(action, "action_type", None)
+        role = getattr(action, "role", None)
+        result = getattr(action, "result", {}) or {}
+        if isinstance(action, dict):
+            action_type = action.get("action_type")
+            role = action.get("role")
+            result = action.get("result", {}) or {}
+        if hasattr(result, "model_dump"):
+            result = result.model_dump(mode="json")
+        if not isinstance(result, dict):
+            result = {}
+        diagnostic = result.get("diagnostic") or result.get("error") or result.get("stderr")
+        projected_actions.append({
+            "action_type": (action_type if isinstance(action_type, str)
+                and action_type in allowed_action_types else "other"),
+            "role": role if isinstance(role, str) and role in {"vm_a", "vm_b"} else None,
+            "outcome": _bounded_diagnostic(result.get("outcome"), 40),
+            "exit_code": result.get("exit_code") if type(result.get("exit_code")) is int else None,
+            "diagnostic": _safe_diagnostic_payload(diagnostic),
+        })
+    failure_rows = list(raw_failures or ())
+    failures = []
+    for row in failure_rows[:8]:
+        if hasattr(row, "model_dump"):
+            row = row.model_dump(mode="json")
+        if isinstance(row, dict):
+            failures.append({
+                "category": _bounded_diagnostic(row.get("category"), 80),
+                "message": _safe_diagnostic_payload(row.get("message")),
+            })
+    details_text = safe_detail(raw_details)
+    return {
+        "run_id": run_id, "provider": provider, "stage": "retrieve",
+        "exception_type": exception_type,
+        "failure": _safe_diagnostic_payload(failure_text),
+        "details": _safe_diagnostic_payload(details_text),
+        "failures": failures, "failures_truncated": len(failure_rows) > 8,
+        "action_count": len(actions), "actions": projected_actions,
+        "actions_truncated": len(actions) > 16,
+    }
+
+
 def _verified_replay_entry(*, capsule_path: Path, capsule_sha256: str,
                            observer: dict[str, Any], repository_root: Path) -> tuple[str, Path]:
     """Bind replay export reuse to this runtime's registered archive-pending entry."""
@@ -544,6 +626,9 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                         "measurement_failure_evidence": _measurement_failure_projection(
                             children[provider].run_id, provider, item.values.get("measure"))
                             if provider in children else None,
+                        "retrieve_failure_evidence": _retrieve_failure_projection(
+                            children[provider].run_id, provider, item.values.get("retrieve"))
+                            if provider in children else None,
                         "archive_status": _archive_status_projection(item),
                         "secondary_failures": item.secondary_failures,
                         "validation_status": (validations[provider][0].validation_status.model_dump(mode="json")
@@ -690,6 +775,8 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                         children[key].run_id,key,value.values.get("prepare")) if key in children else None,
                     "measurement_failure_evidence":_measurement_failure_projection(
                         children[key].run_id,key,value.values.get("measure")) if key in children else None,
+                    "retrieve_failure_evidence":_retrieve_failure_projection(
+                        children[key].run_id,key,value.values.get("retrieve")) if key in children else None,
                     "archive_status":_archive_status_projection(value)}
                     for key,value in lifecycle.provider_results.items()})
         print(json.dumps(error_report,sort_keys=True),file=sys.stderr)

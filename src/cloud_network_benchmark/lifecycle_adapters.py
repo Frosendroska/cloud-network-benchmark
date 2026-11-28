@@ -11,7 +11,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from .contracts.admission import ExpiryRequest
 from .contracts.deployment import ProviderDeploymentInput
@@ -928,8 +928,13 @@ def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
 
 def inventory_remote_workspace(connection: Any, *, role: str, workspace: str, runner: Any,
         deadline: Any, clock: Callable[[], float] = __import__("time").monotonic,
-        maximum_files: int = 10000) -> RemoteFileInventory:
-    """Read a bounded, symlink-free inventory and hashes from one closed VM workspace."""
+        maximum_files: int = 10000, declarations: Sequence[Any] | None = None) -> RemoteFileInventory:
+    """Read a bounded, symlink-free inventory of the declared files in a closed VM workspace.
+
+    Omitting declarations preserves the legacy full-workspace scan for callers
+    that need it. Lifecycle retrieval supplies its ArtifactInput declarations,
+    so unrelated runtime and build trees do not enter native-result inventory.
+    """
     from .access import _action, _execute, _request
     from .contracts.common import CommandOutcome
 
@@ -945,27 +950,92 @@ def inventory_remote_workspace(connection: Any, *, role: str, workspace: str, ru
     if remaining <= 0:
         return RemoteFileInventory(connection.deployment_id, role, workspace, (), (),
             ("cleanup allowance exhausted before remote inventory",))
-    source = "\n".join((
-        "import hashlib,json,pathlib,sys",
-        "root=pathlib.Path(sys.argv[1]); bound=int(sys.argv[2])",
-        "root.is_dir() and not root.is_symlink() or sys.exit(2)",
-        "rows=[]",
-        "for path in sorted(root.rglob('*')):",
-        " if path.is_symlink(): sys.exit(3)",
-        " if path.is_file():",
-        "  rel=path.relative_to(root).as_posix()",
-        "  rel and not rel.startswith('/') and '..' not in pathlib.PurePosixPath(rel).parts or sys.exit(4)",
-        "  h=hashlib.sha256(); size=0",
-        "  with path.open('rb') as stream:",
-        "   while True:",
-        "    chunk=stream.read(1048576)",
-        "    if not chunk: break",
-        "    h.update(chunk); size+=len(chunk)",
-        "  rows.append({'path':rel,'size_bytes':size,'sha256':h.hexdigest()})",
-        "  len(rows)<=bound or sys.exit(5)",
-        "print(json.dumps({'files':rows},sort_keys=True,separators=(',',':')))",
-    ))
-    command = "python3 -c " + shlex.quote("exec(" + repr(source) + ")") + " " + shlex.quote(workspace) + " " + str(maximum_files)
+    args = [shlex.quote(workspace), str(maximum_files)]
+    if declarations is None:
+        source = "\n".join((
+            "import hashlib,json,pathlib,sys",
+            "root=pathlib.Path(sys.argv[1]); bound=int(sys.argv[2])",
+            "root.is_dir() and not root.is_symlink() or sys.exit(2)",
+            "rows=[]",
+            "for path in sorted(root.rglob('*')):",
+            " if path.is_symlink(): sys.exit(3)",
+            " if path.is_file():",
+            "  rel=path.relative_to(root).as_posix()",
+            "  rel and not rel.startswith('/') and '..' not in pathlib.PurePosixPath(rel).parts or sys.exit(4)",
+            "  h=hashlib.sha256(); size=0",
+            "  with path.open('rb') as stream:",
+            "   while True:",
+            "    chunk=stream.read(1048576)",
+            "    if not chunk: break",
+            "    h.update(chunk); size+=len(chunk)",
+            "  rows.append({'path':rel,'size_bytes':size,'sha256':h.hexdigest()})",
+            "  len(rows)<=bound or sys.exit(5)",
+            "print(json.dumps({'files':rows},sort_keys=True,separators=(',',':')))",
+        ))
+    else:
+        from .contracts.artifacts import ArtifactInput
+        specs = []
+        for declaration in declarations:
+            if not isinstance(declaration, ArtifactInput):
+                raise ValueError("declared inventory requires typed artifact inputs")
+            declared_role = str(getattr(declaration.producer, "value", declaration.producer))
+            if declared_role != role:
+                raise ValueError("declared inventory contains an artifact for another role")
+            if declaration.path is not None:
+                specs.append({"path": declaration.path})
+            else:
+                template = declaration.path_template
+                if template is None or template.count("{chunk_id}") != 1:
+                    raise ValueError("declared dynamic inventory requires one chunk_id template")
+                specs.append({"path_template": template})
+        if len(specs) > maximum_files:
+            raise ValueError("declared inventory exceeds its file bound")
+        source = "\n".join((
+            "import hashlib,json,pathlib,sys",
+            "root=pathlib.Path(sys.argv[1]); bound=int(sys.argv[2]); specs=json.loads(sys.argv[3])",
+            "root.is_dir() and not root.is_symlink() or sys.exit(2)",
+            "rows=[]; seen=set()",
+            "def checked(path):",
+            " relative=path.relative_to(root)",
+            " current=root",
+            " for part in relative.parts:",
+            "  current=current/part",
+            "  if current.is_symlink(): sys.exit(3)",
+            " return current",
+            "def add(path):",
+            " path=checked(path)",
+            " if not path.exists(): return",
+            " if not path.is_file(): sys.exit(4)",
+            " rel=path.relative_to(root).as_posix()",
+            " if rel in seen: return",
+            " seen.add(rel)",
+            " h=hashlib.sha256(); size=0",
+            " with path.open('rb') as stream:",
+            "  while True:",
+            "   chunk=stream.read(1048576)",
+            "   if not chunk: break",
+            "   h.update(chunk); size+=len(chunk)",
+            " rows.append({'path':rel,'size_bytes':size,'sha256':h.hexdigest()})",
+            " len(rows)<=bound or sys.exit(5)",
+            "for spec in specs:",
+            " if 'path' in spec:",
+            "  add(root/spec['path']); continue",
+            " template=spec['path_template']; relative=pathlib.PurePosixPath(template)",
+            " parent=checked(root/str(relative.parent))",
+            " name=relative.name; prefix,suffix=name.split('{chunk_id}')",
+            " if not parent.exists(): continue",
+            " if not parent.is_dir(): sys.exit(4)",
+            " for candidate in sorted(parent.iterdir()):",
+            "  item=candidate.name",
+            "  if not item.startswith(prefix) or not item.endswith(suffix): continue",
+            "  chunk=item[len(prefix):len(item)-len(suffix) if suffix else None]",
+            "  if not chunk or any(not (c.isalnum() or c in '._-') for c in chunk): continue",
+            "  add(candidate)",
+            "print(json.dumps({'files':rows},sort_keys=True,separators=(',',':')))",
+        ))
+        args.append(shlex.quote(json.dumps(specs, sort_keys=True, separators=(",", ":"))))
+    command = ("python3 -c " + shlex.quote("exec(" + repr(source) + ")")
+        + " " + " ".join(args))
     request = _request(f"f09-inventory-{connection.deployment_id}-{role}", vm,
         ["sh", "-c", command], min(connection.timeouts.transfer_seconds, remaining))
     result = _execute(runner, request)

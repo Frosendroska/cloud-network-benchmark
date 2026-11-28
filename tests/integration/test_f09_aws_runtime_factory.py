@@ -1329,7 +1329,7 @@ def test_actual_f11_reserve_then_aws_protect_claim_provision_and_cleanup_fake_on
     assert (result_file.parent.parent / "checksums.sha256").is_file()
 
 
-@pytest.mark.parametrize("receive_fault", [None, "overflow", "cancelled", "readback", "unknown_create"])
+@pytest.mark.parametrize("receive_fault", [None, "overflow", "cancelled", "readback", "unknown_create", "initial_stat"])
 def test_actual_lifecycle_archive_sink_bounded_receive_and_pending_capsule_fake_only(
         tmp_path, repository_root, fake_git_commits, request, receive_fault):
     """Exercise the production retrieve callback with an injected transport and GCS backend."""
@@ -1380,7 +1380,15 @@ def test_actual_lifecycle_archive_sink_bounded_receive_and_pending_capsule_fake_
             shutil.rmtree(analysis_export)
     request.addfinalizer(cleanup_archive_sink_workspace)
     child = children["aws"]
-    if receive_fault == "readback":
+    if receive_fault == "initial_stat":
+        class InitialStatFailureGCS(FakeGCS):
+            def stat(self, key, *, timeout_seconds):
+                if not hasattr(self, "first_stat_seen"):
+                    self.first_stat_seen = True
+                    raise PermissionError("synthetic GCS stat failure; api_token=do-not-persist")
+                return super().stat(key, timeout_seconds=timeout_seconds)
+        backend = InitialStatFailureGCS()
+    elif receive_fault == "readback":
         class ReadbackFailureGCS(FakeGCS):
             def download(self, key, destination, **kwargs):
                 if "/parts/" in key:
@@ -1501,12 +1509,30 @@ def test_actual_lifecycle_archive_sink_bounded_receive_and_pending_capsule_fake_
         recovery_path=built["recovery_path"], recovery_factory=built["recovery_factory"])
     provider_result = lifecycle.provider_results["aws"]
     retrieval = provider_result.values["retrieve"]
-    assert "f09-guest-part-" in " ".join(runner.archive_receive_ids)
+    if receive_fault == "initial_stat":
+        assert runner.archive_receive_ids == []
+    else:
+        assert "f09-guest-part-" in " ".join(runner.archive_receive_ids)
     assert provider_result.values["cleanup"] is not None
     assert provider_result.cleanup_state == "succeeded"
     if receive_fault:
         assert retrieval.succeeded is False
         assert not list(staging_root.iterdir())
+        if receive_fault == "initial_stat":
+            from cloud_network_benchmark.lifecycle_cli import _retrieve_failure_projection
+            assert retrieval.evidence["failure"] == "PermissionError: closed bundle retrieval failed"
+            assert "api_token=do-not-persist" in retrieval.evidence["details"]
+            assert retrieval.evidence["actions"]
+            projected = _retrieve_failure_projection(child.run_id, "aws", retrieval)
+            serialized = json.dumps(projected)
+            assert projected["exception_type"] == "PermissionError"
+            assert projected["action_count"] > 0
+            assert "do-not-persist" not in serialized
+            assert not backend.objects
+            reservation_id = lifecycle.reservation_evidence.reservation_id.value
+            state = built["ledger"].inspect()
+            assert state["reservations"][reservation_id]["result_transfer"]["aws"]["debited_bytes"] == 0
+            return
         if receive_fault in {"readback", "unknown_create"}:
             archive_status = retrieval.evidence.archive_status
             assert archive_status["status"] == "failed"

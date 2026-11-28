@@ -671,13 +671,6 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                         or transfer is None or transfer["debited_bytes"] >= transfer["payload_limit_bytes"]):
                     return ProviderStageOutcome("retrieve", False,
                         {"failure": "result_transfer_allowance_exhausted"})
-            for role in ("vm_a", "vm_b"):
-                item.inventories[role] = inventory_remote_workspace(item.connection, role=role,
-                    workspace=runtime["access"]["bootstrap"].workspace, runner=runner,
-                    deadline=item.deadline, clock=clock.monotonic)
-            if any(value.failures for value in item.inventories.values()):
-                return ProviderStageOutcome("retrieve", False,
-                    {"failure": "one or more remote inventories are incomplete", "inventories": item.inventories})
             declarations = lifecycle_declarations(item.observation.artifact_layout,
                 mode=item.observation.mode, measurement_units=item.observation.measurement_units,
                 schedule_supplied=item.observation.schedule_entry.value is not None,
@@ -690,6 +683,24 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                 if previous is not None and previous != declaration:
                     raise ValueError("artifact declaration identity is contradictory")
                 unique[declaration.artifact_id] = declaration
+            for role in ("vm_a", "vm_b"):
+                role_declarations = [declaration for declaration in unique.values()
+                    if str(getattr(declaration.producer, "value", declaration.producer)) == role]
+                item.inventories[role] = inventory_remote_workspace(item.connection, role=role,
+                    workspace=runtime["access"]["bootstrap"].workspace, runner=runner,
+                    deadline=item.deadline, clock=clock.monotonic,
+                    declarations=role_declarations)
+            if any(value.failures for value in item.inventories.values()):
+                inventory_failures = [
+                    {"category": "remote_inventory_failed", "role": role, "message": failure}
+                    for role, inventory in item.inventories.items()
+                    for failure in inventory.failures]
+                inventory_actions = [
+                    action for inventory in item.inventories.values()
+                    for action in inventory.actions]
+                return ProviderStageOutcome("retrieve", False,
+                    {"failure": "one or more remote inventories are incomplete",
+                     "failures": inventory_failures, "actions": inventory_actions})
             materialized = materialize_build_identity_artifacts(item.result_root,
                 deployment.deployment_id, item.prepared.evidence["bootstrap"].builds)
             closure_times = {
@@ -825,7 +836,8 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
             return ProviderStageOutcome("retrieve", False,
                 {"failure": f"{type(exc).__name__}: closed bundle retrieval failed",
                  "details": [(error.get("loc"), error.get("msg")) for error in exc.errors()]
-                    if hasattr(exc, "errors") else str(exc)})
+                    if hasattr(exc, "errors") else str(exc),
+                 "actions": actions})
 
     return RemoteStages(prepare=prepare, stabilize=stabilize, measure=measure,
         close=close, retrieve=retrieve, claim=lambda *_: None, cancel=cancel)

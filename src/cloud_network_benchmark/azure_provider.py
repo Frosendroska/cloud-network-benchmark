@@ -1916,19 +1916,42 @@ def _verify_profile_absence(deployment: ProviderDeploymentInput, options: AzureR
         or (principal and str(row.get("properties", {}).get("principalId", "")).lower() == str(principal).lower())]
     if owned_assignments:
         raise RuntimeError("independent Azure role-assignment inventory found attempt-owned assignments")
-    definitions, evidence = _read_arm_collection(runner, options, root,
-        f"/subscriptions/{options.subscription_id}/providers/Microsoft.Authorization/roleDefinitions?%24filter=type%20eq%20%27CustomRole%27&api-version=2022-04-01",
-        "profile_absence_role_definitions", clock, ("id",))
-    actions.extend(evidence)
-    for row in definitions:
-        properties=row.get("properties")
-        if not isinstance(properties,dict) or not isinstance(properties.get("roleName"),str) or not properties["roleName"].strip():
-            raise RuntimeError("independent Azure role-definition inventory lacks role ownership fields")
     definition_id = expiry.get("role_definition_id")
     definition_name = name + "-deallocate-only"
-    if any((definition_id and row["id"].lower() == str(definition_id).lower())
-            or str(row.get("properties", {}).get("roleName", "")) == definition_name for row in definitions):
-        raise RuntimeError("independent Azure role-definition inventory found the attempt custom role")
+    definition_endpoint=(f"/subscriptions/{options.subscription_id}/providers/Microsoft.Authorization/roleDefinitions"
+        "?%24filter=type%20eq%20%27CustomRole%27&api-version=2022-04-01")
+    inventory_action="profile_absence_role_definitions"
+    while True:
+        definitions, evidence = _read_arm_collection(runner, options, root,
+            definition_endpoint, inventory_action, clock, ("id",))
+        actions.extend(evidence)
+        for row in definitions:
+            properties=row.get("properties")
+            if not isinstance(properties,dict) or not isinstance(properties.get("roleName"),str) or not properties["roleName"].strip():
+                raise RuntimeError("independent Azure role-definition inventory lacks role ownership fields")
+        owned_rows=[row for row in definitions if (isinstance(definition_id,str)
+            and row["id"].lower()==definition_id.lower())
+            or row.get("properties",{}).get("roleName")==definition_name]
+        if not owned_rows:
+            break
+        if (len(owned_rows)!=1 or not isinstance(definition_id,str)
+                or owned_rows[0]["id"].lower()!=definition_id.lower()
+                or owned_rows[0]["properties"].get("roleName")!=definition_name):
+            raise RuntimeError("independent Azure role-definition inventory found the attempt custom role with a foreign or changed identity")
+        # ARM can briefly return the exact role just deleted by the bounded
+        # cleanup path. Retry complete, read-only inventories only while the
+        # original fresh-absence and invocation/cap bounds still have time.
+        # Never reissue a DELETE or rewrite either saved timing anchor.
+        if not (options.cleanup_timing_active and options.cleanup_timing_phase=="absence"):
+            raise RuntimeError("independent Azure role-definition inventory found the attempt custom role")
+        remaining=_remaining_cleanup_budget_seconds(options,clock)
+        if remaining<=0.1:
+            raise TimeoutError("independent Azure role-definition inventory found the attempt custom role at the original fresh-absence deadline")
+        time.sleep(min(1.0,remaining-0.1))
+        if _remaining_cleanup_budget_seconds(options,clock)<=0.1:
+            raise TimeoutError("independent Azure role-definition inventory found the attempt custom role when the original fresh-absence deadline elapsed")
+        retry_number=(int(inventory_action.rsplit("_",1)[-1]) if "_retry_" in inventory_action else 0)+1
+        inventory_action=f"profile_absence_role_definitions_retry_{retry_number}"
     account = expiry.get("automation_account_id")
     if account:
         expected_account=(f"/subscriptions/{options.subscription_id}/resourceGroups/{name}"

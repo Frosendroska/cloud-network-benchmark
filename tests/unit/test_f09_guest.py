@@ -1084,6 +1084,68 @@ def test_remote_workspace_inventory_is_hash_bound_bounded_and_symlink_failing(tm
     assert rejected.files == () and rejected.failures
 
 
+def test_remote_inventory_scopes_real_venv_workspace_to_declared_artifacts(tmp_path):
+    import hashlib
+    import json
+    import subprocess
+    import sys
+    from datetime import datetime, timezone
+    from cloud_network_benchmark.contracts.artifacts import ArtifactInput
+    from cloud_network_benchmark.contracts.execution import CommandResult
+    from cloud_network_benchmark.lifecycle_adapters import inventory_remote_workspace
+    from tests.fixtures.f02r.support import connection, deadline
+
+    connected = connection(tmp_path)
+    workspace = tmp_path / "guest-workspace"
+    native = workspace / "measurements" / "unit-1" / "sockperf.stdout.log"
+    native.parent.mkdir(parents=True)
+    native.write_bytes(b"native result\n")
+    venv = workspace / "runtime" / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)],
+        check=True, capture_output=True, text=True)
+    assert any(path.is_symlink() for path in venv.rglob("*"))
+    expected = {"path": "measurements/unit-1/sockperf.stdout.log",
+        "size_bytes": len(native.read_bytes()), "sha256": hashlib.sha256(native.read_bytes()).hexdigest()}
+
+    class LocalProductionCommandRunner:
+        def __init__(self): self.requests = []
+        def run(self, request):
+            self.requests.append(request)
+            completed = subprocess.run(["sh", "-c", request.argv[-1]],
+                capture_output=True, text=True, timeout=request.timeout_seconds)
+            now = datetime.now(timezone.utc)
+            return CommandResult(action_id=request.action_id,
+                outcome="succeeded" if completed.returncode == 0 else "failed",
+                started_at=now, finished_at=now, duration_seconds=0,
+                exit_code=completed.returncode, stdout=completed.stdout, stderr=completed.stderr)
+
+    declarations = [ArtifactInput(artifact_id="unit-1-sockperf-stdout",
+        path=expected["path"], kind="sockperf-log", producer="vm_a", unit_id="unit-1",
+        expectation="required")]
+    runner = LocalProductionCommandRunner()
+    scoped = inventory_remote_workspace(connected, role="vm_a", workspace=str(workspace),
+        runner=runner, deadline=deadline(), clock=lambda:100, declarations=declarations)
+    assert scoped.failures == () and scoped.files == (expected,)
+    assert "runtime/venv" not in json.dumps(scoped.files)
+    assert runner.requests[0].action_id.startswith("f09-inventory-")
+
+    # The legacy full-tree contract remains strict and exposes the actual venv links.
+    full_scan = inventory_remote_workspace(connected, role="vm_a", workspace=str(workspace),
+        runner=runner, deadline=deadline(), clock=lambda:100)
+    assert full_scan.files == () and full_scan.failures
+
+    outside = tmp_path / "foreign-native.log"
+    outside.write_text("foreign", encoding="utf-8")
+    escaped = workspace / "measurements" / "unit-1" / "unexpected.log"
+    escaped.symlink_to(outside)
+    symlink_declaration = ArtifactInput(artifact_id="unit-1-unexpected",
+        path="measurements/unit-1/unexpected.log", kind="native", producer="vm_a",
+        unit_id="unit-1", expectation="optional")
+    rejected = inventory_remote_workspace(connected, role="vm_a", workspace=str(workspace),
+        runner=runner, deadline=deadline(), clock=lambda:100, declarations=[symlink_declaration])
+    assert rejected.files == () and rejected.failures
+
+
 def test_stage_guest_runtime_uses_trusted_scp_and_verifies_digest_revision_and_dependencies(
         repository_root, tmp_path):
     import json

@@ -125,7 +125,17 @@ def test_run_cli_retains_redacted_measurement_failure_when_archive_is_incomplete
         failure="TimeoutError: F03 failed; Bearer do-not-persist", outcome_source_bytes=source_bytes)
     provider_result = ProviderLifecycleResult(provider="aws", execution_state="failed",
         cleanup_state="succeeded", values={"measure": ProviderStageOutcome("measure", False, typed),
-            "retrieve": SimpleNamespace(evidence=SimpleNamespace(archive_status={"status": "missing"}))},
+            "retrieve": ProviderStageOutcome("retrieve", False, {
+                "failure": "TimeoutError: closed bundle retrieval failed",
+                "details": "GCS stat failed; api_token=do-not-persist",
+                "failures": [{"category": "remote_inventory_failed", "role": "vm_a",
+                    "message": "remote actual-file inventory failed; api_token=do-not-persist"}],
+                "actions": [{"action_id": "private-vm-id", "action_type": "ssh", "role": "vm_a",
+                    "request": {"argv": ["private-command"]}, "result": {
+                        "outcome": "failed", "exit_code": 3,
+                        "stderr": "remote inventory failed; api_token=do-not-persist"}}],
+                "source_id": "must-not-appear",
+            })},
         primary_failure="aws measure failed (adapter reported measure unsuccessful)")
     lifecycle = LifecycleResult(provider_results={"aws": provider_result}, completed=False,
         primary_failure=provider_result.primary_failure, admission_status="reserved",
@@ -139,6 +149,7 @@ def test_run_cli_retains_redacted_measurement_failure_when_archive_is_incomplete
         "--execution-scope", "paid_request", "--format", "json"])
     report = json.loads(capsys.readouterr().err)
     evidence = report["providers"]["aws"]["measurement_failure_evidence"]
+    retrieve_evidence = report["providers"]["aws"]["retrieve_failure_evidence"]
     serialized = json.dumps(report)
     assert code == 1 and report["status"] == "failed"
     assert evidence["failure"]["diagnostic"].startswith("TimeoutError: F03 failed")
@@ -146,9 +157,16 @@ def test_run_cli_retains_redacted_measurement_failure_when_archive_is_incomplete
     assert evidence["outcome_source"]["source_sha256"] == hashlib.sha256(source_bytes).hexdigest()
     assert evidence["outcome_source"]["source_bytes"] == len(source_bytes)
     assert evidence["guest_failures"][0]["action_id"] == "f03-run"
+    assert retrieve_evidence["exception_type"] == "TimeoutError"
+    assert retrieve_evidence["details"]["diagnostic"].startswith("GCS stat failed")
+    assert retrieve_evidence["failures"][0]["category"] == "remote_inventory_failed"
+    assert retrieve_evidence["failures"][0]["message"]["diagnostic"].startswith("remote actual-file inventory failed")
+    assert retrieve_evidence["actions"][0]["exit_code"] == 3
+    assert retrieve_evidence["actions"][0]["diagnostic"]["diagnostic"].startswith("remote inventory failed")
     assert "do-not-persist" not in serialized and "vm-secret" not in serialized
     assert "must-not-appear" not in serialized
     assert "unredacted-vm-id" not in serialized and "private-command" not in serialized
+    assert "private-vm-id" not in serialized and "must-not-appear" not in serialized
     assert report["finalization_failure"]["message"] == "archive sink did not return a verified complete provider receipt"
 
 
@@ -162,6 +180,37 @@ def test_measurement_failure_projection_keeps_adapter_exception_and_redacts_secr
     assert "private" not in json.dumps(projected)
     assert _measurement_failure_projection("run-gcp", "gcp",
         ProviderStageOutcome("measure", True, {"failure": "not a failure"})) is None
+
+
+def test_retrieve_failure_projection_is_bounded_redacted_and_omits_request_identity():
+    from cloud_network_benchmark.lifecycle_cli import _retrieve_failure_projection
+    from cloud_network_benchmark.orchestration import ProviderStageOutcome
+
+    actions = [{"action_id": f"private-vm-id-{index}", "action_type": "ssh", "role": "vm_a",
+        "request": {"argv": ["private-command"]}, "result": {
+            "outcome": "failed", "exit_code": 255,
+            "stderr": "archive read failed; AWS_SESSION_TOKEN=do-not-persist"}}
+        for index in range(17)]
+    outcome = ProviderStageOutcome("retrieve", False, {
+        "failure": "TimeoutError: closed bundle retrieval failed",
+        "details": "GCS stat failed; api_token=do-not-persist; " + "x" * 900,
+        "actions": actions,
+        "source_id": "must-not-be-projected",
+    })
+    projected = _retrieve_failure_projection("run-allowed", "aws", outcome)
+    serialized = json.dumps(projected)
+    assert projected["exception_type"] == "TimeoutError"
+    assert projected["failure"]["diagnostic"].startswith("TimeoutError: closed bundle retrieval failed")
+    assert projected["details"]["retained_bytes"] <= 512
+    assert projected["details"]["diagnostic_truncated"] is True
+    assert projected["action_count"] == 17 and len(projected["actions"]) == 16
+    assert projected["actions_truncated"] is True
+    assert projected["actions"][0]["exit_code"] == 255
+    assert "do-not-persist" not in serialized
+    assert "private-vm-id" not in serialized and "private-command" not in serialized
+    assert "must-not-be-projected" not in serialized
+    assert _retrieve_failure_projection("run-allowed", "aws",
+        ProviderStageOutcome("retrieve", True, {"failure": "not a failure"})) is None
 
 
 def test_recovery_journal_is_private_exclusive_and_cli_cleanup_never_resumes(tmp_path, capsys):

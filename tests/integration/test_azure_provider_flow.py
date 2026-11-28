@@ -987,7 +987,8 @@ class ProfileCleanupRunner(CleanupRunner):
                  advance_clock_on_action=None,corrupt_timer_on_final=False,residual_attempt_group=False,
                  residual_role=None,role_pages=False,capture_timing=False,missing_group_error=None,
                  expiry_role_override=None,vm_present=False,expiry_assignment_stale_reads=0,
-                 scoped_role_stale_reads=0,role_definition_absence="resource_not_found",**kwargs):
+                 scoped_role_stale_reads=0,role_definition_absence="resource_not_found",
+                 profile_role_stale_reads=0,profile_role_inventory_failure=None,**kwargs):
         super().__init__(*args,**kwargs); self.fail_first_absence=fail_first_absence; self.failed_absence=False
         self.advance_clock_on_expiry=advance_clock_on_expiry
         self.advance_clock_on_action=advance_clock_on_action
@@ -1005,6 +1006,8 @@ class ProfileCleanupRunner(CleanupRunner):
         self.expiry_assignment_stale_reads=expiry_assignment_stale_reads
         self.scoped_role_stale_reads=scoped_role_stale_reads
         self.role_definition_absence=role_definition_absence
+        self.profile_role_stale_reads=profile_role_stale_reads
+        self.profile_role_inventory_failure=profile_role_inventory_failure
         self.predelete_assignment_present=True
         self.predelete_definition_present=True
     def run(self, request):
@@ -1115,14 +1118,30 @@ class ProfileCleanupRunner(CleanupRunner):
             values=([{"id":f"/subscriptions/{self.o.subscription_id}/resourceGroups/NetworkWatcherRG/providers/Microsoft.Network/networkWatchers/NetworkWatcher_swedencentral",
                 "type":"Microsoft.Network/networkWatchers"}] if self.unowned_watcher and request.action_type=="profile_absence_resources" else [])
             out=json.dumps({"value":values})
-        elif request.action_type in {"profile_absence_role_definitions","profile_absence_role_definitions_page_2"}:
+        elif (request.action_type in {"profile_absence_role_definitions","profile_absence_role_definitions_page_2"}
+                or request.action_type.startswith("profile_absence_role_definitions_retry_")):
             self.requests.append(request)
+            if self.profile_role_inventory_failure == "authorization":
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
+                    started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=1,
+                    stdout="",stderr='ERROR: (AuthorizationFailed) role inventory denied')
+            if self.profile_role_inventory_failure == "blank":
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.SUCCEEDED,
+                    started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=0,stdout="",stderr="")
+            if self.profile_role_inventory_failure == "foreign":
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.SUCCEEDED,
+                    started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=0,
+                    stdout=json.dumps({"value":[{"id":"/subscriptions/foreign/providers/Microsoft.Authorization/roleDefinitions/x"}]}),stderr="")
             url=request.argv[request.argv.index("--url") + 1]
             assert "%24filter=type%20eq%20%27CustomRole%27" in url
-            role_id=f"/subscriptions/{self.o.subscription_id}/providers/Microsoft.Authorization/roleDefinitions/owned-custom-role"
+            role_id=self.role_id
             role_name=_slug(self.d)+"-deallocate-only"
             if request.action_type.endswith("page_2"):
-                values=([{"id":role_id,"properties":{"roleName":role_name}}] if self.residual_role else
+                if self.profile_role_stale_reads:
+                    values=[{"id":self.role_id,"properties":{"roleName":role_name}}]
+                    self.profile_role_stale_reads-=1
+                else:
+                    values=([{"id":role_id,"properties":{"roleName":role_name}}] if self.residual_role else
                     [{"id":f"/subscriptions/{self.o.subscription_id}/providers/Microsoft.Authorization/roleDefinitions/other-custom-role",
                       "properties":{"roleName":"Unrelated custom role"}}])
                 out=json.dumps({"value":values})
@@ -1130,7 +1149,7 @@ class ProfileCleanupRunner(CleanupRunner):
                 values=[{"id":f"/subscriptions/{self.o.subscription_id}/providers/Microsoft.Authorization/roleDefinitions/page-one-custom-role",
                     "properties":{"roleName":"Unrelated first-page custom role"}}]
                 payload={"value":values}
-                if self.role_pages or self.residual_role:
+                if self.role_pages or self.residual_role or self.profile_role_stale_reads:
                     payload["nextLink"]=url.split("?",1)[0]+"?%24filter=type%20eq%20%27CustomRole%27&api-version=2022-04-01&$skiptoken=page-two"
                 out=json.dumps(payload)
             if self.capture_timing and self.o.cleanup_timing_path.is_file():
@@ -1170,7 +1189,8 @@ class ProfileCleanupRunner(CleanupRunner):
         if request.action_type not in {
             "profile_absence_group","profile_absence_resources","profile_absence_role_assignments",
             "profile_absence_role_definitions","profile_absence_role_definitions_page_2",
-            "profile_absence_groups","profile_absence_automation"}:
+            "profile_absence_groups","profile_absence_automation"} and not request.action_type.startswith(
+                "profile_absence_role_definitions_retry_"):
             result=super().run(request)
             if request.action_type=="expiry_destroy" and self.advance_clock_on_expiry:
                 self.advance_clock_on_expiry()
@@ -1208,6 +1228,76 @@ def test_profile_public_cleanup_uses_fresh_absence_and_sticky_timing_failure(
     assert any(r.action_type=="profile_absence_role_definitions" for r in runner.requests)
     assert any(r.action_type=="profile_absence_role_definitions_page_2" for r in runner.requests)
     assert any(r.action_type=="profile_absence_automation" for r in runner.requests)
+
+
+def test_profile_public_cleanup_retries_exact_stale_role_only_within_original_absence_window(
+        repository_root: Path,tmp_path: Path,monkeypatch):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration,clock=1000.0)
+    runner=ProfileCleanupRunner(d,o,now,role_pages=True,profile_role_stale_reads=1,capture_timing=True)
+    mono=[1100.0]; wall=[now+timedelta(seconds=100)]
+    def fake_sleep(seconds):
+        mono[0]+=seconds; wall[0]+=timedelta(seconds=seconds); runner.now=wall[0]
+    monkeypatch.setattr(azure_provider.time,"sleep",fake_sleep)
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:mono[0],utc_now=lambda:wall[0])
+    assert result.cleanup_state=="succeeded" and result.launch_blocked is False,result.failures
+    assert result.timing_status=="within_deadline" and result.timing_failure is None
+    actions=[request.action_type for request in runner.requests]
+    assert actions.count("expiry_owned_role_assignment_delete")==1
+    assert actions.count("expiry_owned_role_definition_delete")==1
+    assert actions.count("profile_absence_role_definitions")==1
+    assert actions.count("profile_absence_role_definitions_retry_1")==1
+    before=runner.timing_snapshot; after=json.loads(o.cleanup_timing_path.read_text(encoding="utf-8"))
+    for key in ("cap_deadline_monotonic","cap_expires_at","absence_deadline_monotonic",
+            "absence_deadline_utc","fresh_absence_deadline_monotonic","fresh_absence_deadline_utc"):
+        assert before[key]==after[key],key
+
+
+def test_profile_public_cleanup_permanent_role_row_fails_at_original_absence_deadline(
+        repository_root: Path,tmp_path: Path,monkeypatch):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration,clock=1000.0)
+    runner=ProfileCleanupRunner(d,o,now,role_pages=True,residual_role="id",capture_timing=True)
+    mono=[1100.0]; wall=[now+timedelta(seconds=100)]
+    def fake_sleep(seconds):
+        # Model a delayed scheduler wakeup past the original absence cutoff.
+        elapsed=seconds+60.0
+        mono[0]+=elapsed; wall[0]+=timedelta(seconds=elapsed); runner.now=wall[0]
+    monkeypatch.setattr(azure_provider.time,"sleep",fake_sleep)
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:mono[0],utc_now=lambda:wall[0])
+    assert result.cleanup_state=="failed" and result.launch_blocked is True
+    assert result.timing_status=="late" and result.timing_failure is not None
+    actions=[request.action_type for request in runner.requests]
+    assert actions.count("expiry_owned_role_assignment_delete")==1
+    assert actions.count("expiry_owned_role_definition_delete")==1
+    assert not any(action.startswith("profile_absence_role_definitions_retry_") for action in actions)
+    timing=json.loads(o.cleanup_timing_path.read_text(encoding="utf-8"))
+    assert timing["fresh_absence_deadline_monotonic"]==runner.timing_snapshot["fresh_absence_deadline_monotonic"]
+    assert timing["fresh_absence_deadline_utc"]==runner.timing_snapshot["fresh_absence_deadline_utc"]
+    assert mono[0] >= timing["fresh_absence_deadline_monotonic"]-0.2
+
+
+@pytest.mark.parametrize("failure",["foreign","authorization","blank"])
+def test_profile_public_cleanup_does_not_retry_foreign_or_incomplete_role_inventory(
+        repository_root: Path,tmp_path: Path,failure):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration,clock=1000.0)
+    runner=ProfileCleanupRunner(d,o,now,role_pages=True,profile_role_inventory_failure=failure)
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:1100.0,utc_now=lambda:now+timedelta(seconds=100))
+    assert result.cleanup_state=="failed" and result.launch_blocked is True
+    actions=[request.action_type for request in runner.requests]
+    assert not any(action.startswith("profile_absence_role_definitions_retry_") for action in actions)
+    assert actions.count("expiry_owned_role_assignment_delete")==1
+    assert actions.count("expiry_owned_role_definition_delete")==1
 
 
 def test_profile_cleanup_removes_exact_expiry_roles_after_pair_absence_then_refreshes_tf_state(
@@ -1840,7 +1930,7 @@ def test_missing_stop_full_cleanup_closes_copied_ledger_but_keeps_acceptance_unk
 
 
 @pytest.mark.parametrize("residual_role", ["id", "name"])
-def test_profile_absence_rejects_residual_attempt_custom_role(repository_root: Path,tmp_path: Path,residual_role):
+def test_profile_absence_rejects_residual_attempt_custom_role(repository_root: Path,tmp_path: Path,residual_role,monkeypatch):
     now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
     d,o,start=profile_attempt(repository_root,tmp_path,now)
     registration=AutomationRunner(d,o,now)
@@ -1850,6 +1940,7 @@ def test_profile_absence_rejects_residual_attempt_custom_role(repository_root: P
         expiry=expiry.model_copy(update={"role_definition_id":
             f"/subscriptions/{o.subscription_id}/providers/Microsoft.Authorization/roleDefinitions/owned-custom-role"})
     runner=ProfileCleanupRunner(d,o,now,residual_role=residual_role)
+    monkeypatch.setattr(azure_provider,"_remaining_cleanup_budget_seconds",lambda options,clock:0.0)
     result=destroy(d.model_copy(update={"expiry":expiry}),o,runner,
         clock=lambda:1100.0,utc_now=lambda:now+timedelta(seconds=100))
     assert result.cleanup_state=="failed"
