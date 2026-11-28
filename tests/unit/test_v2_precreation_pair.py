@@ -151,7 +151,7 @@ def test_closed_ledger_preview_rejects_stage_log_or_row_drift(tmp_path: Path) ->
     lambda row: row.update(creation_claims=["aws"], creation_quote_checked_at={
         "aws": row["evidence"]["cap_started_at"]["value"]}),
     lambda row: row.update(released_usd="1"),
-    lambda row: row.update(financial_terminal_state="released"),
+    lambda row: row.update(terminal_released=True),
 ])
 def test_creation_or_release_evidence_rejected_by_preview_and_mutation(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutate) -> None:
