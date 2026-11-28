@@ -109,6 +109,25 @@ def preview_v2_precreation_pair(ledger_path: str | Path, *,
         fin = row.get("financial", {})
         runtime = fin.get("binding", {}).get("runtime", {})
         billing = row.get("provider_billing", {})
+        # The six precreation absence receipts only justify retiring a hold
+        # when no creation/expiry action or earlier terminal release occurred.
+        # Fail closed on legacy and partially populated release fields too.
+        released = row.get("released_usd") or "0"
+        released_buckets = row.get("released_by_bucket") or {}
+        try:
+            has_release = Decimal(str(released)) != 0
+            if not isinstance(released_buckets, dict):
+                has_release = True
+            else:
+                has_release = has_release or any(Decimal(str(value)) != 0
+                                                 for value in released_buckets.values())
+        except Exception:
+            has_release = True
+        if (row.get("creation_claims") or row.get("creation_quote_checked_at")
+                or row.get("expiry_fingerprint") or row.get("expiry_registered")
+                or row.get("financial_terminal_state") is not None
+                or row.get("terminal_released") is True or has_release):
+            raise ValueError(f"v2 reservation has creation evidence or a prior release: {rid}")
         if (req.get("campaign_id") != member["campaign_id"]
                 or req.get("selected_providers") != ["aws", "azure", "gcp"]
                 or fin.get("scope_id") != "thesis-primary"

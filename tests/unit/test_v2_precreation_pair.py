@@ -35,27 +35,29 @@ def _logs() -> dict[str, str]:
 
 
 def _private_copy(source: str, directory: Path, *, full_ledger: bool = False) -> Path:
+    from cloud_network_benchmark.admission import BudgetLedger, load_cost_inputs
+    from datetime import datetime, timezone
     candidate = directory / "ledger.json"
-    state = json.loads(Path(source).read_bytes())
-    pair_ids = {member["reservation_id"] for member in PAIR}
-    if not full_ledger:
-        state["reservations"] = {rid: row for rid, row in state["reservations"].items()
-                                  if rid in pair_ids}
-        state["events"] = {event_id: event for event_id, event in state["events"].items()
-                           if event.get("payload", {}).get("reservation_id") in pair_ids}
-        state["claims"] = {key: claim for key, claim in state["claims"].items()
-                           if claim.get("evidence", {}).get("reservation_id", {}).get("value") in pair_ids}
-        state["campaign_claims"] = {key: claim for key, claim in state["campaign_claims"].items()
-                                    if claim.get("evidence", {}).get("reservation_id", {}).get("value") in pair_ids}
-        state["cleanup_open"] = [rid for rid in state["cleanup_open"] if rid in pair_ids]
-        state["cleanup_blocked"] = [rid for rid in state["cleanup_blocked"] if rid in pair_ids]
-        if "budget_blocked" in state:
-            state["budget_blocked"] = [rid for rid in state["budget_blocked"] if rid in pair_ids]
-    candidate.write_text(json.dumps(state, sort_keys=True, separators=(",", ":")))
-    candidate.chmod(0o600)
-    lock = candidate.with_name(candidate.name + ".lock")
-    lock.write_text(json.dumps({"schema_version": 1, "scope_id": "thesis-primary"}))
-    lock.chmod(0o600)
+    candidate.parent.mkdir(parents=True, exist_ok=True)
+    bootstrap = load_cost_inputs(Path(__file__).parents[1] / "fixtures/f11/cost-inputs.json")
+    book = BudgetLedger(candidate, scope_id="thesis-primary",
+        utc_now=lambda: datetime.now(timezone.utc), monotonic_now=lambda: 0.0,
+        controller_session_id="v2-pair-temp-fixture")
+    book.initialize(bootstrap)
+    raw = Path(source).read_bytes()
+    fd = book._lock()
+    try:
+        temp = candidate.with_name(candidate.name + ".install")
+        with temp.open("wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.chmod(0o600)
+        os.replace(temp, candidate)
+        candidate.chmod(0o600)
+    finally:
+        from cloud_network_benchmark.admission import _release_ledger_lock
+        _release_ledger_lock(fd)
     return candidate
 
 
@@ -143,6 +145,32 @@ def test_closed_ledger_preview_rejects_stage_log_or_row_drift(tmp_path: Path) ->
     with pytest.raises(ValueError, match="no longer eligible"):
         preview_v2_precreation_pair(candidate, expected_ledger_sha256=_digest(candidate),
                                     stage_log_sha256=_logs())
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda row: row.update(creation_claims=["aws"], creation_quote_checked_at={
+        "aws": row["evidence"]["cap_started_at"]["value"]}),
+    lambda row: row.update(released_usd="1"),
+    lambda row: row.update(financial_terminal_state="released"),
+])
+def test_creation_or_release_evidence_rejected_by_preview_and_mutation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutate) -> None:
+    _allow_stale_nonpair_financial_bindings(monkeypatch)
+    candidate = _private_copy(LEDGER, tmp_path)
+    before = json.loads(candidate.read_bytes())
+    mutate(before["reservations"][PAIR[0]["reservation_id"]])
+    candidate.write_text(json.dumps(before, sort_keys=True, separators=(",", ":")))
+    candidate.chmod(0o600)
+    changed = candidate.read_bytes()
+    digest = _digest(candidate)
+    with pytest.raises(ValueError, match="creation evidence or a prior release"):
+        preview_v2_precreation_pair(candidate, expected_ledger_sha256=digest,
+                                    stage_log_sha256=_logs())
+    _inject_synthetic_decision_pin(monkeypatch)
+    with pytest.raises(ValueError, match="creation evidence or a prior release"):
+        apply_v2_precreation_pair_reuse(candidate, expected_ledger_sha256=digest,
+            stage_log_sha256=_logs(), decision_sha256=SYNTHETIC_DECISION_SHA256)
+    assert candidate.read_bytes() == changed
 
 
 def test_synthetic_decision_restores_exact_pair_atomically_and_replays(tmp_path: Path,
