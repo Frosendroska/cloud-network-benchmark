@@ -1150,12 +1150,41 @@ def run_bootstrap(connection: ConnectionOutput, config: BootstrapConfig, runner:
         if deadline.remaining(clock, readiness=True) <= 0:
             return BootstrapResult(succeeded=False, identity=connection.identity, deployment_id=connection.deployment_id, actions=actions, failure=AccessFailureEvidence(stage="bootstrap", role=role, category="readiness_deadline_exhausted", message="no time remains before remote preparation", occurred_at=datetime.now(timezone.utc)), builds=builds, listeners=listeners)
         for argv, timeout_name, kind in init:
-            timeout = min(getattr(connection.timeouts, timeout_name), deadline.remaining(clock, readiness=True))
-            req = _request(f"f02r-{role}-cloud-init", vm, argv, timeout)
-            result = _execute(command_runner, req)
-            actions.append(_action(req.action_id, "ssh", vm, req, result))
-            if result.outcome != CommandOutcome.SUCCEEDED or "done" not in result.stdout.lower():
-                return _failure_result(connection, actions, vm, req, result, "cloud_init_failed", "cloud-init completion was not observed", builds, listeners)
+            action_base = f"f02r-{role}-cloud-init"
+            attempt = 0
+            while True:
+                remaining = deadline.remaining(clock, readiness=True)
+                if remaining <= 0:
+                    return BootstrapResult(succeeded=False, identity=connection.identity,
+                        deployment_id=connection.deployment_id, actions=actions,
+                        failure=AccessFailureEvidence(stage="bootstrap", role=role,
+                            category="readiness_deadline_exhausted",
+                            message="no time remains before remote preparation",
+                            occurred_at=datetime.now(timezone.utc)), builds=builds, listeners=listeners)
+                action_id = (action_base if attempt == 0 else f"{action_base}-retry-{attempt + 1:02d}")
+                req = _request(action_id, vm, argv, min(getattr(connection.timeouts, timeout_name), remaining))
+                result = _execute(command_runner, req)
+                actions.append(_action(req.action_id, "ssh", vm, req, result))
+                if result.outcome == CommandOutcome.SUCCEEDED and "done" in result.stdout.lower():
+                    break
+                exact_gcp_key_propagation_denial = (
+                    str(getattr(connection.provider, "value", connection.provider)) == "gcp"
+                    and result.outcome == CommandOutcome.FAILED and result.exit_code == 255
+                    and not result.stdout.strip()
+                    and result.stderr.strip() == f"{vm.user}@{vm.host}: Permission denied (publickey).")
+                if exact_gcp_key_propagation_denial:
+                    if deadline.remaining(clock, readiness=True) > 0:
+                        attempt += 1
+                        continue
+                    return BootstrapResult(succeeded=False, identity=connection.identity,
+                        deployment_id=connection.deployment_id, actions=actions,
+                        failure=AccessFailureEvidence(stage="bootstrap", vm_id=vm.host,
+                            role=role, category="readiness_deadline_exhausted",
+                            message="SSH key authentication did not become ready before the existing readiness deadline",
+                            action_id=req.action_id, occurred_at=result.finished_at),
+                        builds=builds, listeners=listeners)
+                return _failure_result(connection, actions, vm, req, result, "cloud_init_failed",
+                    "cloud-init completion was not observed", builds, listeners)
         if not _identity_references_available(vm):
             failed_request, failed_result = _request_failure(f"f02r-{role}-transport-preflight", vm, connection.timeouts.command_seconds, ValueError("credential reference unavailable"))
             actions.append(_action(failed_request.action_id, "ssh", vm, failed_request, failed_result))
