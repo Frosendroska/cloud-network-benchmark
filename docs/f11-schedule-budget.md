@@ -38,6 +38,23 @@ The cap-start identifier in F11 evidence is `reservation-activation-before-provi
 
 Convergence T034–T038 closes the retained-liability, lifecycle and deadline edges. Nonfinal actual charges and conservative estimates count toward working commitment and budget blocks; provider billing events retain source-linked history and declare cumulative or delta semantics. Final cumulative billing supersedes provisional values, while later provisional events cannot overwrite final amounts. A completed all-provider cleanup marks the resource lifecycle terminal independently of financial release, preventing creation even while charges remain unresolved. Explicitly reported unknown cleanup invalidates that provider's earlier absence evidence; an event that omits cleanup status (for example, a billing-only update) does not silently revoke it. Creation compares complete mode-specific remaining work with immutable monotonic cap and trigger bounds, rejects a clock origin earlier than activation, and returns the earliest effective provider deadline on new and duplicate handoffs. A previously accepted exact expiry-registration set remains replayable after a wall-clock rollback; the observed UTC discrepancy is recorded in the ledger and never changes monotonic eligibility. Unaccepted or changed registration evidence still must satisfy the UTC ordering proof.
 
+### Read-only project accounting report
+
+`python -m cloud_network_benchmark.admission accounting-report` reads the existing `BudgetLedger.inspect()` view and two private, source-bound JSON inputs. It reports account-level user-reported charges, dated stage estimates/caps, and F11 incurred/active/unallocated liability as separate sections. It validates decimal-string money, scope, source hashes and exact component totals. The observed account aggregate is never imported into reservations or allocated to runs; currencies are not converted or added together. The command is read-only and requires the normal ledger path, lock, ledger scope and controller-session identity.
+
+Keep `reported-observation.json` and `stage-forecasts.json` outside Git with mode `0600`. The observation record must state its date, reporter, source reference/hash, billing-period status and lack of run attribution. Forecast rows must carry their own source/date and dataset reference; admission envelopes and proposed caps are labeled separately from estimates. Example invocation:
+
+```sh
+PYTHONPATH=src:. python -m cloud_network_benchmark.admission accounting-report \
+  --ledger /private/path/budget-ledger.json --scope-id thesis-budget \
+  --controller-session-id current-controller-session \
+  --project-scope-id thesis-cloud-network-benchmark \
+  --reported-observation /private/path/reported-observation.json \
+  --forecasts /private/path/stage-forecasts.json
+```
+
+The report preserves the account-level observation alongside the ledger calculation without asserting invoice settlement, billing period or per-run attribution. Dated USD stage estimates, EUR draft estimates, and EUR admission envelopes remain distinct source inputs. This readback does not reconcile billing, release funding, change a cap or authorize a launch.
+
 ## Validation record
 
 At code checkpoint `9295236c16aedb2e29d665dc40550b93f6610ce5` (based on integrated `origin/main` containing Azure PR14 commit `24a964505210b2e4e8593861bcabf8ce5ec2e9d6`), the initial offline checks were:

@@ -3122,6 +3122,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     cp.add_argument("--controller-session-id",required=True)
     cp.add_argument("--proof",required=True,type=Path,help="private JSON O29PairCancellationEvidence object")
     cp.add_argument("--apply",action="store_true",help="apply both terminal events; default is read-only preview")
+    a=sub.add_parser("accounting-report",help="read-only accounting report from the ledger and private source records")
+    a.add_argument("--ledger",required=True,type=Path)
+    a.add_argument("--scope-id",required=True,help="F11 ledger scope")
+    a.add_argument("--controller-session-id",required=True)
+    a.add_argument("--project-scope-id",required=True,help="scope bound to private observed and forecast records")
+    a.add_argument("--reported-observation",required=True,type=Path,help="private user-reported account-level observation JSON")
+    a.add_argument("--forecasts",required=True,type=Path,help="private source-bound stage forecast rows JSON")
     args=parser.parse_args(argv)
     try:
         if args.command == "cancel-unused":
@@ -3147,6 +3154,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = (ledger.cancel_proven_unlaunched_pair(pair) if args.apply
                 else ledger.preview_proven_unlaunched_pair(pair))
             print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+            return 0
+        if args.command == "accounting-report":
+            from .accounting_report import build_accounting_report, render_accounting_report
+            ledger = BudgetLedger(args.ledger, scope_id=args.scope_id,
+                utc_now=lambda: datetime.now(timezone.utc), monotonic_now=time.monotonic,
+                controller_session_id=args.controller_session_id)
+            state = ledger.inspect()
+            report = build_accounting_report(state, args.reported_observation, args.forecasts,
+                expected_scope_id=args.project_scope_id)
+            print(json.dumps(render_accounting_report(report), sort_keys=True, separators=(",", ":")))
             return 0
         now=datetime.fromisoformat(args.now.replace("Z","+00:00")); _utc(now)
         report=preview(args.schedule,args.config_map,args.cost_inputs,now,root=Path.cwd())
