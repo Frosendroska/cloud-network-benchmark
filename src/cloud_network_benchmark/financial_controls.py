@@ -26,7 +26,7 @@ class FinancialError(ValueError):
         super().__init__(reason)
 
 
-_SOURCE_VALIDATION_CACHE_MAX_BYTES = 1024 * 1024
+_SOURCE_VALIDATION_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _SOURCE_VALIDATION_CACHE_MAX_SOURCES = 128
 _SOURCE_VALIDATION_CACHE: ContextVar[dict[str, Any] | None] = ContextVar(
     "cnb_source_validation_cache", default=None)

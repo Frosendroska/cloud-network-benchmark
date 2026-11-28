@@ -156,7 +156,9 @@ def test_source_validation_cache_is_lock_local_and_rechecks_changes_next_operati
     book = ledger(tmp_path / "ledger.json")
     book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
     source_path = tmp_path / "source.json"
-    original = {"shape": {"items": ["original"]}}
+    # Match the several-megabyte closed-ledger anchor used by bounded-successor
+    # validation; this must fit inside the operation-local cache.
+    original = {"shape": {"items": ["original"]}, "padding": "x" * 5_437_197}
     source_path.write_text(json.dumps(original), encoding="utf-8")
     ref = Source(path=str(source_path), sha256=hashlib.sha256(source_path.read_bytes()).hexdigest())
     real_read_bytes = Path.read_bytes
