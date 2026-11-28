@@ -15,6 +15,7 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -45,6 +46,117 @@ def _decimal(value: Any, name: str = "money") -> Decimal:
     if not result.is_finite() or result < 0:
         raise ValueError(f"{name} must be a finite nonnegative Decimal")
     return result
+
+
+class _FifoLedgerLockGate:
+    """Order same-process waiters while flock remains the actual cross-process lock."""
+
+    def __init__(self) -> None:
+        self.condition = threading.Condition()
+        self.next_ticket = 0
+        self.serving_ticket = 0
+        self.cancelled: set[int] = set()
+
+    def enter(self, deadline: float) -> int:
+        with self.condition:
+            ticket = self.next_ticket
+            self.next_ticket += 1
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("ledger_unavailable: lock timeout")
+                    if ticket == self.serving_ticket:
+                        return ticket
+                    self.condition.wait(remaining)
+            except BaseException:
+                self.cancelled.add(ticket)
+                self._advance_cancelled()
+                self.condition.notify_all()
+                raise
+
+    def _advance_cancelled(self) -> None:
+        while self.serving_ticket in self.cancelled:
+            self.cancelled.remove(self.serving_ticket)
+            self.serving_ticket += 1
+
+    def cancel(self, ticket: int) -> None:
+        with self.condition:
+            if ticket == self.serving_ticket:
+                self.serving_ticket += 1
+                self._advance_cancelled()
+            elif ticket > self.serving_ticket:
+                self.cancelled.add(ticket)
+            self.condition.notify_all()
+
+    def release(self, ticket: int) -> None:
+        with self.condition:
+            if ticket != self.serving_ticket:
+                raise RuntimeError("ledger lock FIFO ticket released out of order")
+            self.serving_ticket += 1
+            self._advance_cancelled()
+            self.condition.notify_all()
+
+
+_LEDGER_LOCK_REGISTRY_PID = os.getpid()
+_LEDGER_LOCK_REGISTRY_GUARD = threading.Lock()
+_LEDGER_LOCK_GATES: dict[tuple[int, int], _FifoLedgerLockGate] = {}
+_LEDGER_LOCK_TICKETS: dict[tuple[int, int], tuple[_FifoLedgerLockGate, int]] = {}
+
+
+def _reset_ledger_lock_registry_after_fork() -> None:
+    """Discard vanished parent-thread tickets in a forked child process."""
+    global _LEDGER_LOCK_REGISTRY_PID, _LEDGER_LOCK_REGISTRY_GUARD
+    global _LEDGER_LOCK_GATES, _LEDGER_LOCK_TICKETS
+    _LEDGER_LOCK_REGISTRY_PID = os.getpid()
+    _LEDGER_LOCK_REGISTRY_GUARD = threading.Lock()
+    _LEDGER_LOCK_GATES = {}
+    _LEDGER_LOCK_TICKETS = {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_ledger_lock_registry_after_fork)
+
+
+def _ledger_lock_gate(fd: int) -> _FifoLedgerLockGate:
+    global _LEDGER_LOCK_REGISTRY_PID
+    pid = os.getpid()
+    if _LEDGER_LOCK_REGISTRY_PID != pid:
+        _reset_ledger_lock_registry_after_fork()
+    info = os.fstat(fd)
+    key = (info.st_dev, info.st_ino)
+    with _LEDGER_LOCK_REGISTRY_GUARD:
+        gate = _LEDGER_LOCK_GATES.get(key)
+        if gate is None:
+            gate = _FifoLedgerLockGate()
+            _LEDGER_LOCK_GATES[key] = gate
+        return gate
+
+
+def _register_ledger_lock_ticket(fd: int, gate: _FifoLedgerLockGate, ticket: int) -> None:
+    with _LEDGER_LOCK_REGISTRY_GUARD:
+        _LEDGER_LOCK_TICKETS[(os.getpid(), fd)] = (gate, ticket)
+
+
+def _release_ledger_lock(fd: int) -> None:
+    """Unlock and close a BudgetLedger fd before advancing its local FIFO gate."""
+    with _LEDGER_LOCK_REGISTRY_GUARD:
+        ticket = _LEDGER_LOCK_TICKETS.pop((os.getpid(), fd), None)
+    gate_error = None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    finally:
+        if ticket is not None:
+            gate, number = ticket
+            try:
+                gate.release(number)
+            except BaseException as exc:
+                gate_error = exc
+    if gate_error is not None:
+        raise gate_error
 
 
 def _hash(value: str, name: str) -> str:
@@ -1032,36 +1144,73 @@ class BudgetLedger:
             raise ValueError("ledger scope, session, and positive lock timeout are required")
 
     def _lock(self, *, initialize: bool = False):
-        if initialize:
-            if os.path.lexists(self.path) or os.path.lexists(self.lock_path):
-                raise ValueError("ledger initialization is exclusive")
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        else:
-            for path in (self.path, self.lock_path):
-                if path.is_symlink() or not path.exists() or not stat.S_ISREG(path.stat().st_mode):
-                    raise ValueError("ledger_unavailable")
-            fd = os.open(self.lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-        os.fchmod(fd, 0o600)
         deadline = time.monotonic() + self.lock_timeout_seconds
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    os.close(fd)
+        fd = None
+        gate = None
+        ticket = None
+        entered = False
+        locked = False
+        registered = False
+        try:
+            if initialize:
+                if os.path.lexists(self.path) or os.path.lexists(self.lock_path):
+                    raise ValueError("ledger initialization is exclusive")
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            else:
+                for path in (self.path, self.lock_path):
+                    if path.is_symlink() or not path.exists() or not stat.S_ISREG(path.stat().st_mode):
+                        raise ValueError("ledger_unavailable")
+                fd = os.open(self.lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+            os.fchmod(fd, 0o600)
+            gate = _ledger_lock_gate(fd)
+            ticket = gate.enter(deadline)
+            entered = True
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise TimeoutError("ledger_unavailable: lock timeout")
-                time.sleep(min(.01, max(0, deadline-time.monotonic())))
-        if not initialize:
-            try:
-                marker = json.loads(os.pread(fd, 4096, 0).decode("utf-8"))
-                if marker != {"schema_version": 1, "scope_id": self.scope_id}:
-                    raise ValueError("ledger_unavailable")
-            except Exception as exc:
-                fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
-                raise ValueError("ledger_unavailable") from exc
-        return fd
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("ledger_unavailable: lock timeout")
+                    time.sleep(min(.01, remaining))
+            _register_ledger_lock_ticket(fd, gate, ticket)
+            registered = True
+            if not initialize:
+                try:
+                    marker = json.loads(os.pread(fd, 4096, 0).decode("utf-8"))
+                    if marker != {"schema_version": 1, "scope_id": self.scope_id}:
+                        raise ValueError("ledger_unavailable")
+                except Exception as marker_error:
+                    raise ValueError("ledger_unavailable") from marker_error
+            return fd
+        except BaseException as exc:
+            if fd is not None:
+                try:
+                    if registered:
+                        _release_ledger_lock(fd)
+                    else:
+                        try:
+                            if locked:
+                                fcntl.flock(fd, fcntl.LOCK_UN)
+                        finally:
+                            os.close(fd)
+                            if entered and gate is not None and ticket is not None:
+                                gate.release(ticket)
+                except BaseException:
+                    # Preserve the acquisition/validation error while still
+                    # attempting to hand the gate to its next waiter.
+                    if entered and gate is not None and ticket is not None and not registered:
+                        try:
+                            gate.cancel(ticket)
+                        except Exception:
+                            pass
+            raise
 
     def _read(self, *, initializing: bool = False) -> dict[str, Any]:
         if initializing:
@@ -1239,12 +1388,12 @@ class BudgetLedger:
             self._write(state)
             return state
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+            _release_ledger_lock(fd)
 
     def inspect(self) -> Mapping[str, Any]:
         fd = self._lock()
         try: return self._read()
-        finally: fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+        finally: _release_ledger_lock(fd)
 
     def _acquire_campaign_locks(self, proof: UnlaunchedCancellationEvidence,
                                 recovery: Mapping[str, Any], owner: Mapping[str, Any]) -> list[int]:
@@ -1421,7 +1570,7 @@ class BudgetLedger:
             return cancellation
         finally:
             if fd is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+                _release_ledger_lock(fd)
             for campaign_fd in reversed(campaign_fds):
                 fcntl.flock(campaign_fd, fcntl.LOCK_UN); os.close(campaign_fd)
 
@@ -1458,7 +1607,7 @@ class BudgetLedger:
                 "source_sha256": inputs.source_sha256, "review_evidence_id": review_evidence["evidence_id"]})
             self._write(state)
             return state
-        finally: fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+        finally: _release_ledger_lock(fd)
 
     def reserve(self, request: ReservationRequest, *, plan: AdmissionPlan) -> AdmissionDecision:
         campaign = plan.resolved_campaign
@@ -1782,7 +1931,7 @@ class BudgetLedger:
             self._write(state)
             return AdmissionDecision("reserved", True, evidence, (), state["revision"], deadline)
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+            _release_ledger_lock(fd)
 
     def check_stage_fit(self, reservation_id: str, *, stage: str, remaining: WorkflowAllowance) -> StageDecision:
         if stage not in {"registration", "preparation", "measurement", "retrieval", "cleanup"}:
@@ -1898,7 +2047,7 @@ class BudgetLedger:
             self._write(state)
             return True
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+            _release_ledger_lock(fd)
 
     def claim_creation(self, reservation_id: str, *, provider: Provider, expiry_requests: Sequence[ExpiryRequest], expiry_evidence: Sequence[ExpiryEvidence]) -> StageDecision:
         fd = self._lock()
@@ -2046,7 +2195,7 @@ class BudgetLedger:
             if reservation_id not in state["cleanup_open"]: state["cleanup_open"].append(reservation_id)
             self._write(state)
             return StageDecision(True,(),deadline,True)
-        finally: fcntl.flock(fd,fcntl.LOCK_UN);os.close(fd)
+        finally: _release_ledger_lock(fd)
 
     def reconcile(self, event: Reconciliation) -> ReservationEvidence:
         if (not event.event_id.strip() or not event.reservation_id.strip() or not isinstance(event.actual, bool)
@@ -2202,7 +2351,7 @@ class BudgetLedger:
             state["events"][event.event_id]={"digest":digest,"payload":payload}
             self._write(state)
             return ReservationEvidence.model_validate(rec["evidence"])
-        finally: fcntl.flock(fd,fcntl.LOCK_UN);os.close(fd)
+        finally: _release_ledger_lock(fd)
 
     @staticmethod
     def _validate_gate_evidence(evidence: Mapping[str, Any]) -> None:

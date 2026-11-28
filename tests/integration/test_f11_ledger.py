@@ -14,6 +14,8 @@ import json
 import subprocess
 import sys
 import multiprocessing
+import threading
+import time
 import cloud_network_benchmark.admission as admission_module
 import fcntl
 import hashlib
@@ -28,6 +30,12 @@ ROOT = Path(__file__).parents[2]
 def ledger(path):
     return BudgetLedger(path, scope_id="offline-scope", utc_now=lambda: datetime(2026, 10, 22, tzinfo=timezone.utc),
         monotonic_now=lambda: 1.0, controller_session_id="session-1")
+
+
+def _inspect_ledger_in_child(path, started, acquired):
+    started.set()
+    ledger(Path(path)).inspect()
+    acquired.set()
 
 
 def _reserve_same_claim_in_process(args):
@@ -995,6 +1003,252 @@ def test_lock_timeout_is_bounded_and_never_resets_lock_marker(tmp_path):
         fcntl.flock(fd,fcntl.LOCK_UN)
         os.close(fd)
     assert book.inspect()["revision"]==1
+
+
+def test_same_process_ledger_lock_waiters_are_fifo_across_instances(tmp_path):
+    path = tmp_path / "ledger.json"
+    first_ledger = ledger(path)
+    first_ledger.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    waiting_ledger = ledger(path)
+    later_ledger = ledger(path)
+    holder_fd = first_ledger._lock()
+    gate_fd = os.open(path.with_name("ledger.json.lock"), os.O_RDWR)
+    try:
+        gate = admission_module._ledger_lock_gate(gate_fd)
+    finally:
+        os.close(gate_fd)
+    with gate.condition:
+        baseline_ticket = gate.next_ticket
+
+    first_acquired = threading.Event()
+    later_acquired = threading.Event()
+    release_first = threading.Event()
+    release_later = threading.Event()
+    order = []
+    errors = []
+
+    def waiter(book, label, acquired, release):
+        fd = None
+        try:
+            fd = book._lock()
+            order.append(label)
+            acquired.set()
+            if not release.wait(2):
+                raise AssertionError("test did not release FIFO lock waiter")
+        except BaseException as exc:
+            errors.append(exc)
+            acquired.set()
+        finally:
+            if fd is not None:
+                admission_module._release_ledger_lock(fd)
+
+    first = threading.Thread(target=waiter,
+        args=(waiting_ledger, "first", first_acquired, release_first), daemon=True)
+    later = threading.Thread(target=waiter,
+        args=(later_ledger, "later", later_acquired, release_later), daemon=True)
+    first.start()
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        with gate.condition:
+            if gate.next_ticket >= baseline_ticket + 1:
+                break
+        time.sleep(.001)
+    else:
+        admission_module._release_ledger_lock(holder_fd)
+        holder_fd = None
+        first.join(2)
+        raise AssertionError("first waiter did not join the same-inode FIFO gate")
+    later.start()
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        with gate.condition:
+            if gate.next_ticket >= baseline_ticket + 2:
+                break
+        time.sleep(.001)
+    else:
+        admission_module._release_ledger_lock(holder_fd)
+        holder_fd = None
+        release_first.set()
+        first.join(2)
+        later.join(2)
+        raise AssertionError("later waiter did not join the same-inode FIFO gate")
+
+    admission_module._release_ledger_lock(holder_fd)
+    holder_fd = None
+    try:
+        assert first_acquired.wait(1)
+        assert order == ["first"]
+        assert not later_acquired.is_set()
+        release_first.set()
+        assert later_acquired.wait(1)
+        assert order == ["first", "later"]
+        assert not errors
+    finally:
+        release_first.set()
+        release_later.set()
+        first.join(2)
+        later.join(2)
+        if holder_fd is not None:
+            admission_module._release_ledger_lock(holder_fd)
+
+
+def test_interrupted_ledger_lock_waiter_closes_fd_and_releases_ticket(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.json"
+    book = ledger(path)
+    book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    holder_fd = book._lock()
+    lock_path = path.with_name("ledger.json.lock")
+    gate_fd = os.open(lock_path, os.O_RDWR)
+    try:
+        gate = admission_module._ledger_lock_gate(gate_fd)
+    finally:
+        os.close(gate_fd)
+
+    opened = []
+    original_open = os.open
+
+    def track_lock_open(file, flags, *args, **kwargs):
+        result = original_open(file, flags, *args, **kwargs)
+        if os.fspath(file) == str(lock_path):
+            opened.append(result)
+        return result
+
+    def interrupt_wait(timeout=None):
+        raise KeyboardInterrupt("synthetic cancellation")
+
+    monkeypatch.setattr(admission_module.os, "open", track_lock_open)
+    monkeypatch.setattr(gate.condition, "wait", interrupt_wait)
+    caught = []
+
+    def cancelled_waiter():
+        try:
+            book.inspect()
+        except BaseException as exc:
+            caught.append(exc)
+
+    thread = threading.Thread(target=cancelled_waiter, daemon=True)
+    thread.start()
+    thread.join(1)
+    assert not thread.is_alive()
+    assert len(caught) == 1 and isinstance(caught[0], KeyboardInterrupt)
+    assert opened
+    with pytest.raises(OSError):
+        os.fstat(opened[-1])
+
+    monkeypatch.undo()
+    admission_module._release_ledger_lock(holder_fd)
+    assert book.inspect()["revision"] == 1
+
+
+def test_expired_fifo_head_cannot_enter_after_queue_deadline(tmp_path):
+    gate = admission_module._FifoLedgerLockGate()
+    first = gate.enter(time.monotonic() + 1)
+    expired = []
+
+    def queued_waiter():
+        try:
+            gate.enter(time.monotonic() + .03)
+        except BaseException as exc:
+            expired.append(exc)
+
+    thread = threading.Thread(target=queued_waiter, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        with gate.condition:
+            if gate.next_ticket == 2:
+                break
+        time.sleep(.001)
+    else:
+        gate.release(first)
+        thread.join(1)
+        raise AssertionError("waiter did not join FIFO queue")
+
+    time.sleep(.04)
+    gate.release(first)
+    thread.join(1)
+    assert not thread.is_alive()
+    assert len(expired) == 1 and isinstance(expired[0], TimeoutError)
+    fresh = gate.enter(time.monotonic() + 1)
+    gate.release(fresh)
+
+
+def test_ledger_flock_remains_cross_process_exclusive_after_fork(tmp_path):
+    path = tmp_path / "ledger.json"
+    book = ledger(path)
+    book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    fd = book._lock()
+    context = multiprocessing.get_context("fork")
+    started = context.Event()
+    acquired = context.Event()
+    child = context.Process(target=_inspect_ledger_in_child,
+        args=(str(path), started, acquired))
+    child.start()
+    try:
+        assert started.wait(1)
+        assert not acquired.wait(.05)
+    finally:
+        admission_module._release_ledger_lock(fd)
+    assert acquired.wait(2)
+    child.join(2)
+    assert child.exitcode == 0
+
+
+def test_timed_out_ledger_fifo_ticket_closes_fd_and_does_not_block_next(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.json"
+    book = ledger(path)
+    book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    holder_fd = book._lock()
+    short = BudgetLedger(path, scope_id="offline-scope",
+        utc_now=lambda: datetime(2026, 10, 22, tzinfo=timezone.utc),
+        monotonic_now=lambda: 1.0, controller_session_id="session-1",
+        lock_timeout_seconds=.05)
+    opened = []
+    original_open = os.open
+    lock_path = path.with_name("ledger.json.lock")
+
+    def track_lock_open(file, flags, *args, **kwargs):
+        result = original_open(file, flags, *args, **kwargs)
+        if os.fspath(file) == str(lock_path):
+            opened.append(result)
+        return result
+
+    monkeypatch.setattr(admission_module.os, "open", track_lock_open)
+    try:
+        with pytest.raises(TimeoutError, match="lock timeout"):
+            short.inspect()
+        assert opened
+        with pytest.raises(OSError):
+            os.fstat(opened[-1])
+    finally:
+        admission_module._release_ledger_lock(holder_fd)
+    assert book.inspect()["revision"] == 1
+
+
+def test_ledger_marker_failure_closes_fd_and_releases_fifo_ticket(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.json"
+    book = ledger(path)
+    book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    lock_path = path.with_name("ledger.json.lock")
+    lock_path.write_text('{"schema_version":1,"scope_id":"wrong"}', encoding="utf-8")
+    opened = []
+    original_open = os.open
+
+    def track_lock_open(file, flags, *args, **kwargs):
+        result = original_open(file, flags, *args, **kwargs)
+        if os.fspath(file) == str(lock_path):
+            opened.append(result)
+        return result
+
+    monkeypatch.setattr(admission_module.os, "open", track_lock_open)
+    with pytest.raises(ValueError, match="ledger_unavailable"):
+        book.inspect()
+    assert opened
+    with pytest.raises(OSError):
+        os.fstat(opened[-1])
+    lock_path.write_text(json.dumps({"schema_version": 1, "scope_id": "offline-scope"}),
+        encoding="utf-8")
+    assert book.inspect()["revision"] == 1
 
 
 def test_same_session_can_hold_two_independent_primary_reservations(tmp_path):
