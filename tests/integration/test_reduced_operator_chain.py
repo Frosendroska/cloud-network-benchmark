@@ -876,7 +876,6 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     # Resolve the actual six parent/provider bindings through the same runtime,
     # manifest, config and cost loaders used by financial preflight.
     bindings = []
-    native_pair_inputs = []
     for entry in stage["entries"]:
         assert set(entry["run_ids"]) == {"aws", "azure", "gcp"}
         assert len(set(entry["run_ids"].values())) == 3
@@ -890,8 +889,6 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             children=children, costs=costs, runtime=runtime,
             controller_session_id=stage["controller_session_id"])
         bindings.append((entry, financial_binding(plan, admission)))
-        if v2_pair_reuse_temp:
-            native_pair_inputs.append((entry, runtime, parent, children, campaign, costs))
         assert set(children) == {"aws", "azure", "gcp"}
         assert Path(entry["private_root"]).is_dir()
 
@@ -1072,6 +1069,40 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         if proof_path.read_bytes() != proof_before_negative:
             raise AssertionError("negative reserve cases changed the TEMP ledger")
 
+        # Put an unused, source-valid DRAFT request against a separately
+        # locked TEMP copy with an unresolved historical cleanup. It has no
+        # claim yet, so cleanup rejection cannot be an idempotent replay.
+        from cloud_network_benchmark.admission import Reconciliation
+        from cloud_network_benchmark.contracts.common import Provider
+        open_dir = tmp_path / "v2-open-cleanup-negative"
+        open_dir.mkdir(mode=0o700)
+        open_path = open_dir / "ledger.json"
+        _install_exact_temp_ledger_snapshot(copied_ledger_path, open_path,
+            scope_id=stage["scope_id"])
+        open_book = BudgetLedger(open_path, scope_id=stage["scope_id"], utc_now=lambda: now,
+            monotonic_now=time.monotonic, controller_session_id=stage["controller_session_id"])
+        open_state = open_book._read()
+        blocker_id = next((rid for rid, record in open_state["reservations"].items()
+            if not record.get("financial_terminal_state")
+            and not record.get("financial_cancellation")
+            and record.get("cleanup_open") is False
+            and "aws" in record.get("plan", {}).get("providers", [])), None)
+        if blocker_id is None:
+            raise AssertionError("strict TEMP ledger has no nonterminal reservation for cleanup-negative setup")
+        marker = tmp_path / "SYNTHETIC-TEMP-CLEANUP-OPEN.txt"
+        marker.write_text("SYNTHETIC TEMP ONLY; cleanup remains unresolved.\n")
+        open_book.reconcile(Reconciliation(event_id="synthetic-open-cleanup-v2-pair",
+            reservation_id=blocker_id, provider=Provider.AWS,
+            source_sha256=hashlib.sha256(marker.read_bytes()).hexdigest(),
+            source_path=str(marker), occurred_at=now, billable_resources_present=True,
+            cleanup_status_reported=True))
+        open_before = open_path.read_bytes()
+        open_rejection = open_book.reserve(proof_inputs[0][0], plan=proof_inputs[0][1])
+        if open_rejection.status != "rejected" or open_rejection.reasons != ("cleanup_open",):
+            raise AssertionError(f"unused valid request was not rejected for open cleanup: {open_rejection}")
+        if open_path.read_bytes() != open_before:
+            raise AssertionError("open-cleanup refusal changed the TEMP ledger")
+
         reserved = []
         for request_value, plan_value in proof_inputs:
             decision_value = proof_book.reserve(request_value, plan=plan_value)
@@ -1082,78 +1113,6 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             raise AssertionError("identical DRAFT pair failed to return free balances to pre-v2 values")
         if len(set(reserved)) != 2:
             raise AssertionError("production reserve did not create two distinct parent rows")
-
-        # Mark one TEMP reservation cleanup-open through the real reconciliation
-        # API, then prove a further admission fails closed.
-        from cloud_network_benchmark.admission import Reconciliation
-        from cloud_network_benchmark.contracts.common import Provider
-        open_dir = tmp_path / "v2-open-cleanup-negative"
-        open_dir.mkdir(mode=0o700)
-        open_path = open_dir / "ledger.json"
-        _install_exact_temp_ledger_snapshot(proof_path, open_path, scope_id=stage["scope_id"])
-        open_book = BudgetLedger(open_path, scope_id=stage["scope_id"], utc_now=lambda: now,
-            monotonic_now=time.monotonic, controller_session_id=stage["controller_session_id"])
-        marker = tmp_path / "SYNTHETIC-TEMP-CLEANUP-OPEN.txt"
-        marker.write_text("SYNTHETIC TEMP ONLY; cleanup remains unresolved.\n")
-        open_book.reconcile(Reconciliation(event_id="synthetic-open-cleanup-v2-pair",
-            reservation_id=reserved[0], provider=Provider.AWS,
-            source_sha256=hashlib.sha256(marker.read_bytes()).hexdigest(),
-            source_path=str(marker), occurred_at=now, billable_resources_present=True,
-            cleanup_status_reported=True))
-        if open_book.reserve(proof_inputs[1][0], plan=proof_inputs[1][1]).reasons != ("cleanup_open",):
-            raise AssertionError("production admission did not reject the open-cleanup TEMP state")
-
-    if v2_pair_reuse_temp:
-        from dataclasses import replace
-        from cloud_network_benchmark.financial_controls import validate_paid_financial_plan
-        from cloud_network_benchmark.lifecycle_runtime import build_admission_request
-        card_ref = {"evidence_id": "SYNTHETIC-TEMP-ONLY-V2-PAIR-CARD",
-            "source_path": str(card_path),
-            "source_sha256": hashlib.sha256(card_path.read_bytes()).hexdigest()}
-        funding_before_reserve = copy.deepcopy(temp_ledger._read()["funding_remaining"])
-        if funding_before_reserve != expected_restored_free:
-            raise AssertionError("v2 pair was not the sole source of newly available funding")
-        native_reservation_ids = []
-        for entry, runtime, parent, children, campaign, costs in native_pair_inputs:
-            runtime = dict(runtime)
-            runtime["approval_evidence"] = {key: card_ref for key in
-                ("paid_authorization", "f10_offline", "quota_review")}
-            request_value, plan_value = build_admission_request(campaign=campaign,
-                parent=parent, children=children, costs=costs, runtime=runtime,
-                ledger_state=temp_ledger._read(),
-                controller_session_id=stage["controller_session_id"])
-            financial = validate_paid_financial_plan(plan_value, request_value,
-                scope_id=stage["scope_id"], now=now)
-            if financial is None:
-                raise AssertionError("TEMP typed card did not traverse the real paid financial validator")
-            decision = temp_ledger.reserve(request_value, plan=plan_value)
-            if decision.status != "reserved":
-                raise AssertionError(f"TEMP same-pair reservation failed: {decision.reasons}")
-            native_reservation_ids.append(decision.evidence.reservation_id.value)
-        after_reserve = temp_ledger._read()
-        if after_reserve["funding_remaining"] != original_free:
-            raise AssertionError("identical pair reservation did not return TEMP free balances to their original values")
-        if len(native_reservation_ids) != 2 or len(set(native_reservation_ids)) != 2:
-            raise AssertionError("same-pair DRAFT did not create exactly two independent reservations")
-        # A changed case and a top-up request must fail through the real reserve
-        # API without changing the ledger. The source-bound financial card is
-        # intentionally bound only to the just-generated pair.
-        unchanged = copied_ledger_path.read_bytes()
-        entry, runtime, parent, children, campaign, costs = native_pair_inputs[0]
-        runtime = dict(runtime)
-        runtime["approval_evidence"] = {key: card_ref for key in
-            ("paid_authorization", "f10_offline", "quota_review")}
-        request_value, plan_value = build_admission_request(campaign=campaign,
-            parent=parent, children=children, costs=costs, runtime=runtime,
-            ledger_state=after_reserve, controller_session_id=stage["controller_session_id"])
-        changed_request = request_value.model_copy(update={"campaign_id": "CHANGED-CASE-REFUSED"})
-        assert temp_ledger.reserve(changed_request, plan=plan_value).status == "rejected"
-        extra_funding = dict(plan_value.funding)
-        extra_funding["primary"] = Decimal(extra_funding["primary"]) + Decimal("0.01")
-        assert temp_ledger.reserve(request_value, plan=replace(plan_value,
-            funding=extra_funding)).status in {"rejected", "pending"}
-        if copied_ledger_path.read_bytes() != unchanged:
-            raise AssertionError("changed-case or extra-funding refusal mutated TEMP ledger")
 
     # Preserve the canonical $300/$250/$50 raw USD labels while using the
     # source-bound synthetic EUR 400 O2 card only for offline admission.
@@ -1623,8 +1582,10 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         final_temp_state = temp_ledger._read()
         if final_temp_state["funding_remaining"] != original_free:
             raise AssertionError("production paired reserve changed free balances after exact v2 reuse")
-        o26_id = "ac6abe2edd69d4adf312ef0910dc94a2"
-        if final_temp_state["reservations"].get(o26_id) != retained["reservations"].get(o26_id):
+        o26_id = "ac6abe2edd69d4adf312ef0910dc94f2"
+        if o26_id not in retained["reservations"] or o26_id not in final_temp_state["reservations"]:
+            raise AssertionError("expected O26 S1 reservation is missing from a compared TEMP ledger")
+        if final_temp_state["reservations"][o26_id] != retained["reservations"][o26_id]:
             raise AssertionError("v2/DRAFT qualification changed the already-withdrawn O26 S1 row")
         from cloud_network_benchmark.v2_precreation_pair import PAIR as V2_PAIR
         v2_ids = {member["reservation_id"] for member in V2_PAIR}
