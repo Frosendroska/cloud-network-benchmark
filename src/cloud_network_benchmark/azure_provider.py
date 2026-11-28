@@ -2145,7 +2145,7 @@ def _cleanup_shared_network_watcher(deployment: ProviderDeploymentInput, options
             expected_missing_resource_id=watcher_id,
             expected_missing_resource_url=leaf_url)
         actions.append(_safe_cleanup_action(options, absence))
-        if not _is_exact_resource_404(absence, watcher_id):
+        if not _is_exact_watcher_resource_404(absence, watcher_id):
             cohort.record_outcome(claim_id, action="leaf_delete", identity=watcher_id,
                 outcome="unknown", evidence_sha256=hashlib.sha256(canonical(_safe_cleanup_action(options, absence))).hexdigest(),
                 now_monotonic=clock(),
@@ -3085,7 +3085,12 @@ def _recover_shared_watcher_group_only_impl(deployment: ProviderDeploymentInput,
             and outcomes[0].get("outcome") == "succeeded"
             and outcomes[0].get("identity", "").lower() == spec["watcher_id"].lower()
             and outcomes[0].get("typed_404_identity", "").lower() == spec["watcher_id"].lower())
-        if not (initial_leaf or continued_leaf):
+        unknown_leaf = (isinstance(claim, dict) and claim.get("state") == "unknown"
+            and isinstance(outcomes, list) and len(outcomes) == 1
+            and outcomes[0].get("action") == "leaf_delete"
+            and outcomes[0].get("outcome") == "unknown"
+            and outcomes[0].get("identity", "").lower() == spec["watcher_id"].lower())
+        if not (initial_leaf or continued_leaf or unknown_leaf):
             raise ValueError("Azure group-only recovery has an unknown auxiliary cohort claim")
     outcomes = saved_cohort.get("outcomes")
     initial_leaf = isinstance(claim, dict) and claim.get("state") == "claimed" and outcomes == []
@@ -3095,7 +3100,12 @@ def _recover_shared_watcher_group_only_impl(deployment: ProviderDeploymentInput,
         and outcomes[0].get("outcome") == "succeeded"
         and outcomes[0].get("identity", "").lower() == spec["watcher_id"].lower()
         and outcomes[0].get("typed_404_identity", "").lower() == spec["watcher_id"].lower())
-    if (not isinstance(claim, dict) or not (initial_leaf or continued_leaf)
+    unknown_leaf = (isinstance(claim, dict) and claim.get("state") == "unknown"
+        and isinstance(outcomes, list) and len(outcomes) == 1
+        and outcomes[0].get("action") == "leaf_delete"
+        and outcomes[0].get("outcome") == "unknown"
+        and outcomes[0].get("identity", "").lower() == spec["watcher_id"].lower())
+    if (not isinstance(claim, dict) or not (initial_leaf or continued_leaf or unknown_leaf)
             or not isinstance(saved_cohort.get("bounded_recovery_deadline_monotonic"), (int, float))):
         raise ValueError("Azure group-only recovery requires the unchanged original leaf claim and cap")
     watcher_id, group_id = spec["watcher_id"].lower(), spec["resource_group_id"].lower()
@@ -3151,8 +3161,8 @@ def _recover_shared_watcher_group_only_impl(deployment: ProviderDeploymentInput,
         raise ValueError("Azure auxiliary cohort exceeded its one approved parent-group DELETE")
     if prior_group_receipt is None:
         leaf = _saved_watcher_leaf_receipt(state, options, spec,
-            persisted_result_binding=continued_leaf)
-        if continued_leaf and outcomes[0].get("evidence_sha256") != leaf["absence_evidence_sha256"]:
+            persisted_result_binding=continued_leaf or unknown_leaf)
+        if (continued_leaf or unknown_leaf) and outcomes[0].get("evidence_sha256") != leaf["absence_evidence_sha256"]:
             raise ValueError("saved Azure cohort leaf outcome differs from its exact ETag/404 action receipt")
         expected_owners = {owner_key(owner) for owner in spec["owners"]}
         owner_states = saved_cohort.get("owners")
@@ -3223,7 +3233,7 @@ def _recover_shared_watcher_group_only_impl(deployment: ProviderDeploymentInput,
             raise ValueError("saved Azure group-only action journal is unavailable")
         source_state = json.loads(source_journal.read_text(encoding="utf-8"))
         source_leaf = _saved_watcher_leaf_receipt(source_state, source_options, spec,
-            persisted_result_binding=continued_leaf)
+            persisted_result_binding=continued_leaf or unknown_leaf)
         leaf_time = datetime.fromisoformat(source_leaf["finished_at_utc"])
         card_start = datetime.fromisoformat(card["not_before_utc"].replace("Z", "+00:00")).astimezone(UTC)
         card_end = datetime.fromisoformat(card["not_after_utc"].replace("Z", "+00:00")).astimezone(UTC)

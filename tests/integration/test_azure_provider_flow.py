@@ -1619,7 +1619,10 @@ def test_public_destroy_cleans_authorized_shared_watcher_cohort(
                 self.watcher_deleted = True
                 return self._result(request)
             elif action == "azure_auxiliary_watcher_absence":
-                error = {"error": {"code": "ResourceNotFound", "target": watcher_id}}
+                error = {"error": {"code": "ResourceNotFound", "message":
+                    "The Resource 'microsoft.network/networkWatchers/networkwatcher_swedencentral' "
+                    "under resource group 'networkwatcherrg' was not found. For more details please go to "
+                    "https://aka.ms/ARMResourceNotFoundFix"}}
                 return self._result(request, outcome=CommandOutcome.FAILED,
                     stderr="ERROR: Not Found(" + json.dumps(error) + ")")
             elif action == "azure_auxiliary_group_exact_readback":
@@ -2948,8 +2951,10 @@ def _group_only_recovery_fixture(repository_root, tmp_path, now):
         saved_row("azure_auxiliary_watcher_absence",
             prefix + ["--method", "GET", "--url", watcher_id + "?api-version=2023-09-01",
                 "--output", "json"], outcome=CommandOutcome.FAILED,
-            stderr="ERROR: Not Found(" + json.dumps({"error": {"code": "NotFound",
-                "message": f"Resource {watcher_id.lower()} not found.", "details": []}}) + ")",
+            stderr="ERROR: Not Found(" + json.dumps({"error": {"code": "ResourceNotFound",
+                "message": "The Resource 'microsoft.network/networkWatchers/networkwatcher_swedencentral' "
+                    "under resource group 'networkwatcherrg' was not found. For more details please go to "
+                    "https://aka.ms/ARMResourceNotFoundFix"}}) + ")",
             seconds=2, redactions=["fixture-private-token"]),
     ]
     state = {"run_id": d.run_id, "deployment_id": d.deployment_id,
@@ -2995,6 +3000,25 @@ def test_group_claimed_continuation_rejects_leaf_outcome_not_bound_to_saved_etag
     after = cohort.snapshot()
     assert after["claim"]["state"] == "group_claimed"
     assert after["outcomes"][0]["evidence_sha256"] == hashlib.sha256(b"wrong leaf evidence").hexdigest()
+    assert after.get("group_only_recovery_intent") is None
+
+
+def test_unknown_leaf_continuation_rejects_outcome_not_bound_to_saved_etag_receipt(
+        repository_root, tmp_path, monkeypatch):
+    now = datetime(2026, 11, 25, 12, 1, tzinfo=timezone.utc)
+    d, o, spec, cohort, _journal, _group_id, watcher_id, _owner = _group_only_recovery_fixture(
+        repository_root, tmp_path, now)
+    claim = cohort.snapshot()["claim"]
+    cohort.record_outcome(claim["claim_id"], action="leaf_delete", identity=watcher_id,
+        outcome="unknown", evidence_sha256=hashlib.sha256(b"wrong saved result").hexdigest(),
+        now_monotonic=41.0, bounded_recovery_deadline_monotonic=50.0)
+    _stub_group_only_recovery_cap(monkeypatch, d, lambda: 100.0, lambda: now)
+    with pytest.raises(ValueError, match="outcome differs from its exact ETag/404"):
+        azure_provider.recover_shared_watcher_group_only(d, o, object(), o.attempt_root,
+            clock=lambda: 100.0, utc_now=lambda: now)
+    after = cohort.snapshot()
+    assert after["claim"]["state"] == "unknown"
+    assert after["outcomes"][0]["evidence_sha256"] == hashlib.sha256(b"wrong saved result").hexdigest()
     assert after.get("group_only_recovery_intent") is None
 
 
@@ -3052,11 +3076,12 @@ def test_group_only_rejects_disagreeing_expired_owner_cap_clocks(repository_root
     assert cohort.snapshot().get("group_only_recovery_intent") is None
 
 
-@pytest.mark.parametrize("continued", [False, True], ids=["original-claimed", "group-claimed-leaf-receipt"])
+@pytest.mark.parametrize("leaf_state", ["claimed", "group_claimed", "unknown"],
+    ids=["original-claimed", "group-claimed-leaf-receipt", "terminal-unknown-exact-saved-404"])
 @pytest.mark.parametrize("stale_leaf_inventory", [False, True], ids=["fresh-list", "stale-list-once"])
 @pytest.mark.parametrize("expired_owner_caps", [False, True], ids=["owner-cap-live", "owner-cap-expired"])
 def test_group_only_recovery_uses_existing_cleanup_hook_and_source_receipt(
-        repository_root, tmp_path, monkeypatch, continued, stale_leaf_inventory, expired_owner_caps):
+        repository_root, tmp_path, monkeypatch, leaf_state, stale_leaf_inventory, expired_owner_caps):
     from types import SimpleNamespace
     from cloud_network_benchmark.azure_auxiliary_cleanup import canonical
     from cloud_network_benchmark.lifecycle_cleanup import (cleanup_saved_provider,
@@ -3069,16 +3094,20 @@ def test_group_only_recovery_uses_existing_cleanup_hook_and_source_receipt(
     d, o, spec, cohort, journal, group_id, watcher_id, owner = _group_only_recovery_fixture(
         repository_root, tmp_path, now - timedelta(minutes=2))
     saved_state = json.loads(journal.read_text())
+    continued = leaf_state == "group_claimed"
+    unknown_leaf = leaf_state == "unknown"
     saved_leaf = azure_provider._saved_watcher_leaf_receipt(saved_state, o, spec,
-        persisted_result_binding=continued)
+        persisted_result_binding=continued or unknown_leaf)
     claim = cohort.snapshot()["claim"]
-    if continued:
+    if continued or unknown_leaf:
         cohort.record_outcome(claim["claim_id"], action="leaf_delete", identity=watcher_id,
-            outcome="succeeded", evidence_sha256=saved_leaf["absence_evidence_sha256"],
-            now_monotonic=41.0, typed_404_identity=watcher_id,
+            outcome="unknown" if unknown_leaf else "succeeded",
+            evidence_sha256=saved_leaf["absence_evidence_sha256"], now_monotonic=41.0,
+            typed_404_identity=None if unknown_leaf else watcher_id,
             bounded_recovery_deadline_monotonic=50.0)
-        assert cohort.claim_group(claim["claim_id"], now_monotonic=42.0,
-            bounded_recovery_deadline_monotonic=50.0)
+        if continued:
+            assert cohort.claim_group(claim["claim_id"], now_monotonic=42.0,
+                bounded_recovery_deadline_monotonic=50.0)
     clock_value = [100.0]
     def clock(): return clock_value[0]
     def utc_now(): return now + timedelta(seconds=clock_value[0]-100.0)
@@ -3141,6 +3170,10 @@ def test_group_only_recovery_uses_existing_cleanup_hook_and_source_receipt(
     if continued:
         assert after["claim"]["state"] == "group_claimed" and len(after["outcomes"]) == 1
         assert after["outcomes"][0]["action"] == "leaf_delete"
+        assert after["outcomes"][0]["evidence_sha256"] == saved_leaf["absence_evidence_sha256"]
+    elif unknown_leaf:
+        assert after["claim"]["state"] == "unknown" and len(after["outcomes"]) == 1
+        assert after["outcomes"][0]["outcome"] == "unknown"
         assert after["outcomes"][0]["evidence_sha256"] == saved_leaf["absence_evidence_sha256"]
     else:
         assert after["claim"]["state"] == "claimed" and after["outcomes"] == []
@@ -3283,7 +3316,9 @@ def test_group_only_rejects_leaf_delete_outside_card_even_if_absence_is_inside(r
             monotonic_now=lambda: 100.0)
 
 
-def test_group_only_peer_replays_source_receipt_without_second_delete(repository_root, tmp_path, monkeypatch):
+@pytest.mark.parametrize("unknown_leaf", [False, True], ids=["claimed-leaf", "terminal-unknown-leaf"])
+def test_group_only_peer_replays_source_receipt_without_second_delete(repository_root, tmp_path, monkeypatch,
+        unknown_leaf):
     from types import SimpleNamespace
     from cloud_network_benchmark.azure_auxiliary_cleanup import AuxiliaryCleanupCohort
     from cloud_network_benchmark.lifecycle_cleanup import cleanup_saved_provider, save_cleanup_settings
@@ -3371,6 +3406,16 @@ def test_group_only_peer_replays_source_receipt_without_second_delete(repository
     claim = cohort.claim_leaf(now_monotonic=40.0, bounded_recovery_deadline_monotonic=50.0)
     old_snapshot = cohort.snapshot()
     assert claim and old_snapshot["claim"]["state"] == "claimed"
+    saved_unknown_leaf = None
+    if unknown_leaf:
+        source_d, source_options, source_journal, _source_saved = ds[0]
+        source_state = json.loads(source_journal.read_text())
+        saved_unknown_leaf = azure_provider._saved_watcher_leaf_receipt(
+            source_state, source_options, spec, persisted_result_binding=True)
+        cohort.record_outcome(claim, action="leaf_delete", identity=watcher_id, outcome="unknown",
+            evidence_sha256=saved_unknown_leaf["absence_evidence_sha256"], now_monotonic=41.0,
+            bounded_recovery_deadline_monotonic=50.0)
+        old_snapshot = cohort.snapshot()
 
     group_exists = [True]
     descendant_reads = [0]
@@ -3427,7 +3472,13 @@ def test_group_only_peer_replays_source_receipt_without_second_delete(repository
     assert after["claim"] == old_snapshot["claim"]
     assert after["owners"] == old_snapshot["owners"]
     assert after["bounded_recovery_deadline_monotonic"] == 50.0
-    assert after["outcomes"] == []
+    if unknown_leaf:
+        assert after["claim"]["state"] == "unknown"
+        assert after["outcomes"] == old_snapshot["outcomes"]
+        assert after["outcomes"][0]["outcome"] == "unknown"
+        assert after["outcomes"][0]["evidence_sha256"] == saved_unknown_leaf["absence_evidence_sha256"]
+    else:
+        assert after["outcomes"] == []
     assert [d.reservation.value.reserved_cost_usd.value for d, _o, _j, _s in ds] == retained_amounts
 
 

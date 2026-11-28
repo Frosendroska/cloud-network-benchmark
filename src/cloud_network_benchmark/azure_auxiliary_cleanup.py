@@ -362,8 +362,14 @@ class AuxiliaryCleanupCohort:
                 and outcomes[0].get("identity", "").lower() == self.spec["watcher_id"].lower()
                 and outcomes[0].get("typed_404_identity", "").lower() == self.spec["watcher_id"].lower()
                 and outcomes[0].get("evidence_sha256") == receipt["leaf_receipt_sha256"])
+            unknown_leaf = (isinstance(claim, dict) and claim.get("state") == "unknown"
+                and isinstance(outcomes, list) and len(outcomes) == 1
+                and outcomes[0].get("action") == "leaf_delete"
+                and outcomes[0].get("outcome") == "unknown"
+                and outcomes[0].get("identity", "").lower() == self.spec["watcher_id"].lower()
+                and outcomes[0].get("evidence_sha256") == receipt["leaf_receipt_sha256"])
             if (not isinstance(claim, dict) or claim.get("claim_id") != receipt["claim_id"]
-                    or not (untouched or continued)):
+                    or not (untouched or continued or unknown_leaf)):
                 raise ValueError("Azure auxiliary group-only receipt does not match the saved leaf claim")
             intent = state.get("group_only_recovery_intent")
             if (not isinstance(intent, dict) or intent.get("group_delete_action_id") != receipt["group_delete_action_id"]
@@ -411,8 +417,14 @@ class AuxiliaryCleanupCohort:
                 and outcomes[0].get("identity", "").lower() == self.spec["watcher_id"].lower()
                 and outcomes[0].get("typed_404_identity", "").lower() == self.spec["watcher_id"].lower()
                 and outcomes[0].get("evidence_sha256") == intent["leaf_receipt_sha256"])
+            unknown_leaf = (isinstance(claim, dict) and claim.get("state") == "unknown"
+                and isinstance(outcomes, list) and len(outcomes) == 1
+                and outcomes[0].get("action") == "leaf_delete"
+                and outcomes[0].get("outcome") == "unknown"
+                and outcomes[0].get("identity", "").lower() == self.spec["watcher_id"].lower()
+                and outcomes[0].get("evidence_sha256") == intent["leaf_receipt_sha256"])
             if (not isinstance(claim, dict) or claim.get("claim_id") != intent["claim_id"]
-                    or not (untouched or continued)):
+                    or not (untouched or continued or unknown_leaf)):
                 raise ValueError("Azure auxiliary group-only intent does not match the saved leaf claim")
             prior = state.get("group_only_recovery_intent")
             if prior is not None:

@@ -161,6 +161,63 @@ def _prepare_failure_projection(run_id: str, provider: str, outcome: Any) -> dic
         "commands": commands, "commands_truncated": len(command_rows) > 32}
 
 
+def _measurement_failure_projection(run_id: str, provider: str, outcome: Any) -> dict[str, Any] | None:
+    """Project bounded failed-measurement evidence without changing its outcome."""
+    if (getattr(outcome, "stage", None) != "measure"
+            or getattr(outcome, "succeeded", None) is not False):
+        return None
+    evidence = getattr(outcome, "evidence", None)
+    raw_failure = evidence.get("failure") if isinstance(evidence, dict) else getattr(evidence, "failure", None)
+    actions = getattr(evidence, "actions", ()) or ()
+    raw_outcome = getattr(evidence, "outcome", None)
+    source_bytes = getattr(evidence, "outcome_source_bytes", None)
+    failure_rows = []
+    if raw_outcome is not None:
+        rows = getattr(raw_outcome, "failures", ()) or ()
+        for row in rows[:8]:
+            if hasattr(row, "model_dump"):
+                row = row.model_dump(mode="json")
+            if isinstance(row, dict):
+                failure_rows.append({
+                    "category": _bounded_diagnostic(row.get("category"), 80),
+                    "message": _bounded_diagnostic(row.get("message"), 240),
+                    "action_id": _bounded_diagnostic(row.get("action_id"), 120),
+                    "occurred_at": _bounded_diagnostic(row.get("occurred_at"), 48),
+                })
+    command_rows = []
+    for index, action in enumerate(actions):
+        result = getattr(action, "result", {}) or {}
+        if hasattr(result, "model_dump"):
+            result = result.model_dump(mode="json")
+        if not isinstance(result, dict):
+            result = {}
+        diagnostic = result.get("stderr") or result.get("stdout") or result.get("diagnostic") or result.get("error")
+        command_rows.append((result.get("outcome") not in (None, "succeeded"), index, {
+            "action_id": _bounded_diagnostic(getattr(action, "action_id", None), 120),
+            "action_type": _bounded_diagnostic(getattr(action, "action_type", None), 40),
+            "role": _bounded_diagnostic(getattr(action, "role", None), 40),
+            "outcome": _bounded_diagnostic(result.get("outcome"), 40),
+            "exit_code": result.get("exit_code") if type(result.get("exit_code")) is int else None,
+            "started_at": _bounded_diagnostic(result.get("started_at"), 48),
+            "finished_at": _bounded_diagnostic(result.get("finished_at"), 48),
+            "duration_seconds": (result.get("duration_seconds")
+                if type(result.get("duration_seconds")) in (int, float) else None),
+            **_safe_diagnostic_payload(diagnostic),
+        }))
+    command_rows.sort(key=lambda row: (not row[0], row[1]))
+    projected = {"run_id": run_id, "provider": provider, "stage": "measure",
+        "failure": _safe_diagnostic_payload(raw_failure),
+        "outcome": _bounded_diagnostic(getattr(raw_outcome, "outcome", None), 40),
+        "guest_failures": failure_rows, "guest_failures_truncated": len(
+            getattr(raw_outcome, "failures", ()) or ()) > 8,
+        "commands": [row[2] for row in command_rows[:32]],
+        "commands_truncated": len(command_rows) > 32}
+    if isinstance(source_bytes, bytes):
+        projected["outcome_source"] = {"source_bytes": len(source_bytes),
+            "source_sha256": hashlib.sha256(source_bytes).hexdigest()}
+    return projected
+
+
 def _verified_replay_entry(*, capsule_path: Path, capsule_sha256: str,
                            observer: dict[str, Any], repository_root: Path) -> tuple[str, Path]:
     """Bind replay export reuse to this runtime's registered archive-pending entry."""
@@ -483,6 +540,9 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                         "prepare_failure_evidence": _prepare_failure_projection(
                             children[provider].run_id, provider, item.values.get("prepare"))
                             if provider in children else None,
+                        "measurement_failure_evidence": _measurement_failure_projection(
+                            children[provider].run_id, provider, item.values.get("measure"))
+                            if provider in children else None,
                         "archive_status": _archive_status_projection(item),
                         "secondary_failures": item.secondary_failures,
                         "validation_status": (validations[provider][0].validation_status.model_dump(mode="json")
@@ -627,6 +687,8 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                     "primary_failure":value.primary_failure,"secondary_failures":value.secondary_failures,
                     "prepare_failure_evidence":_prepare_failure_projection(
                         children[key].run_id,key,value.values.get("prepare")) if key in children else None,
+                    "measurement_failure_evidence":_measurement_failure_projection(
+                        children[key].run_id,key,value.values.get("measure")) if key in children else None,
                     "archive_status":_archive_status_projection(value)}
                     for key,value in lifecycle.provider_results.items()})
         print(json.dumps(error_report,sort_keys=True),file=sys.stderr)
