@@ -1299,6 +1299,8 @@ def _command(runner: CommandRunner, options: AzureRuntimeOptions, root: Path, ar
         and not any(flag in argv for flag in ("--body", "--headers", "--query", "--resource"))
         and (_is_exact_watcher_resource_404(result, expected_missing_resource_id)
             if action in {"azure_auxiliary_watcher_absence", "azure_auxiliary_group_only_leaf_absence"}
+            else _is_exact_owned_role_definition_absence(result, expected_missing_resource_id)
+            if action == "azure_owned_expiry_role_definition_absence"
             else _is_exact_resource_404(result, expected_missing_resource_id)))
     watcher_child_collections = {
         "azure_auxiliary_group_only_flowLogs_inventory": "flowLogs",
@@ -1489,7 +1491,7 @@ def _delete_owned_expiry_roles_before_terraform(runner: CommandRunner, options: 
             "azure_owned_expiry_role_definition_absence", clock,
             expected_missing_resource_id=definition_id, expected_missing_resource_url=scoped_role_url)
         actions.append(_safe_cleanup_action(options, absence))
-        if absence.outcome != "failed" or not _is_exact_resource_404(absence, definition_id):
+        if absence.outcome != "failed" or not _is_exact_owned_role_definition_absence(absence, definition_id):
             raise RuntimeError("missing role definition inventory lacks exact typed absence proof")
     if assignments:
         deleted = _command(runner, options, root,
@@ -1526,7 +1528,7 @@ def _delete_owned_expiry_roles_before_terraform(runner: CommandRunner, options: 
                     expected_missing_resource_id=definition_id, expected_missing_resource_url=read_url)
                 actions.append(_safe_cleanup_action(options, readback))
                 if readback.outcome == "failed":
-                    if not _is_exact_resource_404(readback, definition_id):
+                    if not _is_exact_owned_role_definition_absence(readback, definition_id):
                         raise RuntimeError("expiry role absence read returned an unbound or unknown 404")
                     continue
                 try:
@@ -2449,6 +2451,42 @@ def _is_exact_resource_404(result: CommandResult, resource_id: str) -> bool:
         f"Resource not found for exact {resource_id}".casefold(),
         f"Resource {resource_id} not found.".casefold(),
     })
+
+
+def _is_exact_owned_role_definition_absence(result: CommandResult, resource_id: str) -> bool:
+    """Accept the exact Azure role-definition 404 emitted by the scoped GET."""
+    if _is_exact_resource_404(result, resource_id):
+        return True
+    match = re.fullmatch(
+        r"/subscriptions/[^/]+/providers/Microsoft\.Authorization/roleDefinitions/"
+        r"(?P<guid>[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+        resource_id, flags=re.IGNORECASE)
+    if (match is None or result.outcome != "failed" or result.exit_code != 1
+            or result.stdout.strip() or not result.stderr.strip()):
+        return False
+    text = result.stderr.strip()
+    wrapped = re.fullmatch(r"ERROR: Not Found\((\{.*\})\)", text, flags=re.DOTALL)
+    if wrapped is None:
+        return False
+
+    def unique_object(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate error field")
+            value[key] = item
+        return value
+
+    try:
+        payload = json.loads(wrapped.group(1), object_pairs_hook=unique_object)
+    except (json.JSONDecodeError, ValueError):
+        return False
+    guid = match.group("guid")
+    expected_message = f"The specified role definition with ID '{guid}' does not exist."
+    return (isinstance(payload, dict) and set(payload) == {"error"}
+        and isinstance(payload["error"], dict) and set(payload["error"]) == {"code", "message"}
+        and payload["error"].get("code") == "RoleDefinitionDoesNotExist"
+        and payload["error"].get("message") == expected_message)
 
 
 def _is_exact_watcher_resource_404(result: CommandResult, watcher_id: str) -> bool:

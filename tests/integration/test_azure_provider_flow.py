@@ -987,7 +987,7 @@ class ProfileCleanupRunner(CleanupRunner):
                  advance_clock_on_action=None,corrupt_timer_on_final=False,residual_attempt_group=False,
                  residual_role=None,role_pages=False,capture_timing=False,missing_group_error=None,
                  expiry_role_override=None,vm_present=False,expiry_assignment_stale_reads=0,
-                 scoped_role_stale_reads=0,**kwargs):
+                 scoped_role_stale_reads=0,role_definition_absence="resource_not_found",**kwargs):
         super().__init__(*args,**kwargs); self.fail_first_absence=fail_first_absence; self.failed_absence=False
         self.advance_clock_on_expiry=advance_clock_on_expiry
         self.advance_clock_on_action=advance_clock_on_action
@@ -1004,6 +1004,7 @@ class ProfileCleanupRunner(CleanupRunner):
         self.vm_present=vm_present
         self.expiry_assignment_stale_reads=expiry_assignment_stale_reads
         self.scoped_role_stale_reads=scoped_role_stale_reads
+        self.role_definition_absence=role_definition_absence
         self.predelete_assignment_present=True
         self.predelete_definition_present=True
     def run(self, request):
@@ -1084,6 +1085,14 @@ class ProfileCleanupRunner(CleanupRunner):
                 return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
                     started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=1,
                     stdout="",stderr='{"error":{"code":"ResourceNotFound"}}')
+            if self.role_definition_absence == "role_definition_does_not_exist":
+                guid=self.role_id.rsplit("/",1)[-1]
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
+                    started_at=self.now,finished_at=self.now,duration_seconds=0,exit_code=1,
+                    stdout="",stderr="ERROR: Not Found("+json.dumps({"error":{
+                        "code":"RoleDefinitionDoesNotExist",
+                        "message":f"The specified role definition with ID '{guid}' does not exist."}},
+                        separators=(",",":"))+")\n")
             if url.startswith("https://management.azure.com"+self.group_id+"/") and self.scoped_role_stale_reads>0:
                 self.scoped_role_stale_reads-=1
                 payload={"id":self.role_id,"properties":{"roleName":_slug(self.d)+"-deallocate-only",
@@ -1222,6 +1231,80 @@ def test_profile_cleanup_removes_exact_expiry_roles_after_pair_absence_then_refr
     assert "azure_owned_expiry_role_definition_absence" in actions
     assert not any("state" in " ".join(request.argv).lower() and "rm" in request.argv
         for request in runner.requests)
+
+
+def test_exact_role_definition_does_not_exist_error_is_bound_to_registered_guid(repository_root,tmp_path):
+    from cloud_network_benchmark.contracts.execution import CommandOutcome, CommandResult
+
+    role_id=("/subscriptions/00000000-0000-0000-0000-000000000001/providers/"
+        "Microsoft.Authorization/roleDefinitions/7d7197af-7a3e-95d9-3876-c0d305ce7595")
+    guid=role_id.rsplit("/",1)[-1]
+    def result(code="RoleDefinitionDoesNotExist", message=None, *, stdout="", stderr_suffix=""):
+        body={"error":{"code":code,"message":message or
+            f"The specified role definition with ID '{guid}' does not exist."}}
+        return CommandResult(action_id="azure-test",outcome=CommandOutcome.FAILED,
+            started_at=datetime(2026,11,28,tzinfo=timezone.utc),
+            finished_at=datetime(2026,11,28,tzinfo=timezone.utc),duration_seconds=0,
+            exit_code=1,stdout=stdout,stderr="ERROR: Not Found("+
+                json.dumps(body,separators=(",",":"))+")\n"+stderr_suffix)
+    assert azure_provider._is_exact_owned_role_definition_absence(result(),role_id)
+    old_shape=result(code="ResourceNotFound",message=f"Resource {role_id} not found.")
+    assert azure_provider._is_exact_owned_role_definition_absence(old_shape,role_id)
+    assert not azure_provider._is_exact_owned_role_definition_absence(
+        result(message="The specified role definition with ID 'foreign' does not exist."),role_id)
+    assert not azure_provider._is_exact_owned_role_definition_absence(
+        result(code="AuthorizationFailed"),role_id)
+    assert not azure_provider._is_exact_owned_role_definition_absence(
+        result(stderr_suffix=" extra"),role_id)
+    assert not azure_provider._is_exact_owned_role_definition_absence(
+        result(stdout="{}"),role_id)
+
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,options,_start=profile_attempt(repository_root,tmp_path,now)
+    class ReadbackRunner:
+        def run(self,request):
+            return result()
+    expected_url="https://management.azure.com"+role_id+"?api-version=2022-04-01"
+    accepted=azure_provider._command(ReadbackRunner(),options,options.attempt_root,
+        ["az","rest","--method","GET","--url",expected_url,"--output","json"],
+        "azure_owned_expiry_role_definition_absence",lambda:1000.0,
+        expected_missing_resource_id=role_id,expected_missing_resource_url=expected_url)
+    assert accepted.outcome==CommandOutcome.FAILED
+    for argv in (
+        ["az","rest","--method","GET","--url",expected_url+"&foreign=1","--output","json"],
+        ["az","rest","--method","DELETE","--url",expected_url,"--output","json"],
+    ):
+        with pytest.raises(RuntimeError):
+            azure_provider._command(ReadbackRunner(),options,options.attempt_root,argv,
+                "azure_owned_expiry_role_definition_absence",lambda:1000.0,
+                expected_missing_resource_id=role_id,expected_missing_resource_url=expected_url)
+
+
+def test_saved_cleanup_accepts_exact_role_definition_missing_error_after_owned_delete(
+        repository_root: Path,tmp_path: Path):
+    from types import SimpleNamespace
+    from cloud_network_benchmark.lifecycle_cleanup import cleanup_saved_provider, save_cleanup_settings
+
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration)
+    runner=ProfileCleanupRunner(d,o,now,role_definition_absence="role_definition_does_not_exist")
+    request=expiry_request(d,o,d.reservation.value.expires_at.value-timedelta(seconds=120))
+    settings_path=save_cleanup_settings(provider="azure",deployment=d,request=request,
+        reservation=d.reservation.value,provider_lead_seconds=120.0,settings=o,
+        private_root=tmp_path/"saved")
+    journal=o.attempt_root/"recovery.json"
+    record=SimpleNamespace(provider="azure",deployment_id=d.deployment_id,
+        cleanup_settings_reference=str(settings_path),journal_reference=str(journal))
+    physical,_saved,_absent=cleanup_saved_provider(record,runner=runner,
+        utc_now=lambda:now+timedelta(seconds=100),monotonic_now=lambda:1100.0)
+    assert physical.cleanup_state=="succeeded" and not physical.launch_blocked, physical.failures
+    actions=[row.action_type for row in runner.requests]
+    assert actions.count("expiry_owned_role_assignment_delete")==1
+    assert actions.count("expiry_owned_role_definition_delete")==1
+    assert actions.count("expiry_destroy")==1
+    assert actions.index("expiry_owned_role_definition_delete")<actions.index("expiry_destroy")
 
 
 @pytest.mark.parametrize("override", ["wrong-principal","wrong-scope","wrong-role","wrong-actions",
