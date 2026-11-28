@@ -168,7 +168,8 @@ def _measurement_failure_projection(run_id: str, provider: str, outcome: Any) ->
         return None
     evidence = getattr(outcome, "evidence", None)
     raw_failure = evidence.get("failure") if isinstance(evidence, dict) else getattr(evidence, "failure", None)
-    actions = getattr(evidence, "actions", ()) or ()
+    actions = (evidence.get("actions", ()) if isinstance(evidence, dict)
+        else getattr(evidence, "actions", ())) or ()
     raw_outcome = getattr(evidence, "outcome", None)
     source_bytes = getattr(evidence, "outcome_source_bytes", None)
     failure_rows = []

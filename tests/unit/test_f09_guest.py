@@ -571,8 +571,15 @@ def test_remote_f04_collector_is_started_and_stopped_by_exact_guest_process_iden
         def run(self, request):
             self.requests.append(request)
             if request.action_id.startswith("f09-diagnostics-start-"):
+                import shlex
                 assert "setsid python3" in request.argv[-1]
                 assert "process_group" in request.argv[-1] and "/proc/sys/kernel/random/boot_id" in request.argv[-1]
+                remote = shlex.split(request.argv[-1])
+                shell_tokens = shlex.split(remote[2])
+                code_index = next(index for index in range(len(shell_tokens) - 2)
+                    if shell_tokens[index:index + 2] == ["python3", "-c"])
+                python_code = shell_tokens[code_index + 2]
+                compile(python_code, "remote-diagnostics-process-record", "exec")
                 return result(request.action_id, json.dumps({"pid": 4321, "process_group": 4321,
                     "boot_id": boot_id, "start_ticks": 7654}))
             if request.action_id.startswith("f09-diagnostics-stop-"):
@@ -606,6 +613,51 @@ def test_remote_f04_collector_is_started_and_stopped_by_exact_guest_process_iden
     assert closure.outcome["state"] == "interrupted" and len(closure.outcome["closed_paths"]) == 3
     assert [item.action_id.split("-")[2] for item in runner.requests if item.action_id.startswith("f09-diagnostics-")] == [
         "mkdir", "helper", "context", "start", "stop", "outcome"]
+
+
+def test_remote_f04_collector_start_failure_retains_bounded_failed_action(tmp_path):
+    import json
+    from cloud_network_benchmark.lifecycle_adapters import start_remote_diagnostics
+    from cloud_network_benchmark.lifecycle_cli import _measurement_failure_projection
+    from cloud_network_benchmark.lifecycle_remote import _measurement_failure_outcome
+    from tests.fixtures.f02r.support import connection, deadline, result
+    from tests.integration.test_diagnostics_collection import seed
+
+    connected = connection(tmp_path)
+    metadata = seed("vm_b")
+    metadata["deployment_id"] = connected.deployment_id
+    context = {"deployment_id": connected.deployment_id, "vm_role": "vm_b", "provider": "aws",
+        "interface": "eth0", "output_root": "/var/lib/cnb/work", "duration_seconds": 60,
+        "metadata_seed": metadata}
+
+    class Runner:
+        def __init__(self): self.requests = []
+        def run(self, request):
+            self.requests.append(request)
+            if request.action_id.startswith("f09-diagnostics-start-"):
+                return result(request.action_id, success=False,
+                    stderr="SyntaxError: collector start failed; AWS_SESSION_TOKEN=synthetic-secret")
+            return result(request.action_id)
+
+    runner = Runner()
+    try:
+        start_remote_diagnostics(connected, context, runner=runner,
+            remote_root=f"/var/lib/cnb/control/{connected.deployment_id}", deadline=deadline(), clock=lambda:100)
+    except RuntimeError as exc:
+        stage = _measurement_failure_outcome(exc)
+    else:
+        raise AssertionError("failed production collector start must remain a failed measurement")
+
+    projection = _measurement_failure_projection("synthetic-run-aws", "aws", stage)
+    serialized = json.dumps(projection)
+    assert len(runner.requests) == 4
+    assert stage.succeeded is False
+    assert projection["commands"][0]["action_id"].startswith("f09-diagnostics-start-")
+    assert projection["commands"][0]["exit_code"] == 1
+    assert "SyntaxError" in projection["commands"][0]["diagnostic"]
+    assert "synthetic-secret" not in serialized
+    assert connected.vm_b.host not in serialized
+    assert "StrictHostKeyChecking" not in serialized
 
 
 def test_vm_b_listener_closure_stops_selected_systemd_units_and_observes_closed_logs(tmp_path):

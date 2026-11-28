@@ -50,6 +50,16 @@ def _latest_common_measurement_start(cap_expires_at: datetime, allowance: Any, p
     return (cap_expires_at.astimezone(timezone.utc) - timedelta(seconds=required))
 
 
+def _measurement_failure_outcome(exc: BaseException) -> Any:
+    """Retain bounded-path adapter actions with the failed handoff outcome."""
+    from .orchestration import ProviderStageOutcome
+    evidence = {"failure": f"{type(exc).__name__}: remote measurement handoff failed ({exc})"}
+    actions = getattr(exc, "remote_actions", ())
+    if actions:
+        evidence["actions"] = actions
+    return ProviderStageOutcome("measure", False, evidence)
+
+
 def _prepared_barrier_entry_id(observation: Any, runtime: Mapping[str, Any]) -> str:
     """Resolve the exact prepared entry identity for a frozen barrier participant."""
     schedule_entry = getattr(observation, "schedule_entry", None)
@@ -572,8 +582,7 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
             return ProviderStageOutcome("measure", item.guest.outcome is not None
                 and item.guest.outcome.outcome == "succeeded", item.guest)
         except Exception as exc:
-            return ProviderStageOutcome("measure", False,
-                {"failure": f"{type(exc).__name__}: remote measurement handoff failed ({exc})"})
+            return _measurement_failure_outcome(exc)
 
     def close(deployment: Any, provision: Any):
         try:

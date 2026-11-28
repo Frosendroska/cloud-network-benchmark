@@ -626,7 +626,7 @@ def start_remote_diagnostics(connection: Any, context: Mapping[str, Any], *, run
                     "import json,os,pathlib,sys; p=int(sys.argv[1]); "
                     "s=pathlib.Path(f'/proc/{p}/stat').read_text(); f=s[s.rfind(')')+2:].split(); "
                     "r={'pid':p,'process_group':os.getpgid(p),'boot_id':pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'start_ticks':int(f[19])}; "
-                    "pathlib.Path(sys.argv[2]).write_text(json.dumps(r,sort_keys=True)+'\\n'); print(json.dumps(r,sort_keys=True)"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps(r,sort_keys=True)+'\\n'); print(json.dumps(r,sort_keys=True))"
                     ) + " \"$pid\" " + shlex.quote(process_path))
             start = _request(f"f09-diagnostics-start-{invocation}", vm,
                 ["sh", "-c", script], min(connection.timeouts.command_seconds, remaining))
@@ -647,7 +647,14 @@ def start_remote_diagnostics(connection: Any, context: Mapping[str, Any], *, run
             return RemoteDiagnosticsProcess(connection.deployment_id, role, invocation,
                 pid, pgid, boot_id, start_ticks, str(root), context_path, outcome_path,
                 context, tuple(actions))
-    except BaseException:
+    except BaseException as exc:
+        # Preserve only the already-scrubbed action records for the measure
+        # boundary; callers can project bounded result diagnostics without
+        # losing the original collector-start failure.
+        try:
+            setattr(exc, "remote_actions", tuple(actions))
+        except (AttributeError, TypeError):
+            pass
         raise
 
 
