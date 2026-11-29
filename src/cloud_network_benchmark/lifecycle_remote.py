@@ -776,13 +776,14 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                     raise ValueError("closed guest archives exceed the configured aggregate archive byte bound")
                 for role in ("vm_a", "vm_b"):
                     guest_dir = f"/tmp/cnb-closed-{deployment.deployment_id}-{role}"
-                    guest_archives.append(create_remote_guest_archive(item.connection, role=role,
+                    guest_archive = create_remote_guest_archive(item.connection, role=role,
                         source_directory=manifest.remote_workspace, archive_directory=guest_dir,
                         expected_inventory=inventory_by_role[role],
                         maximum_part_bytes=max_part, maximum_archive_bytes=max_archive,
                         minimum_free_bytes=int(archive_sink.get("minimum_guest_free_bytes", min_free)),
-                        runner=runner, deadline=item.deadline, clock=clock.monotonic))
-                actions.extend(action for archive in guest_archives for action in archive["actions"])
+                        runner=runner, deadline=item.deadline, clock=clock.monotonic)
+                    guest_archives.append(guest_archive)
+                    actions.extend(guest_archive["actions"])
                 part_counter = 0
                 def fetch_part(role: str, part: dict) -> Path:
                     nonlocal part_counter
@@ -825,6 +826,7 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
             return ProviderStageOutcome("retrieve", item.retrieval.complete
                 and not item.retrieval.failures, item.retrieval)
         except Exception as exc:
+            actions.extend(getattr(exc, "actions", []))
             partial_objects = getattr(exc, "partial_objects", None)
             if isinstance(partial_objects, list):
                 from .retrieval import RetrievalResult

@@ -6,10 +6,12 @@ EOF proof validation and closed archive validators remain in the call path.
 """
 from __future__ import annotations
 
-import json
+import os
 import re
 import shlex
 import shutil
+import subprocess
+import sys
 from pathlib import Path, PurePosixPath
 
 from cloud_network_benchmark.contracts.execution import BOUNDED_COPY_EOF_MARKER, CommandResult
@@ -90,8 +92,6 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
         return self._command_result(request)
 
     def _create_guest_archive(self, request, role: str) -> CommandResult:
-        from cloud_network_benchmark.guest_archive import create_guest_archive
-
         if not request.argv or Path(request.argv[0]).name != "ssh" or request.action_type != "ssh":
             raise ValueError("guest archive execution requires the actual SSH command shape")
         if (len(request.argv) < 2 or (request.argv[-2] != f"{self.connection.vm_a.user}@{self.connection.vm_a.host}"
@@ -123,12 +123,27 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
         if not inventory_path.is_file() or inventory_path.is_symlink():
             raise ValueError("guest archive inventory must be the actual uploaded closed inventory")
         destination = self._mapped_guest_path(role, archive_path)
-        manifest = create_guest_archive(source, destination,
-            maximum_part_bytes=int(option("--maximum-part-bytes")),
-            maximum_archive_bytes=int(option("--maximum-archive-bytes")),
-            minimum_free_bytes=int(option("--minimum-free-bytes")),
-            expected_inventory=json.loads(inventory_path.read_text(encoding="utf-8")))
-        return self._command_result(request, stdout=json.dumps(manifest, sort_keys=True))
+        helper_root = self._archive_paths()[1][role]
+        staged_package = helper_root / "cloud_network_benchmark"
+        for name in ("closed_archive.py", "guest_archive.py"):
+            staged = staged_package / name
+            if staged.is_symlink() or not staged.is_file():
+                raise ValueError("guest archive execution requires the actual staged helper modules")
+        guest_argv = [sys.executable, "-S", "-m", "cloud_network_benchmark.guest_archive",
+            "--source", str(source), "--destination", str(destination),
+            "--maximum-part-bytes", option("--maximum-part-bytes"),
+            "--maximum-archive-bytes", option("--maximum-archive-bytes"),
+            "--minimum-free-bytes", option("--minimum-free-bytes"),
+            "--inventory", str(inventory_path)]
+        completed = subprocess.run(guest_argv, cwd=helper_root.parent,
+            env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(helper_root)},
+            capture_output=True, text=True, timeout=request.timeout_seconds, check=False)
+        now = self._now()
+        return CommandResult(action_id=request.action_id,
+            outcome="succeeded" if completed.returncode == 0 else "failed",
+            started_at=now, finished_at=now, duration_seconds=0,
+            exit_code=completed.returncode, stdout=completed.stdout[:16_384],
+            stderr=completed.stderr[:16_384])
 
     def run(self, request):
         action = request.action_id

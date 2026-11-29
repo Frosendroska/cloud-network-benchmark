@@ -1318,6 +1318,45 @@ def test_guest_archive_rejects_output_inside_source_and_projection_over_limit(tm
             maximum_archive_bytes=1, minimum_free_bytes=0)
 
 
+def test_guest_archive_selected_inventory_ignores_unselected_build_symlink(tmp_path):
+    import hashlib
+    from cloud_network_benchmark.guest_archive import create_guest_archive
+
+    source = tmp_path / "workspace"
+    selected = source / "measurements" / "native.csv"
+    selected.parent.mkdir(parents=True)
+    selected.write_bytes(b"frozen native bytes\n")
+    build = source / "build"
+    build.mkdir()
+    (build / "runtime-link").symlink_to("/etc/passwd")
+    inventory = [{"path": "measurements/native.csv", "size_bytes": selected.stat().st_size,
+        "sha256": hashlib.sha256(selected.read_bytes()).hexdigest()}]
+
+    manifest = create_guest_archive(source, tmp_path / "archive",
+        maximum_part_bytes=4096, maximum_archive_bytes=2_000_000,
+        minimum_free_bytes=0, expected_inventory=inventory)
+
+    assert manifest["files"] == inventory
+
+
+def test_guest_archive_selected_inventory_rejects_symlink_in_selected_path(tmp_path):
+    import hashlib
+    from cloud_network_benchmark.guest_archive import create_guest_archive
+
+    source = tmp_path / "workspace"
+    source.mkdir()
+    outside = tmp_path / "outside.csv"
+    outside.write_bytes(b"must not follow\n")
+    (source / "selected.csv").symlink_to(outside)
+    inventory = [{"path": "selected.csv", "size_bytes": outside.stat().st_size,
+        "sha256": hashlib.sha256(outside.read_bytes()).hexdigest()}]
+
+    with pytest.raises(ValueError, match="symlink"):
+        create_guest_archive(source, tmp_path / "archive",
+            maximum_part_bytes=4096, maximum_archive_bytes=2_000_000,
+            minimum_free_bytes=0, expected_inventory=inventory)
+
+
 @pytest.mark.parametrize("corruption", ["missing_part", "generation", "content"])
 def test_materialization_rejects_missing_or_changed_remote_part(tmp_path, corruption):
     from cloud_network_benchmark.gcs_archive import materialize_verified_archive

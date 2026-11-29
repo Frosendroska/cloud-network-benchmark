@@ -445,7 +445,7 @@ def test_archive_sink_bounded_transport_publishes_through_injected_gcs_backend(t
 
 def test_remote_guest_archive_creation_and_bounded_fetch_publish_end_to_end(tmp_path):
     import re
-    from cloud_network_benchmark.guest_archive import create_guest_archive, create_remote_guest_archive
+    from cloud_network_benchmark.guest_archive import create_remote_guest_archive
     from cloud_network_benchmark.gcs_archive import publish_guest_archive_parts
     from cloud_network_benchmark.lifecycle_remote import _fetch_bounded_guest_archive_part
     from tests.unit.test_gcs_archive import FakeGCS
@@ -459,6 +459,9 @@ def test_remote_guest_archive_creation_and_bounded_fetch_publish_end_to_end(tmp_
         target = root / "measurements" / "native.csv"
         target.parent.mkdir(parents=True)
         target.write_bytes((role + " native evidence\n").encode())
+        build = root / "build" / "runtime"
+        build.mkdir(parents=True)
+        (build / "native-link").symlink_to("/etc/passwd")
         content = target.read_bytes()
         inventories[role] = [{"path": "measurements/native.csv", "size_bytes": len(content),
             "sha256": hashlib.sha256(content).hexdigest()}]
@@ -501,16 +504,20 @@ def test_remote_guest_archive_creation_and_bounded_fetch_publish_end_to_end(tmp_
                 argv = shlex.split(remote_command[-1])
                 def option(name): return argv[argv.index(name) + 1]
                 inventory_path = self._remote_path(role, option("--inventory"))
-                try:
-                    manifest = create_guest_archive(workspace_roots[role], archive_roots[role],
-                        maximum_part_bytes=int(option("--maximum-part-bytes")),
-                        maximum_archive_bytes=int(option("--maximum-archive-bytes")),
-                        minimum_free_bytes=int(option("--minimum-free-bytes")),
-                        expected_inventory=json.loads(inventory_path.read_text(encoding="utf-8")))
-                except Exception as exc:
-                    raise AssertionError(
-                        f"fake guest archive creation failed: {type(exc).__name__}: {exc}") from exc
-                return result(request.action_id, json.dumps(manifest, sort_keys=True))
+                staged_package = helper_roots[role] / "cloud_network_benchmark"
+                assert all((staged_package / name).is_file()
+                    for name in ("closed_archive.py", "guest_archive.py"))
+                guest_argv = [sys.executable, "-S", "-m", "cloud_network_benchmark.guest_archive",
+                    "--source", str(workspace_roots[role]), "--destination", str(archive_roots[role]),
+                    "--maximum-part-bytes", option("--maximum-part-bytes"),
+                    "--maximum-archive-bytes", option("--maximum-archive-bytes"),
+                    "--minimum-free-bytes", option("--minimum-free-bytes"),
+                    "--inventory", str(inventory_path)]
+                completed = subprocess.run(guest_argv, cwd=tmp_path,
+                    env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(helper_roots[role])},
+                    capture_output=True, text=True, timeout=request.timeout_seconds, check=False)
+                return result(request.action_id, completed.stdout[:16_384],
+                    success=completed.returncode == 0, stderr=completed.stderr[:16_384])
             return result(request.action_id)
 
         def run_bounded_copy(self, request, destination, maximum_payload_bytes):
@@ -555,6 +562,45 @@ def test_remote_guest_archive_creation_and_bounded_fetch_publish_end_to_end(tmp_
     assert len(receive_actions) == 2
     assert any(action.startswith("f09-guest-archive-") for action in transport.calls)
     assert not list(staging.iterdir())
+
+
+def test_failed_guest_archive_cli_keeps_bounded_command_action_evidence(tmp_path):
+    from cloud_network_benchmark.guest_archive import (
+        GuestArchiveCommandFailure, create_remote_guest_archive,
+    )
+
+    c = connection(tmp_path)
+
+    class FailedGuestCli:
+        def run(self, request):
+            if request.action_id.startswith(f"f09-guest-archive-{c.deployment_id}-"):
+                stdout = (f"auth={c.vm_a.authentication_reference} host_key={c.vm_a.host_key_reference} "
+                    "secret=stdout-secret " + "x" * 5000)
+                stderr = (f"guest archive failed: api_token=stderr-secret auth={c.vm_a.authentication_reference} "
+                    f"host_key={c.vm_a.host_key_reference}\x1b[31m" + "e" * 5000)
+                return result(request.action_id, stdout=stdout, success=False, stderr=stderr)
+            return result(request.action_id)
+
+    with pytest.raises(GuestArchiveCommandFailure) as caught:
+        create_remote_guest_archive(c, role="vm_a", source_directory="/var/lib/cnb/work",
+            archive_directory=f"/tmp/cnb-closed-{c.deployment_id}-vm_a",
+            expected_inventory=[{"path": "measurements/native.csv", "size_bytes": 1,
+                "sha256": "0" * 64}], maximum_part_bytes=4096,
+            maximum_archive_bytes=2_000_000, minimum_free_bytes=0,
+            runner=FailedGuestCli(), deadline=deadline(), clock=lambda: 100)
+
+    action = caught.value.actions[0]
+    assert action["action_id"].startswith("f09-guest-archive-")
+    assert action["result"]["exit_code"] == 1
+    assert action["result"]["stdout"].startswith("auth=[REDACTED] host_key=[REDACTED] secret=[REDACTED] ")
+    assert action["result"]["stdout"].endswith("...[truncated]")
+    assert len(action["result"]["stderr"]) <= 4096 + len("...[truncated]")
+    assert "\x1b" not in action["result"]["stderr"]
+    for secret in (c.vm_a.authentication_reference, c.vm_a.host_key_reference,
+            "stdout-secret", "stderr-secret"):
+        assert secret not in action["result"]["stdout"]
+        assert secret not in action["result"]["stderr"]
+    assert "api_token=[REDACTED]" in action["result"]["stderr"]
 
 
 def test_archive_sink_source_growth_is_bounded_and_not_retried(tmp_path):
