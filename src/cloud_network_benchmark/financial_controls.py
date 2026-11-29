@@ -2136,7 +2136,7 @@ def has_o3_continuation_cost_source(snapshot: Mapping[str, Any] | None, *, now: 
             if snapshot.get('continuation_working_allocation_amendment') is not None else None)
         price_source = None
         if timing_proposal is not None:
-            timing_payload = timing_proposal.json()
+            timing_payload = timing_proposal._json_for_validation()
             if (timing_proposal.sha256 == _O21_TIMING_PROPOSAL_SHA256
                     or timing_payload.get('kind') == 'derived-bounded-successor-timing-proposal-v2'):
                 # The draft path already binds the raw quote to this timing
