@@ -2087,6 +2087,62 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
 
     original_begin_ledger_source_scope = admission_module._begin_ledger_source_validation_scope
 
+    # Observe the in-process FIFO wait separately from flock. The production
+    # lock deadline is shared by both, so a timeout here never reaches flock.
+    original_ledger_lock_gate = admission_module._ledger_lock_gate
+
+    class ObservedLedgerLockGate:
+        def __init__(self, gate):
+            self.gate = gate
+
+        def enter(self, deadline):
+            started = time.perf_counter()
+            with self.gate.condition:
+                queue_ahead = max(0, self.gate.next_ticket - self.gate.serving_ticket)
+            caller = public_ledger_api_frame()
+            try:
+                ticket = self.gate.enter(deadline)
+            except BaseException as exc:
+                elapsed = time.perf_counter() - started
+                with ledger_lock_guard:
+                    ledger_lock_events.append({"event": "fifo_enter_error",
+                        "thread": threading.current_thread().name,
+                        "thread_id": threading.get_ident(),
+                        "real_perf_seconds": time.perf_counter(),
+                        "wait_seconds": elapsed, "queue_ahead": queue_ahead,
+                        "exception_type": type(exc).__name__, "public_api": caller,
+                        "provider_stage": getattr(ledger_operation_context, "value", None)})
+                raise
+            elapsed = time.perf_counter() - started
+            if elapsed >= 0.01:
+                with ledger_lock_guard:
+                    ledger_lock_events.append({"event": "fifo_entered",
+                        "thread": threading.current_thread().name,
+                        "thread_id": threading.get_ident(),
+                        "real_perf_seconds": time.perf_counter(),
+                        "wait_seconds": elapsed, "queue_ahead": queue_ahead,
+                        "public_api": caller,
+                        "provider_stage": getattr(ledger_operation_context, "value", None)})
+            return ticket
+
+        def cancel(self, ticket):
+            return self.gate.cancel(ticket)
+
+        def release(self, ticket):
+            return self.gate.release(ticket)
+
+    def observed_ledger_lock_gate(fd):
+        gate = original_ledger_lock_gate(fd)
+        try:
+            info = os.fstat(fd)
+            is_target = (info.st_dev, info.st_ino) == (ledger_lock_stat.st_dev,
+                ledger_lock_stat.st_ino)
+        except OSError:
+            is_target = False
+        return ObservedLedgerLockGate(gate) if is_target else gate
+
+    monkeypatch.setattr(admission_module, "_ledger_lock_gate", observed_ledger_lock_gate)
+
     def observed_begin_ledger_source_scope():
         token = original_begin_ledger_source_scope()
         thread_id = threading.get_ident()
