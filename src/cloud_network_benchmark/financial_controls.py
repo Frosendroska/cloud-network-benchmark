@@ -151,6 +151,28 @@ class Source(StrictModel):
         cache["json"][key] = value
         return deepcopy(value)
 
+    def _json_for_validation(self) -> dict:
+        """Return the operation-local parsed payload to audited read-only validators.
+
+        Public ``json()`` deliberately returns a defensive copy. Validators that
+        only inspect source fields may use this private view to avoid repeatedly
+        deep-copying large, hash-verified historical payloads while one ledger
+        lock scope is active. The underlying bytes still flow through ``read()``
+        and its existing path, symlink, hash, size, and operation-cache checks.
+        Callers must not mutate the returned object.
+        """
+        cache = _SOURCE_VALIDATION_CACHE.get()
+        key = (self.path, self.sha256)
+        if cache is not None and key in cache["json"]:
+            return cache["json"][key]
+        value = json.loads(self.read(), object_pairs_hook=_unique,
+                           parse_constant=lambda _: (_ for _ in ()).throw(FinancialError('financial_amount_invalid')))
+        if not isinstance(value, dict):
+            raise FinancialError('financial_source_invalid')
+        if cache is not None and key in cache["bytes"]:
+            cache["json"][key] = value
+        return value
+
 
 class CheckedSource(Source):
     official_urls: list[str] = Field(min_length=1)
@@ -868,7 +890,7 @@ def validate_o4_retry_cap_removal_source(ref: Source) -> Source:
     """Validate the exact source removing the separate EUR48 successor allocation cap."""
     if not isinstance(ref, Source) or ref.sha256 != _O4_RETRY_CAP_REMOVAL_SHA256:
         raise FinancialError('financial_amendment_invalid')
-    payload = ref.json()
+    payload = ref._json_for_validation()
     expected_limits = {
         'chair_reimbursement_allowance_eur': '300',
         'cumulative_personal_cash_eur': '400',
@@ -914,7 +936,7 @@ def validate_o9_budget_amendment_source(ref: Source) -> Source:
     """Validate the exact O9 €500 ceiling amendment; it authorizes no dispatch."""
     if not isinstance(ref, Source) or ref.sha256 != _O9_BUDGET_AMENDMENT_SHA256:
         raise FinancialError('financial_amendment_invalid')
-    payload = ref.json()
+    payload = ref._json_for_validation()
     if (payload.get('schema_version') != 1
             or payload.get('kind') != 'genuine-human-total-ceiling-amendment'
             or payload.get('evidence_id') != 'direct-current-execution-chat-user-increase-total-EUR500-20261127'
@@ -951,7 +973,7 @@ def validate_o16_ceiling_amendment_source(ref: Source, *, prior_budget_amendment
     if not isinstance(ref, Source) or ref.sha256 != _O16_CEILING_AMENDMENT_SHA256:
         raise FinancialError('financial_amendment_invalid')
     validate_o9_budget_amendment_source(prior_budget_amendment)
-    payload = ref.json()
+    payload = ref._json_for_validation()
     expected_limits = {
         'chair_allowance_eur': '300.00', 'cumulative_personal_cash_eur': '700.00',
         'maximum_personal_exposure_above_chair_eur': '400.00',
@@ -1067,7 +1089,7 @@ def validate_o9_resume_source(ref: Source) -> Source:
     """Validate the exact renewed objective; it does not itself grant dispatch or money."""
     if not isinstance(ref, Source) or ref.sha256 != _O9_RESUME_SOURCE_SHA256:
         raise FinancialError('financial_amendment_invalid')
-    payload = ref.json()
+    payload = ref._json_for_validation()
     if (payload.get('schema_version') != 1
             or payload.get('kind') != 'genuine-current-user-continuation-instruction'
             or payload.get('evidence_id') != 'direct-current-execution-chat-user-resume-S1-S3-20261127'
@@ -1096,7 +1118,7 @@ def validate_o9_timing_proposal_source(ref: Source, *, budget_amendment: Source,
         raise FinancialError('financial_amendment_invalid')
     validate_o9_budget_amendment_source(budget_amendment)
     validate_o9_resume_source(resume_source)
-    payload = ref.json()
+    payload = ref._json_for_validation()
     expected_budget = {
         'path': '/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/fixed-batch-KoPvIO/protected-compact/overnight-acceptance-O9-20261127/genuine-human-budget-amendment-O9-EUR500-01.json',
         'sha256': _O9_BUDGET_AMENDMENT_SHA256,
@@ -1157,7 +1179,7 @@ def _validate_bounded_successor_timing_v2(
     validate_o16_ceiling_amendment_source(ceiling_amendment,
         prior_budget_amendment=budget_amendment)
     validate_o4_retry_cap_removal_source(retry_scope)
-    payload = ref.json()
+    payload = ref._json_for_validation()
     root = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
             'fixed-batch-KoPvIO/protected-compact')
     period_pattern = r'(O[0-9]+)-(\d{8})'
@@ -1213,9 +1235,9 @@ def _validate_bounded_successor_timing_v2(
         execution_start = stamp(datetime.fromisoformat(execution['not_before_utc'].replace('Z', '+00:00')))
         execution_end = stamp(datetime.fromisoformat(execution['not_after_utc'].replace('Z', '+00:00')))
         preparation_ref = Source.model_validate(payload['preparation_contract'])
-        preparation = preparation_ref.json()
+        preparation = preparation_ref._json_for_validation()
         quote_ref = Source.model_validate(payload['fresh_price_readback'])
-        quote = quote_ref.json()
+        quote = quote_ref._json_for_validation()
         closeout_ref = Source.model_validate(payload['predecessor_closeout'])
         closeout_ref.read()
         anchor = payload['closed_ledger_anchor']
@@ -1225,11 +1247,11 @@ def _validate_bounded_successor_timing_v2(
         closed_ledger_revision, cleanup_open_empty, cleanup_blocked_empty = (
             _closed_ledger_anchor_summary(anchor_ref.read()))
         unlaunched_ref = Source.model_validate(payload['unlaunched_preparation_closeout'])
-        unlaunched_payload = unlaunched_ref.json()
+        unlaunched_payload = unlaunched_ref._json_for_validation()
         superseded_data = preparation['supersedes_unused_preparation_proposal']
         superseded_ref = Source.model_validate({
             'path': superseded_data['path'], 'sha256': superseded_data['sha256']})
-        superseded_payload = superseded_ref.json()
+        superseded_payload = superseded_ref._json_for_validation()
         quote_completed = stamp(datetime.fromisoformat(quote['completed_at_utc'].replace('Z', '+00:00')))
         quote_horizon = stamp(datetime.fromisoformat(quote['review_valid_through_utc'].replace('Z', '+00:00')))
         price_horizon = stamp(datetime.fromisoformat(payload['price_review_horizon_utc'].replace('Z', '+00:00')))
@@ -1289,7 +1311,7 @@ def _validate_bounded_successor_timing_v2(
             if (history_ref.path, history_ref.sha256) in seen_history:
                 raise ValueError('duplicate historical timing reference')
             seen_history.add((history_ref.path, history_ref.sha256))
-            history_payload = history_ref.json()
+            history_payload = history_ref._json_for_validation()
             if history_index == 0:
                 if history_ref.sha256 != _O9_TIMING_PROPOSAL_SHA256:
                     raise ValueError('historical O9 timing source mismatch')
@@ -1374,7 +1396,7 @@ def _validate_bounded_successor_timing_v2(
             or not cleanup_open_empty or not cleanup_blocked_empty):
         raise FinancialError('financial_amendment_invalid')
     if (price_source.path, price_source.sha256) != (quote_ref.path, quote_ref.sha256):
-        normalized = price_source.json()
+        normalized = price_source._json_for_validation()
         if (normalized.get('source_sha256') != quote_ref.sha256
                 or normalized.get('prices_checked_on') != quote_completed.date().isoformat()):
             raise FinancialError('financial_price_mismatch')
@@ -1422,7 +1444,7 @@ def validate_continuation_timing_proposal_source(
     validate_o16_ceiling_amendment_source(ceiling_amendment,
         prior_budget_amendment=budget_amendment)
     validate_o4_retry_cap_removal_source(retry_scope)
-    payload = ref.json()
+    payload = ref._json_for_validation()
     source_root = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
                    'fixed-batch-KoPvIO/protected-compact')
     expected_standing_sources = {
@@ -1471,7 +1493,7 @@ def validate_continuation_timing_proposal_source(
         preparation = payload['preparation_contract']
         fresh_price = payload['fresh_price_readback']
         fresh_price_source = Source.model_validate(fresh_price)
-        quote = fresh_price_source.json()
+        quote = fresh_price_source._json_for_validation()
         quote_completed = stamp(datetime.fromisoformat(quote['completed_at_utc'].replace('Z', '+00:00')))
         quote_horizon = stamp(datetime.fromisoformat(quote['review_valid_through_utc'].replace('Z', '+00:00')))
     except (KeyError, TypeError, ValueError, AttributeError):
@@ -1540,7 +1562,7 @@ def validate_continuation_timing_proposal_source(
         # Paid cards bind the normalized cost input, whose declared source hash
         # must still point to the exact quote receipt bound by this timing Source.
         try:
-            normalized_price = price_source.json()
+            normalized_price = price_source._json_for_validation()
         except (FinancialError, TypeError, ValueError):
             raise FinancialError('financial_price_mismatch') from None
         if (normalized_price.get('source_sha256') != fresh_price_source.sha256

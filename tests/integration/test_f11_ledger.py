@@ -201,6 +201,67 @@ def test_source_validation_cache_is_lock_local_and_rechecks_changes_next_operati
     assert reads == 3
 
 
+def test_repeated_historical_timing_payload_validation_avoids_defensive_copy_churn(
+        tmp_path, monkeypatch):
+    import cloud_network_benchmark.financial_controls as controls
+    from cloud_network_benchmark.financial_controls import FinancialError, Source
+    from cloud_network_benchmark.admission import _release_ledger_lock
+
+    book = ledger(tmp_path / "ledger.json")
+    book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    source_path = tmp_path / "successor-timing.json"
+    payload = {
+        "kind": "derived-bounded-successor-timing-proposal-v2",
+        "prior_timing_sources_history_only": [
+            {"classification": "historical_only_not_revived_or_current_launch_authority",
+             "path": f"/immutable/history/O{index + 1}/timing.json",
+             "sha256": f"{index:064x}",
+             "dispatch_window_utc": {"not_before_utc": "2026-11-29T10:00:00Z",
+                                     "not_after_utc": "2026-11-29T11:00:00Z"},
+             "execution_window_utc": {"not_before_utc": "2026-11-29T10:00:00Z",
+                                      "not_after_utc": "2026-11-29T12:00:00Z"}}
+            for index in range(48)],
+        "padding": "historical-payload" * 512,
+    }
+    source_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    ref = Source(path=str(source_path),
+        sha256=hashlib.sha256(source_path.read_bytes()).hexdigest())
+    real_deepcopy = controls.deepcopy
+    copied = 0
+
+    def counted_deepcopy(value):
+        nonlocal copied
+        copied += 1
+        return real_deepcopy(value)
+
+    monkeypatch.setattr(controls, "deepcopy", counted_deepcopy)
+    fd = book._lock()
+    try:
+        validated = [ref._json_for_validation() for _ in range(32)]
+        assert all(value is validated[0] for value in validated)
+        assert validated[0]["prior_timing_sources_history_only"] == payload[
+            "prior_timing_sources_history_only"]
+        assert copied == 0
+
+        public_payload = ref.json()
+        public_payload["prior_timing_sources_history_only"].clear()
+        assert ref.json()["prior_timing_sources_history_only"] == payload[
+            "prior_timing_sources_history_only"]
+        assert validated[0]["prior_timing_sources_history_only"] == payload[
+            "prior_timing_sources_history_only"]
+        assert copied == 2
+    finally:
+        _release_ledger_lock(fd)
+
+    source_path.write_text(json.dumps({"kind": "changed"}), encoding="utf-8")
+    fd = book._lock()
+    try:
+        with pytest.raises(FinancialError, match="financial_source_changed"):
+            ref._json_for_validation()
+    finally:
+        _release_ledger_lock(fd)
+
+
 def test_initialization_refuses_dangling_ledger_symlink(tmp_path):
     path = tmp_path / "ledger.json"
     path.symlink_to(tmp_path / "not-created.json")
