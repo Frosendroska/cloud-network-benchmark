@@ -6,6 +6,7 @@ EOF proof validation and closed archive validators remain in the call path.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
