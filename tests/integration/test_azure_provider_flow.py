@@ -2916,6 +2916,77 @@ def test_watcher_activity_accepts_one_exact_successful_correlated_create(
     assert pages == []
 
 
+@pytest.mark.parametrize("corruption", [None, "foreign_caller", "foreign_correlation", "missing_nic",
+    "missing_vm", "before_create", "missing_create", "duplicate_create", "same_owner"])
+def test_watcher_activity_accepts_only_exact_later_peer_http_200_update(
+        repository_root: Path, tmp_path: Path, monkeypatch, corruption):
+    now = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
+    d, options, _ = profile_attempt(repository_root, tmp_path, now)
+    subscription = "188a5848-76fb-4d57-8f2a-32c09284d486"
+    watcher_id = f"/subscriptions/{subscription}/resourceGroups/NetworkWatcherRG/providers/Microsoft.Network/networkWatchers/NetworkWatcher_swedencentral"
+    owners = []
+    for index, (run_id, campaign, deployment_id) in enumerate(((d.run_id, d.campaign_id, d.deployment_id),
+            ("peer-run", "peer-campaign", "peer-deployment"))):
+        rg = f"/subscriptions/{subscription}/resourceGroups/approved-{index}"
+        owners.append({"entry_id": f"V-S{index + 1}", "run_id": run_id, "campaign_id": campaign,
+            "deployment_id": deployment_id, "config_sha256": hashlib.sha256(run_id.encode()).hexdigest(),
+            "resource_group_id": rg,
+            "vm_ids": [f"{rg}/providers/Microsoft.Compute/virtualMachines/vm-{index}-{role}" for role in ("a", "b")],
+            "nic_ids": [f"{rg}/providers/Microsoft.Network/networkInterfaces/nic-{index}-{role}" for role in ("a", "b")]})
+    options = options.model_copy(update={"subscription_id": subscription, "azure_auxiliary_cleanup": {"owners": owners}})
+    baseline = {"capture_started_at_utc": "2026-11-25T11:00:00+00:00",
+        "capture_finished_at_utc": "2026-11-25T11:00:01+00:00"}
+    create_caller, owned_caller = "create-principal", "owner-principal"
+    def event(resource, corr, timestamp, event_id, *, caller=owned_caller, code=None):
+        status, substatus, localized = ("Created", "Created", "Created (HTTP Status Code: 201)") if code == 201 else (
+            ("OK", "OK", "OK (HTTP Status Code: 200)") if code == 200 else ("", "", ""))
+        return {"id": f"/events/{event_id}", "resourceId": resource, "caller": caller,
+            "correlationId": corr, "eventTimestamp": timestamp, "status": {"value": "Succeeded"},
+            "subStatus": {"value": substatus, "localizedValue": localized},
+            "operationName": {"value": "Microsoft.Network/networkWatchers/write" if resource == watcher_id else
+                ("Microsoft.Compute/virtualMachines/write" if "/virtualMachines/" in resource else "Microsoft.Network/networkInterfaces/write")},
+            "properties": {"statusCode": status} if code is not None else {}}
+    create = event(watcher_id, "create-corr", "2026-11-25T11:29:37.617Z", "create", caller=create_caller, code=201)
+    update = event(watcher_id, "peer-corr", "2026-11-25T11:29:40.633Z", "update", caller=create_caller, code=200)
+    completion = event(watcher_id, "create-corr", "2026-11-25T11:39:38.352Z", "completion", caller=create_caller)
+    if corruption == "foreign_caller": update["caller"] = "foreign-principal"
+    if corruption == "foreign_correlation": update["correlationId"] = "unbound-corr"
+    if corruption == "before_create": update["eventTimestamp"] = "2026-11-25T11:29:36Z"
+    if corruption == "missing_create": create = None
+    if corruption == "duplicate_create":
+        duplicate = dict(create)
+        duplicate["id"] = "/events/create-duplicate"
+    else:
+        duplicate = None
+    owner_events = {}
+    for index, corr in ((0, "create-corr"), (1, "peer-corr" if corruption != "same_owner" else "create-corr")):
+        rows = [event(owners[index]["vm_ids"][0], corr, "2026-11-25T11:29:38Z", f"vm-{index}"),
+            event(owners[index]["nic_ids"][0], corr, "2026-11-25T11:29:39Z", f"nic-{index}")]
+        if index == 1 and corruption in {"missing_nic", "missing_vm"}:
+            rows = rows[:1] if corruption == "missing_nic" else rows[1:]
+        for row in rows:
+            owner_events.setdefault(row["resourceId"].lower(), []).append(row)
+    watcher_rows = [row for row in (create, update, completion, duplicate) if row is not None]
+    targets = [watcher_id, *sorted(resource_id.lower() for owner in owners
+        for resource_id in owner["vm_ids"] + owner["nic_ids"])]
+    mapping = {watcher_id.lower(): watcher_rows, **owner_events}
+    monkeypatch.setattr(azure_provider, "_read_arm_collection",
+        lambda _runner, _options, _root, _endpoint, action, _clock, _fields:
+            (mapping.get(targets[int(action.rsplit("_", 1)[1]) - 1].lower(), []), []))
+    call = lambda: azure_provider._azure_watcher_activity(d, options, object(), tmp_path, baseline,
+        watcher_id, create_caller, owned_caller, lambda: 1100.0, lambda: now)
+    if corruption is None:
+        evidence, _ = call()
+        assert evidence["correlation_id"] == "create-corr"
+        peer_deployment = d.model_copy(update={"run_id": owners[1]["run_id"]})
+        peer_evidence, _ = azure_provider._azure_watcher_activity(peer_deployment, options, object(),
+            tmp_path, baseline, watcher_id, create_caller, owned_caller, lambda: 1100.0, lambda: now)
+        assert peer_evidence["correlation_id"] == evidence["correlation_id"]
+    else:
+        with pytest.raises(RuntimeError):
+            call()
+
+
 def test_retained_azure_activity_schema_allows_split_callers_and_nonwrite_null_caller(
         repository_root: Path, tmp_path: Path, monkeypatch):
     fixture = json.loads((Path(__file__).parents[1] / "fixtures/azure/shared-watcher-activity-retained-schema.json").read_text())

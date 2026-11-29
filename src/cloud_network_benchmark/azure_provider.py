@@ -3536,6 +3536,7 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
         evidence.extend(page_evidence)
     watcher_create = []
     watcher_completions = []
+    watcher_peer_updates = []
     peer_writes = {}
     for row in events:
         details = row.get("properties", {})
@@ -3577,6 +3578,10 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
             and isinstance(substatus, str) and substatus.lower() == "created"
             and str(details.get("statusCode", "")).lower() == "created"
             and str(raw_substatus.get("localizedValue", "")).lower() == "created (http status code: 201)")
+        is_watcher_peer_update = (watcher_write and status.lower() == "succeeded"
+            and isinstance(substatus, str) and substatus.lower() == "ok"
+            and str(details.get("statusCode", "")).lower() == "ok"
+            and str(raw_substatus.get("localizedValue", "")).lower() == "ok (http status code: 200)")
         blank_substatus = (raw_substatus in (None, "") or isinstance(raw_substatus, dict)
             and raw_substatus.get("value") in (None, "")
             and raw_substatus.get("localizedValue") in (None, ""))
@@ -3584,7 +3589,7 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
             and caller == expected_create_caller and blank_substatus
             and details.get("statusCode") in (None, ""))
         is_owned_write = is_owned_write and status.lower() == "succeeded"
-        if watcher_write and not is_watcher_create and not blank_watcher_completion:
+        if watcher_write and not is_watcher_create and not is_watcher_peer_update and not blank_watcher_completion:
             raise RuntimeError("successful Network Watcher write is not an exact HTTP 201 creation")
         if (is_watcher_create and caller != expected_create_caller) or (is_owned_write and caller != expected_owned_caller):
             raise RuntimeError("Azure Activity Log caller differs from the exact authorized principal")
@@ -3606,6 +3611,17 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
             if observed.tzinfo is None or not start < observed.astimezone(UTC) <= end:
                 raise RuntimeError("Network Watcher completion is outside the cohort baseline and cleanup window")
             watcher_completions.append((corr, observed.astimezone(UTC), caller))
+        elif is_watcher_peer_update:
+            timestamp = row.get("eventTimestamp")
+            try:
+                observed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except (AttributeError, ValueError) as exc:
+                raise RuntimeError("Network Watcher peer update timestamp is malformed") from exc
+            if observed.tzinfo is None or not start < observed.astimezone(UTC) <= end:
+                raise RuntimeError("Network Watcher peer update is outside the cohort baseline and cleanup window")
+            if caller != expected_create_caller:
+                raise RuntimeError("Network Watcher peer update caller differs from the exact authorized principal")
+            watcher_peer_updates.append((corr, observed.astimezone(UTC), caller))
         if is_owned_write:
             timestamp = row.get("eventTimestamp")
             try:
@@ -3622,6 +3638,8 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
     if (len(watcher_completions) > 1 or any(corr != correlation or caller != create_caller
             or completed_at <= created_at for corr, completed_at, caller in watcher_completions)):
         raise RuntimeError("Network Watcher blank completion is ambiguous or unbound to its exact creation")
+    if len(watcher_peer_updates) > 1:
+        raise RuntimeError("Network Watcher peer update is ambiguous")
     matches = [(run_id, writes) for (run_id, corr), writes in peer_writes.items() if corr == correlation]
     if len(matches) != 1:
         raise RuntimeError("Network Watcher creation correlation does not uniquely match owned NIC and VM writes")
@@ -3629,6 +3647,17 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
     if not (set(x.lower() for x in owner["nic_ids"]) & matches[0][1]
             and set(x.lower() for x in owner["vm_ids"]) & matches[0][1]):
         raise RuntimeError("Network Watcher creation correlation lacks both an owned NIC and VM write")
+    if watcher_peer_updates:
+        peer_corr, peer_at, _ = watcher_peer_updates[0]
+        if peer_at <= created_at or peer_corr == correlation:
+            raise RuntimeError("Network Watcher peer update is not a later distinct owner operation")
+        peer_matches = [(run_id, writes) for (run_id, corr), writes in peer_writes.items() if corr == peer_corr]
+        if len(peer_matches) != 1 or peer_matches[0][0] == owner["run_id"]:
+            raise RuntimeError("Network Watcher peer update does not uniquely bind the other approved owner")
+        peer_owner = next(item for item in owners if item["run_id"] == peer_matches[0][0])
+        if not (set(x.lower() for x in peer_owner["nic_ids"]) & peer_matches[0][1]
+                and set(x.lower() for x in peer_owner["vm_ids"]) & peer_matches[0][1]):
+            raise RuntimeError("Network Watcher peer update correlation lacks both the other owner's NIC and VM")
     return {"events": events, "correlation_id": correlation}, evidence
 
 
