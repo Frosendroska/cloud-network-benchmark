@@ -1329,7 +1329,7 @@ def test_actual_f11_reserve_then_aws_protect_claim_provision_and_cleanup_fake_on
     assert (result_file.parent.parent / "checksums.sha256").is_file()
 
 
-@pytest.mark.parametrize("receive_fault", [None, "overflow", "cancelled", "readback", "unknown_create", "initial_stat"])
+@pytest.mark.parametrize("receive_fault", [None, "overflow", "cancelled", "readback", "unknown_create", "initial_stat", "debit_denied"])
 def test_actual_lifecycle_archive_sink_bounded_receive_and_pending_capsule_fake_only(
         tmp_path, repository_root, fake_git_commits, request, receive_fault):
     """Exercise the production retrieve callback with an injected transport and GCS backend."""
@@ -1503,13 +1503,34 @@ def test_actual_lifecycle_archive_sink_bounded_receive_and_pending_capsule_fake_
         runtime=runtime, controller_session_id="archive-sink-session", runner=runner, clock=clock,
         private_root=tmp_path / "private", repository_root=repository_root)
     runtime["archive_sink"]["backend"] = backend
+    import sys
+    ledger_inspect_callers = []
+    original_inspect = built["ledger"].inspect
+    def observe_inspect():
+        ledger_inspect_callers.append(sys._getframe(1).f_code.co_name)
+        return original_inspect()
+    built["ledger"].inspect = observe_inspect
+    debit_attempts = []
+    original_debit = built["ledger"].debit_result_transfer
+    def observe_debit(reservation_id, **kwargs):
+        debit_attempts.append(dict(kwargs))
+        if receive_fault == "debit_denied":
+            return False
+        return original_debit(reservation_id, **kwargs)
+    built["ledger"].debit_result_transfer = observe_debit
     lifecycle = run_lifecycle(ledger=built["ledger"], reservation_request=built["request"],
         admission_plan=built["plan"], allowance=built["allowance"],
         workflow_factory=built["workflow_factory"], clock=clock,
         recovery_path=built["recovery_path"], recovery_factory=built["recovery_factory"])
     provider_result = lifecycle.provider_results["aws"]
     retrieval = provider_result.values["retrieve"]
-    if receive_fault == "initial_stat":
+    assert "fetch_part" not in ledger_inspect_callers
+    record = built["ledger"].inspect()["reservations"][lifecycle.reservation_evidence.reservation_id.value]
+    if record.get("execution_scope") == "paid_request":
+        assert len(debit_attempts) == (1 if receive_fault == "debit_denied" else len(runner.archive_receive_ids))
+    else:
+        assert debit_attempts == []
+    if receive_fault in {"initial_stat", "debit_denied"}:
         assert runner.archive_receive_ids == []
     else:
         assert "f09-guest-part-" in " ".join(runner.archive_receive_ids)
@@ -1518,6 +1539,11 @@ def test_actual_lifecycle_archive_sink_bounded_receive_and_pending_capsule_fake_
     if receive_fault:
         assert retrieval.succeeded is False
         assert not list(staging_root.iterdir())
+        if receive_fault == "debit_denied":
+            assert runner.archive_receive_ids == []
+            assert not backend.objects
+            assert record["result_transfer"]["aws"]["debited_bytes"] == 0
+            return
         if receive_fault == "initial_stat":
             from cloud_network_benchmark.lifecycle_cli import _retrieve_failure_projection
             assert retrieval.evidence["failure"] == "PermissionError: closed bundle retrieval failed"

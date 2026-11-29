@@ -666,11 +666,14 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
             if rec is None:
                 return ProviderStageOutcome("retrieve", False, {"failure": "retrieval reservation is unavailable"})
             if rec.get("execution_scope") == "paid_request":
+                paid_retrieval = True
                 transfer = rec.get("result_transfer", {}).get(provider)
                 if (state.get("budget_blocked")
                         or transfer is None or transfer["debited_bytes"] >= transfer["payload_limit_bytes"]):
                     return ProviderStageOutcome("retrieve", False,
                         {"failure": "result_transfer_allowance_exhausted"})
+            else:
+                paid_retrieval = False
             declarations = lifecycle_declarations(item.observation.artifact_layout,
                 mode=item.observation.mode, measurement_units=item.observation.measurement_units,
                 schedule_supplied=item.observation.schedule_entry.value is not None,
@@ -789,8 +792,7 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                     if (remaining <= 0 or size > max_staging
                             or archive_sink["controller_quota_free_bytes"] < size + min_free):
                         raise OSError("one bounded guest part does not fit the original retrieval window or staging quota")
-                    rec = ledger.inspect()["reservations"].get(reservation.reservation_id.value, {})
-                    if rec.get("execution_scope") == "paid_request":
+                    if paid_retrieval:
                         attempt_id = f"{deployment.deployment_id}:guest-archive:{role}:{part['path']}"
                         if not ledger.debit_result_transfer(reservation.reservation_id.value,
                                 provider=provider, attempt_id=attempt_id, maximum_payload_bytes=size):
