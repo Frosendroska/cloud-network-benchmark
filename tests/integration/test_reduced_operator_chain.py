@@ -2009,7 +2009,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 if elapsed >= 4.75:
                     with ledger_lock_guard:
                         ledger_lock_events.append({"event": "acquire_timeout_edge",
-                            "thread": threading.current_thread().name, "real_perf_seconds": now_real,
+                            "thread": threading.current_thread().name, "thread_id": thread_id,
+                            "real_perf_seconds": now_real,
                             "wait_seconds": elapsed,
                             "provider_stage": getattr(ledger_operation_context, "value", None)})
                 raise
@@ -2019,7 +2020,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 ledger_lock_holds[key] = now_real
                 if now_real - started >= 0.01:
                     ledger_lock_events.append({"event": "acquired", "thread": threading.current_thread().name,
-                        "real_perf_seconds": now_real, "wait_seconds": now_real - started,
+                        "thread_id": thread_id, "real_perf_seconds": now_real,
+                        "wait_seconds": now_real - started,
                         "provider_stage": getattr(ledger_operation_context, "value", None)})
             return result
         if operation & real_fcntl.LOCK_UN:
@@ -2031,7 +2033,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 released_at = time.perf_counter()
                 with ledger_lock_guard:
                     ledger_lock_events.append({"event": "released", "thread": threading.current_thread().name,
-                        "real_perf_seconds": released_at, "held_seconds": released_at - held_from,
+                        "thread_id": thread_id, "real_perf_seconds": released_at,
+                        "held_seconds": released_at - held_from,
                         "provider_stage": getattr(ledger_operation_context, "value", None)})
                 # Synthetic command/archive boundaries complete immediately.
                 # Yield beyond the production lock's 10 ms poll interval after
@@ -2304,12 +2307,60 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                         ledger = BudgetLedger(Path(path), scope_id=scope_id,
                             utc_now=utc_now, monotonic_now=monotonic_now,
                             controller_session_id=session_id)
+                        active_lock_operation = {"label": None}
+                        lock_events = []
+                        original_lock = ledger._lock
+                        active_lock_acquisition = {"value": None}
+
+                        def observed_lock(*args, **kwargs):
+                            started = time.perf_counter()
+                            try:
+                                fd = original_lock(*args, **kwargs)
+                                acquired = time.perf_counter()
+                                active_lock_acquisition["value"] = {
+                                    "operation": active_lock_operation["label"],
+                                    "thread_id": threading.get_ident(),
+                                    "acquired_at": acquired}
+                                lock_events.append({"operation": active_lock_operation["label"],
+                                    "wait_seconds": acquired - started,
+                                    "hold_seconds": None, "result": "acquired"})
+                                return fd
+                            except BaseException as exc:
+                                lock_events.append({"operation": active_lock_operation["label"],
+                                    "wait_seconds": time.perf_counter() - started,
+                                    "hold_seconds": None, "result": type(exc).__name__})
+                                raise
+
+                        ledger._lock = observed_lock
+
+                        def measured_call(label, callback):
+                            active_lock_operation["label"] = label
+                            try:
+                                return callback()
+                            finally:
+                                acquisition = active_lock_acquisition["value"]
+                                if acquisition is not None:
+                                    for source_event in reversed(ledger_lock_events):
+                                        if (source_event.get("event") == "released"
+                                                and source_event.get("thread_id")
+                                                    == acquisition["thread_id"]
+                                                and source_event.get("real_perf_seconds", 0)
+                                                    >= acquisition["acquired_at"]):
+                                            lock_events[-1]["hold_seconds"] = source_event.get(
+                                                "held_seconds")
+                                            lock_events[-1]["result"] = "released"
+                                            break
+                                    active_lock_acquisition["value"] = None
+                                active_lock_operation["label"] = None
+
                         row = {"shape": shape, "provider": provider,
                             "fit_seconds": 0.0, "debits": []}
+                        row["lock_events"] = lock_events
                         try:
                             started = time.monotonic()
-                            fit = ledger.check_stage_fit(reservation_id,
-                                stage="retrieval", remaining=remaining)
+                            fit = measured_call("check_stage_fit", lambda:
+                                ledger.check_stage_fit(reservation_id,
+                                    stage="retrieval", remaining=remaining))
                             row["fit_seconds"] = time.monotonic() - started
                             row["fit_eligible"] = fit.eligible
                             row["fit_reasons"] = list(fit.reason_codes)
@@ -2317,10 +2368,11 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                                 return row
                             for part_index in range(2):
                                 started = time.monotonic()
-                                accepted = ledger.debit_result_transfer(reservation_id,
-                                    provider=provider,
-                                    attempt_id=f"mixed-{shape}-{reservation_id}-{provider}-part-{part_index}",
-                                    maximum_payload_bytes=1)
+                                accepted = measured_call("debit_result_transfer", lambda:
+                                    ledger.debit_result_transfer(reservation_id,
+                                        provider=provider,
+                                        attempt_id=f"mixed-{shape}-{reservation_id}-{provider}-part-{part_index}",
+                                        maximum_payload_bytes=1))
                                 row["debits"].append({"accepted": accepted,
                                     "elapsed_seconds": time.monotonic() - started})
                             return row
@@ -2364,6 +2416,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                                 settings["ledger"]["scope_id"], stage["controller_session_id"],
                                 task[0], task[1], task[2], "one-process"),
                             mixed_tasks))
+                    print("ARCHIVE_DEBIT_MIXED_COMPONENT_OBSERVATIONS=" + json.dumps({
+                        "two_process_2x3": two_process_rows,
+                        "one_process_6": one_process_rows}, sort_keys=True))
                     for row in two_process_rows + one_process_rows:
                         if (row.get("fit_eligible") is not True
                                 or len(row.get("debits", [])) != 2

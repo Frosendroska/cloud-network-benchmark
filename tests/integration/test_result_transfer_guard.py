@@ -289,7 +289,7 @@ def test_check_stage_fit_revalidation_scope_resets_and_rechecks_live_source(tmp_
 
     first = book.check_stage_fit(rid, stage="retrieval", remaining=remaining)
     assert first.eligible
-    assert len(begins) == len(ends) == 2  # inspect lock scope plus fresh revalidation scope
+    assert len(begins) == len(ends) == 1  # ledger read and revalidation share one lock scope
     assert _SOURCE_VALIDATION_CACHE.get() is None
 
     record = book.inspect()["reservations"][rid]
@@ -297,7 +297,7 @@ def test_check_stage_fit_revalidation_scope_resets_and_rechecks_live_source(tmp_
     authority_path.write_bytes(authority_path.read_bytes() + b" ")
     second = book.check_stage_fit(rid, stage="retrieval", remaining=remaining)
     assert not second.eligible and "financial_source_changed" in second.reason_codes
-    assert len(begins) == len(ends) == 5
+    assert len(begins) == len(ends) == 3
     assert _SOURCE_VALIDATION_CACHE.get() is None
 
     def fail_revalidation(*_args, **_kwargs):
@@ -305,7 +305,7 @@ def test_check_stage_fit_revalidation_scope_resets_and_rechecks_live_source(tmp_
     monkeypatch.setattr(admission_module, "revalidate_financial_record", fail_revalidation)
     failed = book.check_stage_fit(rid, stage="retrieval", remaining=remaining)
     assert not failed.eligible and failed.reason_codes == ("synthetic-revalidation-failure",)
-    assert len(begins) == len(ends) == 7
+    assert len(begins) == len(ends) == 4
     assert _SOURCE_VALIDATION_CACHE.get() is None
 
 
