@@ -53,6 +53,7 @@ def test_iperf_patch_samples_one_receiver_counter_and_stops_workers_before_final
     assert "atomic_load_explicit(&rp->bytes_received, memory_order_relaxed)" in text
     assert "rp->bytes_received_interval_base = rp->bytes_received_omit;" in text
     assert "received_interval_bytes = received_snapshot - rp->bytes_received_interval_base;" in text
+    assert "if (!(sp->test->role == 's' && !sp->sender && sp->test->protocol->id == Ptcp))" in text
     assert "sp->result->bytes_received_this_interval += r;" in text
 
     server = text[text.index("--- a/src/iperf_server_api.c"):]
