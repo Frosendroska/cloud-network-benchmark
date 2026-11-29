@@ -2869,12 +2869,6 @@ class BudgetLedger:
             if working_source is not None:
                 working_source, working_card, working_pair_snapshot = _validated_continuation_working_allocation(
                     financial_plans, inputs, self.scope_id, self.utc_now())
-                from .financial_controls import validate_continuation_working_allocation_baseline
-                try:
-                    validate_continuation_working_allocation_baseline(working_source,
-                        state=state, raw_sha256=raw_sha, scope_id=self.scope_id)
-                except FinancialError:
-                    raise ValueError("ledger snapshot changed or correction receipt is invalid; refresh the standing-allocation Source") from None
             if current and current.get("sha256") == inputs.payload_sha256:
                 if working_source is not None:
                     authority_sha = working_pair_snapshot.get("authority", {}).get("sha256")
@@ -2892,6 +2886,16 @@ class BudgetLedger:
                         return state
                 else:
                     return state
+            if working_source is not None:
+                # A same-source, same-intent replay is recognized above using
+                # the persisted standing record. Every first application or
+                # mismatched intent still requires the exact original baseline.
+                from .financial_controls import validate_continuation_working_allocation_baseline
+                try:
+                    validate_continuation_working_allocation_baseline(working_source,
+                        state=state, raw_sha256=raw_sha, scope_id=self.scope_id)
+                except FinancialError:
+                    raise ValueError("ledger snapshot changed or correction receipt is invalid; refresh the standing-allocation Source") from None
             if o32_source is not None:
                 o32_payload = o32_source.json()
                 expected_ledger = o32_payload.get("current_closed_ledger", {})

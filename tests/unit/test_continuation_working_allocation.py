@@ -241,6 +241,7 @@ def test_standing_reconciliation_history_records_pre_withdrawal_balance(tmp_path
         ledger._write(state)
     finally:
         _release_ledger_lock(fd)
+    original_ledger_sha = hashlib.sha256(ledger.path.read_bytes()).hexdigest()
 
     changed = json.loads(json.dumps(original.payload))
     changed["funding"].update(primary="11", replacements="0", tax="0",
@@ -250,10 +251,15 @@ def test_standing_reconciliation_history_records_pre_withdrawal_balance(tmp_path
     updated_costs = load_cost_inputs(cost_path)
     source = _source(tmp_path / "SYNTHETIC-standing-source.json", _payload())
     pair_snapshot = {"authority": {"sha256": "a" * 64}, "stage_id": "TEMP-STAGE"}
+    baseline_checks = []
     monkeypatch.setattr(admission, "_validated_continuation_working_allocation",
         lambda *args, **kwargs: (source, SimpleNamespace(), pair_snapshot))
+    def require_original_baseline(_ref, *, state, raw_sha256, scope_id):
+        baseline_checks.append(raw_sha256)
+        if raw_sha256 != original_ledger_sha or scope_id != "thesis-primary":
+            raise fc.FinancialError("financial_amendment_invalid")
     monkeypatch.setattr(fc, "validate_continuation_working_allocation_baseline",
-        lambda *args, **kwargs: None)
+        require_original_baseline)
     monkeypatch.setattr(admission, "_validate_cost_envelopes",
         lambda *_args: (Decimal("14.4"),
             {"primary": Decimal("11"), "uncertainty": Decimal("3.4")}, {}))
@@ -272,6 +278,20 @@ def test_standing_reconciliation_history_records_pre_withdrawal_balance(tmp_path
         "replacements": "0", "tax": "0", "uncertainty": "3.4", "optional": "0"}
     assert record["unused_funding_withdrawn_usd"] == {"primary": "4",
         "replacements": "0", "tax": "0", "uncertainty": "0", "optional": "0"}
+    committed_bytes = ledger.path.read_bytes()
+    pair_snapshot["stage_id"] = "WRONG-TEMP-STAGE"
+    with pytest.raises(ValueError, match="ledger snapshot changed or correction receipt is invalid"):
+        ledger.reconcile_cost_source(updated_costs, review,
+            continuation_working_allocation_amendment=source.model_dump(mode="json"),
+            financial_plans=[(SimpleNamespace(), SimpleNamespace())])
+    assert ledger.path.read_bytes() == committed_bytes
+    pair_snapshot["stage_id"] = "TEMP-STAGE"
+    replay = ledger.reconcile_cost_source(updated_costs, review,
+        continuation_working_allocation_amendment=source.model_dump(mode="json"),
+        financial_plans=[(SimpleNamespace(), SimpleNamespace())])
+    assert replay == reconciled
+    assert ledger.path.read_bytes() == committed_bytes
+    assert baseline_checks == [original_ledger_sha, hashlib.sha256(committed_bytes).hexdigest()]
 
 
 def test_o32_descended_positive_topup_without_standing_source_is_atomic_rejection(
