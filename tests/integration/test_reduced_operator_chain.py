@@ -2253,11 +2253,122 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     result = None
     try:
         driver = CampaignDriver(clock=lifecycle_clock, sleep=lifecycle_clock.sleep)
+        if os.environ.get("CNB_ARCHIVE_DEBIT_COMPONENT_ONLY") == "1":
+            if not machine_plan_mode:
+                raise AssertionError("component-only mode requires the existing machine-plan test mode")
+            component_ledger_for_component = BudgetLedger(ledger_path_for_trace,
+                scope_id=settings["ledger"]["scope_id"], utc_now=lambda: now,
+                controller_session_id=stage["controller_session_id"])
+
+            def component_dispatch(activated_stage):
+                import multiprocessing
+                before_activation = component_ledger_for_component._read()
+                original_reservations = set(before_activation["reservations"])
+                component_reservations = driver._pre_admit_acceptance_pair(
+                    activated_stage["entries"], activated_stage)
+                if len(component_reservations) != 2 or len(set(component_reservations)) != 2:
+                    raise AssertionError("component pre-admission did not produce two parent reservations")
+                component_ledger = component_ledger_for_component
+                after_reserve = component_ledger._read()
+                before_component = after_reserve
+                if any(after_reserve["reservations"].get(key) != before_activation["reservations"].get(key)
+                        for key in original_reservations):
+                    raise AssertionError("production pre-admission changed a pre-existing reservation row")
+                ledger_temp = Path(settings["ledger"]["path"]).resolve()
+                if not ledger_temp.is_relative_to(tmp_path.resolve()):
+                    raise AssertionError("component ledger escaped pytest TEMP")
+                tasks = []
+                for reservation_id in component_reservations:
+                    record = before_component["reservations"][reservation_id]
+                    for provider in ("aws", "azure", "gcp"):
+                        if provider not in record.get("result_transfer", {}):
+                            raise AssertionError("component parent lacks a provider transfer allowance")
+                        for part_index in range(2):
+                            tasks.append((reservation_id, provider, part_index))
+
+                def debit_worker(path, scope_id, session_id, clock_now, worker_tasks, output):
+                    from cloud_network_benchmark.admission import BudgetLedger
+                    from concurrent.futures import ThreadPoolExecutor
+                    ledger = BudgetLedger(Path(path), scope_id=scope_id,
+                        utc_now=lambda: clock_now, controller_session_id=session_id)
+                    def debit_one(task):
+                        reservation_id, provider, part_index = task
+                        started = time.monotonic()
+                        try:
+                            accepted = ledger.debit_result_transfer(reservation_id,
+                                provider=provider,
+                                attempt_id=f"component-{reservation_id}-{provider}-part-{part_index}",
+                                maximum_payload_bytes=1)
+                            return {"provider": provider, "accepted": accepted,
+                                "elapsed_seconds": time.monotonic() - started}
+                        except BaseException as exc:
+                            return {"provider": provider, "elapsed_seconds": time.monotonic() - started,
+                                "exception_type": type(exc).__name__, "exception": str(exc)}
+                    with ThreadPoolExecutor(max_workers=3) as pool:
+                        output.put(list(pool.map(debit_one, worker_tasks)))
+
+                context = multiprocessing.get_context("fork")
+                result_queue = context.Queue()
+                workers = []
+                for process_index in range(2):
+                    proc = context.Process(target=debit_worker, args=(
+                        str(ledger_path_for_trace), settings["ledger"]["scope_id"],
+                        activated_stage["controller_session_id"], now,
+                        tasks[process_index * 6:(process_index + 1) * 6], result_queue))
+                    proc.start()
+                    workers.append(proc)
+                component_results = [result_queue.get(timeout=90) for _ in workers]
+                for proc in workers:
+                    proc.join(timeout=90)
+                    if proc.exitcode != 0:
+                        raise AssertionError(f"component debit worker exited {proc.exitcode}")
+                flat_results = [row for batch in component_results for row in batch]
+                print("ARCHIVE_DEBIT_COMPONENT=" + json.dumps({
+                    "scope": "component_only_TEMP_ledger_no_provider_or_cleanup",
+                    "calls": flat_results}, sort_keys=True))
+                if len(flat_results) != 12 or any(row.get("accepted") is not True for row in flat_results):
+                    raise AssertionError("component-only concurrent debit calls did not all succeed")
+                after_component = component_ledger._read()
+                for reservation_id in component_reservations:
+                    for provider in ("aws", "azure", "gcp"):
+                        for part_index in range(2):
+                            attempt_id = f"component-{reservation_id}-{provider}-part-{part_index}"
+                            if (after_component["reservations"][reservation_id]["result_transfer"]
+                                    [provider]["attempts"].get(attempt_id) != 1):
+                                raise AssertionError("component debit was not durably recorded")
+                duplicate = component_ledger.debit_result_transfer(component_reservations[0],
+                    provider="aws",
+                    attempt_id=f"component-{component_reservations[0]}-aws-part-0",
+                    maximum_payload_bytes=1)
+                if duplicate is not False:
+                    raise AssertionError("component duplicate attempt was not rejected")
+                if any(after_component["reservations"].get(key) != before_component["reservations"].get(key)
+                        for key in original_reservations):
+                    raise AssertionError("component debits changed another reservation row")
+                if (after_component["funding_remaining"] != before_component["funding_remaining"]
+                        or after_component["source_history"][:len(before_component["source_history"])]
+                            != before_component["source_history"]
+                        or after_component.get("history", [])[:len(before_component.get("history", []))]
+                            != before_component.get("history", [])):
+                    raise AssertionError("component debits changed funding or retained history")
+                if native_history and Path(native_history_source).read_bytes() != native_history_bytes:
+                    raise AssertionError("component-only run changed the pinned native snapshot bytes")
+                print("COMPONENT_ONLY_COMPLETE")
+                return {"component_only": True, "reservations": len(component_reservations)}
+
+            driver.dispatch = component_dispatch
         result = driver.activate_frozen_draft(bundle_path, stage_id=stage["stage_id"],
             settings_path=settings_path, execute=True, root=repository_root,
             acceptance_plan_authority_path=machine_authority_path)
+        if os.environ.get("CNB_ARCHIVE_DEBIT_COMPONENT_ONLY") == "1":
+            if not isinstance(result, dict) or not result.get("dispatch", {}).get("component_only"):
+                raise AssertionError("component-only activation did not reach its isolated dispatch seam")
+            pytest.skip("COMPONENT_ONLY_COMPLETE; no lifecycle dispatched")
     except BaseException as exc:
         activation_error = exc
+    if (os.environ.get("CNB_ARCHIVE_DEBIT_COMPONENT_ONLY") == "1"
+            and isinstance(activation_error, pytest.skip.Exception)):
+        raise activation_error
     join_error = None
     try:
         cli_boundary.join_all(timeout=150.0)
