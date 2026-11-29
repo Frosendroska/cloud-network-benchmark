@@ -1540,6 +1540,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             continuation_working_allocation_amendment=standing_source_ref,
             financial_plans=financial_plans)
         after_state = temp_ledger._read()
+        actual_after = {bucket: Decimal(str(after_state["funding_remaining"].get(bucket, "0")))
+            for bucket in funding_buckets}
         if (first_result.get("revision") != before_revision + 1
                 or after_state["revision"] != before_revision + 1):
             raise AssertionError("standing reconciliation must append exactly one TEMP ledger revision")
@@ -1560,8 +1562,6 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             standing_record.get("funding_after_reconciliation_usd", {}).items()}
         recorded_withdrawal = {bucket: Decimal(str(value)) for bucket, value in
             standing_record.get("unused_funding_withdrawn_usd", {}).items()}
-        actual_after = {bucket: Decimal(str(after_state["funding_remaining"].get(bucket, "0")))
-            for bucket in funding_buckets}
         expected_withdrawal = {bucket: max(before_free.get(bucket, Decimal("0"))
             - actual_after[bucket], Decimal("0")) for bucket in funding_buckets}
         if (recorded_before != before_free or recorded_after != actual_after
