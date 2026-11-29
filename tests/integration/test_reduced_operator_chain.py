@@ -2258,6 +2258,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 raise AssertionError("component-only mode requires the existing machine-plan test mode")
             component_ledger_for_component = BudgetLedger(ledger_path_for_trace,
                 scope_id=settings["ledger"]["scope_id"], utc_now=lambda: now,
+                monotonic_now=time.monotonic,
                 controller_session_id=stage["controller_session_id"])
 
             def component_dispatch(activated_stage):
@@ -2290,7 +2291,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                     from cloud_network_benchmark.admission import BudgetLedger
                     from concurrent.futures import ThreadPoolExecutor
                     ledger = BudgetLedger(Path(path), scope_id=scope_id,
-                        utc_now=lambda: clock_now, controller_session_id=session_id)
+                        utc_now=lambda: clock_now, monotonic_now=time.monotonic,
+                        controller_session_id=session_id)
                     def debit_one(task):
                         reservation_id, provider, part_index = task
                         started = time.monotonic()
