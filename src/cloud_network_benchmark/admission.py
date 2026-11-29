@@ -2737,12 +2737,22 @@ class BudgetLedger:
                 history_record["o32_financial_amendment"] = {
                     key: value.model_dump() for key, value in o32_source_refs.items()}
             if working_source is not None:
+                funding_buckets = ("primary", "replacements", "tax", "uncertainty", "optional")
+                funding_before = {key: _decimal(state.get("funding_remaining", {}).get(key, "0"))
+                    for key in funding_buckets}
+                funding_after = {key: _decimal(updated.get(key, "0")) for key in funding_buckets}
                 standing_record = {"source_sha256": working_source.sha256,
                     "intent": {"authority_sha256": authority_sha, "stage_id": stage_id},
                     "baseline_ledger_sha256": working_source.json()["current_closed_ledger"]["sha256"],
                     "cost_source_sha256": inputs.payload_sha256,
                     "incremental_funding_usd": {key: str(value)
-                        for key, value in incremental_funding.items()}}
+                        for key, value in incremental_funding.items()},
+                    "funding_before_usd": {key: str(value) for key, value in funding_before.items()},
+                    "funding_after_reconciliation_usd": {key: str(value)
+                        for key, value in funding_after.items()},
+                    "unused_funding_withdrawn_usd": {key: str(max(
+                        funding_before.get(key, Decimal("0")) - funding_after.get(key, Decimal("0")),
+                        Decimal("0"))) for key in set(funding_before) | set(funding_after)}}
                 source_record["continuation_working_allocation"] = standing_record
                 history_record["continuation_working_allocation"] = standing_record
             state["active_cost_source"] = source_record

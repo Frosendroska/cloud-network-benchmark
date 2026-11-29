@@ -105,6 +105,7 @@ def _dynamic_payload(tmp_path):
         "evidence_source": evidence.model_dump(mode="json"),
         "removed_by_bucket": {"primary": "1.25"},
         "prior_released_usd": "0", "prior_released_by_bucket": {},
+        "funding_disposition": "return_to_remaining",
         "batch_idempotency_key": "TEMP-CORRECTION-BATCH",
     }
     event_digest = hashlib.sha256(json.dumps(event_payload, sort_keys=True).encode()).hexdigest()
@@ -116,7 +117,10 @@ def _dynamic_payload(tmp_path):
         "scope_id": "thesis-primary",
         "pre_correction_closed_ledger": pre,
         "post_correction_closed_ledger": post,
-        "post_correction_funding_remaining": {"primary": "0", "uncertainty": "0"},
+        "pre_correction_funding_remaining": {"primary": "0", "uncertainty": "0",
+            "tax": "0", "replacements": "0", "optional": "0"},
+        "post_correction_funding_remaining": {"primary": "1.25", "uncertainty": "0",
+            "tax": "0", "replacements": "0", "optional": "0"},
         "events": [{"event_id": event_id, "digest": event_digest,
             "reservation_id": "reservation-temp"}],
     })
@@ -131,7 +135,8 @@ def _dynamic_payload(tmp_path):
     state = {
         "scope_id": "thesis-primary", "revision": post["revision"],
         "cleanup_open": [], "cleanup_blocked": [], "budget_blocked": [],
-        "funding_remaining": {"primary": "0", "uncertainty": "0"},
+        "funding_remaining": {"primary": "1.25", "uncertainty": "0",
+            "tax": "0", "replacements": "0", "optional": "0"},
         "events": {event_id: {"digest": event_digest, "payload": event_payload}},
         "reservations": {"reservation-temp": {
             "partial_liability_revaluation": {"event_id": event_id, "payload": event_payload},
@@ -166,7 +171,7 @@ def test_corrected_baseline_requires_pinned_instruction_and_receipt_event_chain(
         fc.validate_continuation_working_allocation_baseline(ref, state=open_state,
             raw_sha256=post["sha256"], scope_id="thesis-primary")
     wrong_free = json.loads(json.dumps(state))
-    wrong_free["funding_remaining"]["primary"] = "0.01"
+    wrong_free["funding_remaining"]["primary"] = "1.26"
     with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
         fc.validate_continuation_working_allocation_baseline(ref, state=wrong_free,
             raw_sha256=post["sha256"], scope_id="thesis-primary")

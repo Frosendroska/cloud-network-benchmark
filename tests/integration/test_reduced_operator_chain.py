@@ -1440,6 +1440,19 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             standing_record.get("incremental_funding_usd", {}).items()}
         if recorded_delta != expected_increment:
             raise AssertionError("standing reconciliation history does not record exact component funding")
+        recorded_before = {bucket: Decimal(str(value)) for bucket, value in
+            standing_record.get("funding_before_usd", {}).items()}
+        recorded_after = {bucket: Decimal(str(value)) for bucket, value in
+            standing_record.get("funding_after_reconciliation_usd", {}).items()}
+        recorded_withdrawal = {bucket: Decimal(str(value)) for bucket, value in
+            standing_record.get("unused_funding_withdrawn_usd", {}).items()}
+        actual_after = {bucket: Decimal(str(after_state["funding_remaining"].get(bucket, "0")))
+            for bucket in funding_buckets}
+        expected_withdrawal = {bucket: max(before_free.get(bucket, Decimal("0"))
+            - actual_after[bucket], Decimal("0")) for bucket in funding_buckets}
+        if (recorded_before != before_free or recorded_after != actual_after
+                or recorded_withdrawal != expected_withdrawal):
+            raise AssertionError("standing reconciliation history does not account for surplus withdrawal")
         for state_key in ("reservations", "events", "claims", "campaign_claims"):
             if after_state.get(state_key) != before_state.get(state_key):
                 raise AssertionError(f"standing funding reconciliation changed existing {state_key}")

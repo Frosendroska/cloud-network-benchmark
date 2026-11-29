@@ -404,13 +404,16 @@ def validate_continuation_working_allocation_baseline(ref: Source, *, state: Map
             or state.get('budget_blocked') not in ([], None)):
         raise FinancialError('financial_amendment_invalid')
     declared = receipt.get('events')
+    pre_free = receipt.get('pre_correction_funding_remaining')
     expected_free = receipt.get('post_correction_funding_remaining')
-    if (not isinstance(expected_free, Mapping)
+    if (not isinstance(pre_free, Mapping) or not isinstance(expected_free, Mapping)
+            or set(pre_free) != set(expected_free)
             or set(expected_free) != set(state.get('funding_remaining', {}))
-            or {key: amount(value) for key, value in expected_free.items()}
-               != {key: amount(value) for key, value in state.get('funding_remaining', {}).items()}):
+            or any(not isinstance(value, (str, int, Decimal)) for value in pre_free.values())
+            or any(not isinstance(value, (str, int, Decimal)) for value in expected_free.values())):
         raise FinancialError('financial_amendment_invalid')
     event_ids = set()
+    returned_by_bucket = {key: Decimal(0) for key in expected_free}
     for row in declared:
         if not isinstance(row, Mapping):
             raise FinancialError('financial_amendment_invalid')
@@ -456,9 +459,16 @@ def validate_continuation_working_allocation_baseline(ref: Source, *, state: Map
         if (not idem or event_id != expected_event_id
                 or not isinstance(event_payload.get('removed_by_bucket'), Mapping)
                 or not event_payload.get('removed_by_bucket')
+                or event_payload.get('funding_disposition') != 'return_to_remaining'
                 or sum((amount(v) for v in event_payload['removed_by_bucket'].values()), Decimal(0)) <= 0):
             raise FinancialError('financial_amendment_invalid')
         removed = {key: amount(value) for key, value in event_payload['removed_by_bucket'].items()}
+        if (set(removed) - {'primary'} or any(value <= 0 for value in removed.values())):
+            raise FinancialError('financial_amendment_invalid')
+        for bucket, value in removed.items():
+            if bucket not in returned_by_bucket:
+                raise FinancialError('financial_amendment_invalid')
+            returned_by_bucket[bucket] += value
         prior_by_bucket = {key: amount(value) for key, value in
             event_payload.get('prior_released_by_bucket', {}).items()}
         current_by_bucket = {key: amount(value) for key, value in
@@ -476,6 +486,12 @@ def validate_continuation_working_allocation_baseline(ref: Source, *, state: Map
         and event['payload'].get('expected_ledger_sha256')
             == receipt.get('pre_correction_closed_ledger', {}).get('sha256')}
     if actual_ids != event_ids:
+        raise FinancialError('financial_amendment_invalid')
+    expected_after = {key: amount(pre_free[key]) + returned_by_bucket[key]
+        for key in returned_by_bucket}
+    if (expected_after != {key: amount(value) for key, value in expected_free.items()}
+            or expected_after != {key: amount(value)
+                for key, value in state.get('funding_remaining', {}).items()}):
         raise FinancialError('financial_amendment_invalid')
 
 
