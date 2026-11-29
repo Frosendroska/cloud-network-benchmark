@@ -822,6 +822,12 @@ def build_admission_request(*, campaign: Any, parent: Any, children: dict[str, A
     return request, plan
 
 
+def _effective_financial_runtime(runtime: dict[str, Any]) -> dict[str, Any]:
+    """Remove independently source-bound metadata injected after frozen runtime load."""
+    return {k: v for k, v in runtime.items()
+        if k not in {"approval_evidence", "runtime_source", "sleep", "acceptance_plan_authority"}}
+
+
 def _financial_runtime_binding(runtime, children):
     """Bind actual executable/template bytes, effective settings and initialized revision.
 
@@ -866,8 +872,7 @@ def _financial_runtime_binding(runtime, children):
                 or hashlib.sha256(bundle_path.read_bytes()).hexdigest() != bundle.sha256):
             raise ValueError("prebuilt tool bundle changed after runtime admission validation")
         sources[str(bundle_path)] = bundle.sha256
-    effective_runtime = {k: v for k, v in runtime.items()
-        if k not in {"approval_evidence", "runtime_source", "sleep"}}
+    effective_runtime = _effective_financial_runtime(runtime)
     effective_auxiliary = effective_runtime.get("azure_auxiliary_cleanup")
     if isinstance(effective_auxiliary, dict):
         effective_auxiliary = dict(effective_auxiliary)
@@ -1047,6 +1052,11 @@ def build_runtime(*, campaign: Any, parent: Any, children: dict[str, Any],
 
     cleanup_references: dict[str, str] = {}
     def workflow_factory(reservation: Any):
+        machine_authority = runtime.get("acceptance_plan_authority")
+        if machine_authority is not None:
+            machine_authority = {**machine_authority,
+                "reservation_expires_at": reservation.expires_at.value.isoformat(),
+                "private_root": str(Path(private_root).resolve(strict=True))}
         actual_stages = stages
         if actual_stages is None:
             from .lifecycle_remote import build_provider_remote_stages
@@ -1064,7 +1074,8 @@ def build_runtime(*, campaign: Any, parent: Any, children: dict[str, Any],
         workflows = build_provider_workflows(campaign=campaign, parent=parent,
             children=children, costs=costs, runtime=runtime, reservation=reservation,
             ledger=ledger, runner=runner, clock=clock, stages=actual_stages,
-            private_root=private_root, cleanup_references=cleanup_references)
+            private_root=private_root, cleanup_references=cleanup_references,
+            acceptance_plan_authority=machine_authority)
 
         # A normal provider cleanup must close the same F11 liability that a
         # cleanup-only restart would reconcile. Keep this in the production
@@ -1128,11 +1139,38 @@ def build_runtime(*, campaign: Any, parent: Any, children: dict[str, Any],
         "recovery_path": Path(private_root) / "lifecycle-recovery.json"}
 
 
+
+def _provider_machine_authority(authority: dict[str, Any] | None, provider: str) -> dict[str, Any] | None:
+    """Bind the opt-in authority to one of the exact paired acceptance children."""
+    if authority is None:
+        return None
+    if provider not in {"aws", "azure", "gcp"}:
+        raise ValueError("machine saved-plan authority does not permit this provider")
+    if authority.get("entry_id") not in {"V-S1", "V-S3"}:
+        raise ValueError("machine saved-plan authority does not permit this acceptance entry")
+    reference = authority.get("authority_ref")
+    path = Path(reference.get("path", "")) if isinstance(reference, dict) else Path("")
+    if (not isinstance(reference, dict) or path.is_symlink() or not path.is_file()
+            or hashlib.sha256(path.read_bytes()).hexdigest() != reference.get("sha256")):
+        raise ValueError("acceptance machine authority is missing or changed before provider setup")
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("acceptance machine authority is unreadable before provider setup") from exc
+    entries = document.get("entries") if isinstance(document, dict) else None
+    if (not isinstance(entries, dict) or set(entries) != {"V-S1", "V-S3"}
+            or any(not isinstance(row, dict) or set(row.get("providers", {})) != {"aws", "azure", "gcp"}
+                for row in entries.values())
+            or provider not in entries[authority["entry_id"]]["providers"]):
+        raise ValueError("acceptance machine authority does not bind both parents and all six providers")
+    return authority
+
 def build_provider_workflows(*, campaign: Any, parent: Any, children: dict[str, Any],
         costs: Any, runtime: dict[str, Any], reservation: Any, ledger: Any,
         runner: Any, clock: Any, stages: dict[str, Any] | None, private_root: Path,
         cleanup_references: dict[str, str] | None = None,
-        cleanup_only: bool = False) -> dict[str, Any]:
+        cleanup_only: bool = False,
+        acceptance_plan_authority: dict[str, Any] | None = None) -> dict[str, Any]:
     """Bind every selected provider to one accepted F11 reservation and claim barrier."""
     from datetime import timedelta
     from math import ceil
@@ -1170,6 +1208,7 @@ def build_provider_workflows(*, campaign: Any, parent: Any, children: dict[str, 
     requests = {}
     options_by_provider = {}
     for provider, child in children.items():
+        provider_authority = _provider_machine_authority(acceptance_plan_authority, provider)
         if child.mode != campaign.mode or child.execution_state != "initialized":
             raise ValueError("default provider factory requires matching unlaunched initialized children")
         row = runtime["providers"][provider]
@@ -1244,6 +1283,7 @@ def build_provider_workflows(*, campaign: Any, parent: Any, children: dict[str, 
                 expiry_role_permissions_boundary_arn=config.get("expiry_role_permissions_boundary_arn"),
                 plan_review_timeout_seconds=_plan_review_timeout_seconds(config, runtime.get("workflow_profile")),
                 plan_review_admission_path=runtime.get("plan_review_admission_path"),
+                acceptance_plan_authority=provider_authority,
                 cleanup_routine_seconds=600 if runtime.get("workflow_profile") else None,
                 cleanup_absence_seconds=60 if runtime.get("workflow_profile") else None)
             driver = AwsProviderDriver(runner, settings, clock=clock.utc_now)
@@ -1283,7 +1323,8 @@ def build_provider_workflows(*, campaign: Any, parent: Any, children: dict[str, 
             settings = GcpRuntimeSettings(**settings_args,
                 registration_timeout_seconds=runtime.get("provider_registration_timeout_seconds", 180),
                 plan_review_timeout_seconds=_plan_review_timeout_seconds(config, runtime.get("workflow_profile")),
-                plan_review_admission_path=runtime.get("plan_review_admission_path"))
+                plan_review_admission_path=runtime.get("plan_review_admission_path"),
+                acceptance_plan_authority=provider_authority)
             driver = GcpProviderDriver(runner, settings, clock=clock.utc_now,
                 monotonic_clock=clock.monotonic)
             trigger = reservation.expires_at.value - timedelta(seconds=provider_lead_seconds(
@@ -1349,6 +1390,7 @@ def build_provider_workflows(*, campaign: Any, parent: Any, children: dict[str, 
                 command_timeout_seconds=config["command_timeout_seconds"], expiry_cost_input=price,
                 plan_review_timeout_seconds=_plan_review_timeout_seconds(config, runtime.get("workflow_profile")),
                 plan_review_admission_path=runtime.get("plan_review_admission_path"),
+                acceptance_plan_authority=provider_authority,
                 azure_auxiliary_cleanup=_azure_auxiliary_for_child(runtime, child, deployment))
             name, ids = azure_provider._validate_request(deployment, options,
                 reservation.cap_started_at.value, None, check_live_clock=False)

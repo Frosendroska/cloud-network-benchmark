@@ -85,6 +85,7 @@ class GcpRuntimeSettings(StrictModel):
     primary_review_decision: Optional[StructuredEvidence] = None
     plan_review_timeout_seconds: int = Field(default=0, ge=0, le=600)
     plan_review_admission_path: Optional[Path] = Field(default=None, exclude_if=lambda value: value is None)
+    acceptance_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
     command_timeout_seconds: int = Field(default=120, gt=0, le=1800)
     registration_timeout_seconds: int = Field(default=180, gt=0, le=600)
 
@@ -1374,7 +1375,8 @@ class GcpProviderDriver:
             from ..terraform_plan import reviewed_apply
             return reviewed_apply(request, execute, review_seconds=self.settings.plan_review_timeout_seconds,
                 command_timeout_seconds=command_limit,
-                review_admission_path=self.settings.plan_review_admission_path)
+                review_admission_path=self.settings.plan_review_admission_path,
+                machine_authority=self.settings.acceptance_plan_authority)
         return execute(request)
 
     def _record_command(self, request: CommandRequest, result: CommandResult) -> None:

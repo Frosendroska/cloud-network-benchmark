@@ -83,7 +83,7 @@ class _ActualCliPopenBoundary:
             raise AssertionError("known CLI subprocess requires the campaign's actual output log")
         output_fd = os.dup(stdout.fileno())
         output = os.fdopen(output_fd, "ab", buffering=0)
-        process = SimpleNamespace(pid=next(self._pids), returncode=None, thread=None)
+        process = SimpleNamespace(pid=next(self._pids), returncode=None, thread=None, command=command)
 
         def invoke():
             captured = io.StringIO()
@@ -417,6 +417,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     native_history = native_history_source is not None
     v2_pair_reuse_temp = os.environ.get("CNB_V2_PAIR_REUSE_TEMP_TEST") == "1"
     o32_current_history_temp = os.environ.get("CNB_O32_CURRENT_HISTORY_TEMP_TEST") == "1"
+    machine_plan_mode = os.environ.get("CNB_S1S3_MACHINE_PLAN_TEMP_TEST") == "1"
     standing_first_allocation_temp = os.environ.get(
         "CNB_STANDING_FIRST_ALLOCATION_TEMP_TEST") == "1"
     standing_corrected_temp = os.environ.get(
@@ -1733,6 +1734,30 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         missing_prerequisites={stage["stage_id"]: ["paid_authorization"]},
         preparer=prepare_stage)
     draft = load_and_verify_draft(bundle_path)
+    machine_authority_path = None
+    if machine_plan_mode:
+        from cloud_network_benchmark.acceptance_plan_authority import build_authority_payload
+        frozen_acceptance = next(row for row in draft["stages"] if row["stage_id"] == stage["stage_id"])
+        validity = {"not_before_utc": "2020-01-01T00:00:00+00:00",
+            "not_after_utc": "2035-01-01T00:00:00+00:00"}
+        proposal = build_authority_payload(draft=draft, stage=frozen_acceptance,
+            repository_root=repository_root, validity_utc=validity)
+        authority_id = "SYNTHETIC-TEST-ONLY-PAIRED-S1-S3"
+        decision_source = {"decision": "approved", "authority_id": authority_id,
+            "stage_id": proposal["stage_id"], "draft_sha256": proposal["draft_sha256"],
+            "scope_sha256": proposal["scope_sha256"],
+            "implementation_source_sha256": proposal["implementation_source_sha256"],
+            "test_only": True}
+        decision_path = Path(settings["state_root"]) / "synthetic-human-decision.json"
+        decision_path.write_text(json.dumps(decision_source, sort_keys=True), encoding="utf-8")
+        decision_sha = hashlib.sha256(decision_path.read_bytes()).hexdigest()
+        authority = {**proposal, "approval_status": "approved", "authority_id": authority_id,
+            "decision_source_path": str(decision_path), "decision_source_sha256": decision_sha}
+        machine_authority_path = Path(settings["state_root"]) / "synthetic-machine-authority.json"
+        machine_authority_path.write_text(json.dumps(authority, sort_keys=True), encoding="utf-8")
+        from cloud_network_benchmark.acceptance_plan_authority import validate_activation_authority
+        validate_activation_authority(path=machine_authority_path, draft=draft,
+            stage=frozen_acceptance, repository_root=repository_root)
     assert draft["stages"][0]["stage_id"] == stage["stage_id"]
     assert draft["stages"][0]["failure_waiver"]["not_tested"] == [
         "V-A-FAIL", "V-Z-FAIL", "V-G-FAIL"]
@@ -2069,13 +2094,20 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     actual_private_roots = Path(stage["state_root"]) / stage["stage_id"]
     reviewer = _OriginalPlanReviewBoundary(private_root=actual_private_roots,
         checkpoint_root=tmp_path / "original-plan-disclosures", stdout_router=routers[0])
-    reviewer.start()
+    if not machine_plan_mode:
+        reviewer.start()
+    else:
+        from cloud_network_benchmark import terraform_plan
+        def forbidden_manual_review(*_args, **_kwargs):
+            raise AssertionError("machine-plan acceptance called await_review")
+        monkeypatch.setattr(terraform_plan, "await_review", forbidden_manual_review)
     activation_error = None
     result = None
     try:
         driver = CampaignDriver(clock=lifecycle_clock, sleep=lifecycle_clock.sleep)
         result = driver.activate_frozen_draft(bundle_path, stage_id=stage["stage_id"],
-            settings_path=settings_path, execute=True, root=repository_root)
+            settings_path=settings_path, execute=True, root=repository_root,
+            acceptance_plan_authority_path=machine_authority_path)
     except BaseException as exc:
         activation_error = exc
     join_error = None
@@ -2084,10 +2116,11 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     except BaseException as exc:
         join_error = exc
     reviewer_join_error = None
-    try:
-        reviewer.stop_and_join(timeout=150.0)
-    except BaseException as exc:
-        reviewer_join_error = exc
+    if not machine_plan_mode:
+        try:
+            reviewer.stop_and_join(timeout=150.0)
+        except BaseException as exc:
+            reviewer_join_error = exc
     if reviewer.errors:
         preserve_failed_stage_results("reviewer_failure")
         failures = [{"request": path, "error": repr(exc),
@@ -2113,8 +2146,13 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     print("ACTUAL_ORIGINAL_PLAN_DISCLOSURES=" + json.dumps(reviewer.disclosures,
         sort_keys=True, default=str))
     print("ACTUAL_CLI_PROCESS_OUTPUTS=" + json.dumps([{"pid": process.pid,
-        "returncode": process.returncode, "output": process.output}
+        "returncode": process.returncode, "output": process.output, "command": process.command}
         for process in cli_boundary.processes], sort_keys=True, default=str))
+    if machine_plan_mode:
+        lifecycle_commands = [process.command for process in cli_boundary.processes
+            if "lifecycle" in process.command]
+        assert len(lifecycle_commands) == 2
+        assert all("--acceptance-plan-authority" in command for command in lifecycle_commands)
     print("ACTUAL_STAGE_FIT_TRACE=" + json.dumps(fit_trace, sort_keys=True, default=str))
     print("ACTUAL_TRANSFER_DEBIT_TRACE=" + json.dumps(transfer_debit_trace, sort_keys=True, default=str))
     print("ACTUAL_ARCHIVE_PUBLISH_ERRORS=" + json.dumps(archive_publish_errors, sort_keys=True))
@@ -2198,6 +2236,12 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 for row in final_journal["entries"].values())):
         raise AssertionError("production replay/reconciliation did not close both acceptance entries: "
             + json.dumps(final_journal, sort_keys=True, default=str))
+    if machine_plan_mode:
+        requests = list(Path(settings["state_root"]).rglob("review-request.json"))
+        decisions = list(Path(settings["state_root"]).rglob("accepted-machine-plan-decision.json"))
+        if requests or len(decisions) != 12:
+            raise AssertionError(f"expected zero manual requests and twelve durable machine receipts; requests={requests}, receipts={len(decisions)}")
+        return
 
     if o32_current_history_temp or standing_first_allocation_temp:
         final_temp_state = temp_ledger._read()
@@ -2454,6 +2498,14 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     assert terraform_requests
     assert all(row.environment.get("TF_CLI_CONFIG_FILE") == str(mirror_config)
         for row in terraform_requests)
-    assert reviewer.disclosures
+    if machine_plan_mode:
+        requests = list(Path(settings["state_root"]).rglob("review-request.json"))
+        decisions = list(Path(settings["state_root"]).rglob("accepted-machine-plan-decision.json"))
+        if requests:
+            raise AssertionError(f"machine-plan acceptance published manual review requests: {requests}")
+        if len(decisions) != 12:
+            raise AssertionError(f"expected 12 accepted machine plan decisions, observed {len(decisions)}")
+    else:
+        assert reviewer.disclosures
     if native_history:
         assert Path(native_history_source).read_bytes() == native_history_bytes

@@ -108,6 +108,7 @@ class AwsRuntimeSettings(StrictModel):
     primary_review_decision: Optional[StructuredEvidence] = None
     plan_review_timeout_seconds: int = Field(default=0, ge=0, le=600)
     plan_review_admission_path: Optional[Path] = Field(default=None, exclude_if=lambda value: value is None)
+    acceptance_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
     command_timeout_seconds: int = Field(default=120, gt=0, le=1800)
     registration_timeout_seconds: int = Field(default=90, gt=0, le=600)
     cleanup_routine_seconds: Optional[int] = Field(default=None, gt=0, le=600, exclude_if=lambda value: value is None)
@@ -2071,7 +2072,8 @@ class AwsProviderDriver:
             from ..terraform_plan import reviewed_apply
             return reviewed_apply(request, execute, review_seconds=self.settings.plan_review_timeout_seconds,
                 command_timeout_seconds=self.settings.command_timeout_seconds,
-                review_admission_path=self.settings.plan_review_admission_path)
+                review_admission_path=self.settings.plan_review_admission_path,
+                machine_authority=self.settings.acceptance_plan_authority)
         return execute(request)
 
     def _aws_json(self, *argv: str, timeout: int | None = None) -> dict[str, Any]:

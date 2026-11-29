@@ -411,7 +411,8 @@ class CampaignDriver:
     def activate_frozen_draft(self, draft_path: Path, *, stage_id: str,
                               settings_path: Path | None = None,
                               root: Path | None = None,
-                              execute: bool = False) -> dict[str, Any]:
+                              execute: bool = False,
+                              acceptance_plan_authority_path: Path | None = None) -> dict[str, Any]:
         """Preflight then activate one frozen stage; preparation is never repeated.
 
         The production activation hook must invoke the supplied ``preflight``
@@ -428,6 +429,14 @@ class CampaignDriver:
         stage = next((row for row in draft["stages"] if row.get("stage_id") == stage_id), None)
         if stage is None:
             raise ValueError("stage_id is not part of this fixed batch draft")
+        machine_authority_ref = None
+        if acceptance_plan_authority_path is not None:
+            if stage.get("stage") != "acceptance":
+                raise ValueError("machine saved-plan authority is limited to the acceptance stage")
+            from .acceptance_plan_authority import validate_activation_authority
+            machine_authority_ref = validate_activation_authority(
+                path=Path(acceptance_plan_authority_path), draft=draft, stage=stage,
+                repository_root=root or Path.cwd())
         settings_file = Path(settings_path or "/etc/cloud-network-benchmark/operator.yaml").resolve(strict=True)
         settings = self.settings_loader(settings_file)
         if not execute:
@@ -553,6 +562,8 @@ class CampaignDriver:
                 raise ValueError("activation changed the frozen private state root or stage ID")
             stage["authorization_binding_sha256"] = finance["financial_binding_sha256"]
             stage["authorization_source_sha256"] = finance["authorization_source_sha256"]
+            if machine_authority_ref is not None:
+                stage["acceptance_plan_authority_ref"] = machine_authority_ref
             stage["repository_root"] = str(root)
             stage["operator_log_path"] = str(settings.get("operator_log_path") or state_root / "campaign.log")
             _write_json(state_root / stage_id / "activated-stage.json", stage)
@@ -1687,6 +1698,19 @@ class CampaignDriver:
             "--execution-scope", "paid_request", "--format", "json"]
         if entry.get("schedule_path"):
             command += ["--schedule", str(entry["schedule_path"]), "--row-id", str(entry["row_id"])]
+        machine_authority = stage.get("acceptance_plan_authority_ref")
+        if machine_authority is not None:
+            command += ["--acceptance-plan-authority", machine_authority["path"],
+                "--acceptance-plan-authority-sha256", machine_authority["sha256"],
+                "--acceptance-stage-id", stage["stage_id"], "--acceptance-entry-id", entry["entry_id"],
+                "--acceptance-draft-sha256", machine_authority["draft_sha256"],
+                "--acceptance-scope-sha256", machine_authority["scope_sha256"],
+                "--acceptance-implementation-source-sha256", machine_authority["implementation_source_sha256"],
+                "--acceptance-config-sha256", str(_digest(entry["config_path"])),
+                "--acceptance-runtime-sha256", str(_digest(entry["runtime_config_path"])),
+                "--acceptance-scheduled-start", str(entry.get("scheduled_start") or "")]
+        if machine_authority is not None and entry.get("schedule_path"):
+            command += ["--acceptance-schedule-sha256", str(_digest(entry["schedule_path"]))]
         run_log = Path(stage["state_root"]) / stage["stage_id"] / f"{entry['entry_id']}.log"
         run_log.parent.mkdir(parents=True, exist_ok=True)
         free_start = _free_bytes(stage.get("results_root"))

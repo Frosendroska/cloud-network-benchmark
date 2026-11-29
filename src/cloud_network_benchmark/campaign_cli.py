@@ -30,6 +30,8 @@ def _parser() -> argparse.ArgumentParser:
     activate.add_argument("--draft", required=True, type=Path)
     activate.add_argument("--stage-id", required=True)
     activate.add_argument("--settings", type=Path)
+    activate.add_argument("--acceptance-plan-authority", type=Path,
+                          help="opt-in source-bound paired S1/S3 saved-plan authority")
     activate.add_argument("--execute", action="store_true",
                           help="required to activate and dispatch after genuine approval and all gates pass")
     status = commands.add_parser("status")
@@ -72,7 +74,8 @@ def main(argv: Sequence[str] | None = None, *, driver: CampaignDriver | None = N
             result = campaign.draft(args.plan, settings_path=args.settings, output_path=args.output)
         elif args.action == "activate":
             result = campaign.activate_frozen_draft(args.draft, stage_id=args.stage_id,
-                settings_path=args.settings, execute=args.execute)
+                settings_path=args.settings, execute=args.execute,
+                acceptance_plan_authority_path=args.acceptance_plan_authority)
         elif args.action == "run":
             result = campaign.run_active(args.state_root)
         else:

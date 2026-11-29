@@ -106,6 +106,7 @@ class AzureRuntimeOptions(StrictModel):
     expiry_cost_input: dict[str, Any]
     plan_review_timeout_seconds: int = Field(default=0, ge=0, le=600)
     plan_review_admission_path: Optional[Path] = Field(default=None, exclude_if=lambda value: value is None)
+    acceptance_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
     timing_profile: Optional[Literal["azure_exp901_sweden_acceptance_v1"]] = Field(
         default=None, exclude_if=lambda value: value is None)
     workflow_profile: Optional[Literal["all_cloud_acceptance_v1", "all_cloud_calibration_v1", "all_cloud_failure_acceptance_v1"]] = Field(
@@ -1240,7 +1241,8 @@ def _command(runner: CommandRunner, options: AzureRuntimeOptions, root: Path, ar
         result = reviewed_apply(req, execute, review_seconds=options.plan_review_timeout_seconds,
             command_timeout_seconds=int(options.command_timeout_seconds),
             apply_timeout_seconds=apply_timeout_seconds, before_apply=before_apply,
-            review_admission_path=options.plan_review_admission_path)
+            review_admission_path=options.plan_review_admission_path,
+            machine_authority=options.acceptance_plan_authority)
     else:
         result = execute(req)
     method_values=[argv[i+1] for i,value in enumerate(argv[:-1]) if value=="--method"]

@@ -445,6 +445,17 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--private-root", required=True, type=Path)
             command.add_argument("--controller-session", required=True)
             command.add_argument("--execution-scope", choices=("paid_request",), required=True)
+            command.add_argument("--acceptance-plan-authority", type=Path)
+            command.add_argument("--acceptance-plan-authority-sha256")
+            command.add_argument("--acceptance-stage-id")
+            command.add_argument("--acceptance-entry-id")
+            command.add_argument("--acceptance-draft-sha256")
+            command.add_argument("--acceptance-scope-sha256")
+            command.add_argument("--acceptance-implementation-source-sha256")
+            command.add_argument("--acceptance-config-sha256")
+            command.add_argument("--acceptance-runtime-sha256")
+            command.add_argument("--acceptance-schedule-sha256")
+            command.add_argument("--acceptance-scheduled-start")
     cleanup = commands.add_parser("cleanup")
     cleanup.add_argument("--recovery", required=True, type=Path)
     cleanup.add_argument("--runtime-config", type=Path,
@@ -512,6 +523,28 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
             resolved, _ = resolve_campaign(args.config, Path.cwd())
             runtime = load_runtime_config(args.runtime_config,
                 selected_providers={str(provider) for provider in resolved.selected_providers})
+            authority_args = (args.acceptance_plan_authority, args.acceptance_plan_authority_sha256,
+                args.acceptance_stage_id, args.acceptance_entry_id, args.acceptance_draft_sha256,
+                args.acceptance_scope_sha256, args.acceptance_implementation_source_sha256,
+                args.acceptance_config_sha256, args.acceptance_runtime_sha256,
+                args.acceptance_scheduled_start)
+            if any(value is not None for value in authority_args):
+                if any(value is None for value in authority_args):
+                    raise ValueError("acceptance plan authority command binding is incomplete")
+                if args.acceptance_entry_id not in {"V-S1", "V-S3"}:
+                    raise ValueError("machine saved-plan authority is limited to S1/S3 entries")
+                runtime["acceptance_plan_authority"] = {"authority_ref": {
+                    "path": str(args.acceptance_plan_authority), "sha256": args.acceptance_plan_authority_sha256,
+                    "repository_root": str(Path.cwd())},
+                    "stage_id": args.acceptance_stage_id, "entry_id": args.acceptance_entry_id,
+                    "draft_sha256": args.acceptance_draft_sha256,
+                    "scope_sha256": args.acceptance_scope_sha256,
+                    "implementation_source_sha256": args.acceptance_implementation_source_sha256,
+                    "config_sha256": args.acceptance_config_sha256,
+                    "runtime_sha256": args.acceptance_runtime_sha256,
+                    "schedule_sha256": args.acceptance_schedule_sha256,
+                    "scheduled_start": args.acceptance_scheduled_start or None,
+                    "repository_root": str(Path.cwd()), "private_root": str(args.private_root)}
             report = preview_lifecycle(config_path=args.config, repository_root=Path.cwd(),
                 schedule_path=args.schedule, row_id=args.row_id, cost_inputs_path=args.cost_inputs,
                 now=datetime.now(timezone.utc))
