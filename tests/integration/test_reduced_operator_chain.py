@@ -2624,6 +2624,16 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                             selected_providers=set(entry["run_ids"]))
                         runtime_allowances[reservation_id] = _remaining_f11_allowance(
                             runtime["allowance"], "retrieval")
+                    clock_now = lifecycle_clock.utc_now()
+                    monotonic_base = lifecycle_clock.monotonic()
+                    wall_base = time.monotonic()
+
+                    def bounded_utc_now():
+                        return clock_now + timedelta(seconds=time.monotonic() - wall_base)
+
+                    def bounded_monotonic_now():
+                        return monotonic_base + (time.monotonic() - wall_base)
+
                     if os.environ.get("CNB_ARCHIVE_DEBIT_PROFILE_ONLY") == "1":
                         import cProfile
                         import pstats
@@ -2654,18 +2664,26 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                                 "top_functions": top[:18]}
 
                         profile_reservation = component_reservations[0]
+                        profile_ledger = BudgetLedger(ledger_path_for_trace,
+                            scope_id=settings["ledger"]["scope_id"], utc_now=bounded_utc_now,
+                            monotonic_now=bounded_monotonic_now,
+                            controller_session_id=stage["controller_session_id"])
                         profile_fit_result, profile_fit_profile = profile_public_ledger_call(
-                            "check_stage_fit", lambda: component_ledger.check_stage_fit(
+                            "check_stage_fit", lambda: profile_ledger.check_stage_fit(
                                 profile_reservation, stage="retrieval",
                                 remaining=runtime_allowances[profile_reservation]))
                         profile_debit_result, profile_debit_profile = profile_public_ledger_call(
-                            "debit_result_transfer", lambda: component_ledger.debit_result_transfer(
+                            "debit_result_transfer", lambda: profile_ledger.debit_result_transfer(
                                 profile_reservation, provider="aws",
                                 attempt_id=f"profile-{profile_reservation}-aws-part",
                                 maximum_payload_bytes=1))
+                        print("ARCHIVE_DEBIT_PROFILE_RESULTS=" + json.dumps({
+                            "fit_eligible": profile_fit_result.eligible,
+                            "fit_reason_codes": list(profile_fit_result.reason_codes),
+                            "debit_accepted": profile_debit_result}, sort_keys=True))
                         if not profile_fit_result.eligible or profile_debit_result is not True:
                             raise AssertionError("serial profile ledger operations did not pass")
-                        after_profile = component_ledger._read()
+                        after_profile = profile_ledger._read()
                         if any(after_profile["reservations"].get(key)
                                 != before_activation["reservations"].get(key)
                                 for key in original_reservations):
@@ -2686,10 +2704,6 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                             sort_keys=True))
                         print("SERIAL_PROFILE_COMPONENT_ONLY_COMPLETE")
                         return {"component_only": True, "profile_only": True}
-                    clock_now = lifecycle_clock.utc_now()
-                    monotonic_base = lifecycle_clock.monotonic()
-                    wall_base = time.monotonic()
-
                     def mixed_worker(path, scope_id, session_id, reservation_id,
                             provider, remaining, shape):
                         def utc_now():
