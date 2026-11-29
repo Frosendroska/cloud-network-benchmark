@@ -193,6 +193,102 @@ def test_corrected_baseline_requires_pinned_instruction_and_receipt_event_chain(
         receipt_path.write_bytes(original_receipt)
 
 
+def _successor_working_allocation_fixture(tmp_path, monkeypatch):
+    prior_payload, instruction_path, _old_state, prior_baseline = _dynamic_payload(tmp_path)
+    monkeypatch.setattr(fc, "_CURRENT_LEDGER_NEXT_INSTRUCTION_PATH", str(instruction_path))
+    monkeypatch.setattr(fc, "_CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256",
+        prior_payload["current_instruction_source"]["sha256"])
+    monkeypatch.setattr(fc, "_CURRENT_LEDGER_NEXT_RAW_LINE_SHA256", "b" * 64)
+    monkeypatch.setattr(fc, "_CONTINUATION_WORKING_ALLOCATION_SHA256", None)
+    monkeypatch.setattr(fc, "validate_o32_total_ceiling_amendment_source",
+        lambda *args, **kwargs: args[0])
+    prior_ref = _source(tmp_path / "SYNTHETIC-prior-standing.json", prior_payload)
+    monkeypatch.setattr(fc, "_CONTINUATION_WORKING_ALLOCATION_SHA256", prior_ref.sha256)
+    successor_baseline = {"revision": prior_baseline["revision"] + 1, "sha256": "e" * 64}
+    monkeypatch.setattr(fc, "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER", successor_baseline)
+    intent = {"source_sha256": prior_ref.sha256, "stage_id": "TEMP-O33-STAGE",
+        "authority_sha256": "c" * 64}
+    closeout = _source(tmp_path / "SYNTHETIC-predecessor-closeout.json", {
+        "kind": "standing-S1-S3-predecessor-closeout", "stage_id": intent["stage_id"],
+        "authority_sha256": intent["authority_sha256"],
+        "lifecycle_terminal_and_cleanup_closed": True, "verified_pair_success": False})
+    instruction_ref = prior_payload["current_instruction_source"]
+    payload = {
+        **_payload(),
+        "kind": "genuine-human-standing-S1-S3-successor-working-allocation",
+        "current_closed_ledger": successor_baseline,
+        "current_instruction_source": instruction_ref,
+        "prior_working_allocation_source": prior_ref.model_dump(mode="json"),
+        "predecessor_closeout": closeout.model_dump(mode="json"),
+        "predecessor_intent": intent,
+        "source_message": {"role": "user", "raw_line_sha256": "b" * 64},
+    }
+    ref = _source(tmp_path / "SYNTHETIC-successor-standing.json", payload)
+    monkeypatch.setattr(fc, "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", ref.sha256)
+    predecessor_record = {"cleanup_open": False, "lifecycle_terminal": True,
+        "provider_cleanup": {p: True for p in ("aws", "azure", "gcp")},
+        "financial": {"stage_id": intent["stage_id"],
+            "authority": {"sha256": intent["authority_sha256"]}}}
+    state = {
+        "scope_id": "thesis-primary", "revision": successor_baseline["revision"],
+        "cleanup_open": [], "cleanup_blocked": [], "budget_blocked": [],
+        "reservations": {"TEMP-P0": dict(predecessor_record),
+            "TEMP-P1": dict(predecessor_record)},
+        "source_history": [{"continuation_working_allocation": {
+            "source_sha256": intent["source_sha256"],
+            "intent": {"stage_id": intent["stage_id"],
+                "authority_sha256": intent["authority_sha256"]}}}],
+    }
+    return ref, state, successor_baseline
+
+
+def test_successor_source_is_separately_pinned_and_binds_latest_closed_predecessor(
+        tmp_path, monkeypatch):
+    ref, state, baseline = _successor_working_allocation_fixture(tmp_path, monkeypatch)
+    assert fc.validate_continuation_working_allocation_source(ref, **_chain()) == ref
+    fc.validate_continuation_working_allocation_baseline(ref, state=state,
+        raw_sha256=baseline["sha256"], scope_id="thesis-primary")
+
+
+@pytest.mark.parametrize("change", ["baseline", "cleanup", "blocked", "predecessor_success", "history"])
+def test_successor_baseline_fails_closed_on_stale_or_ineligible_predecessor(
+        tmp_path, monkeypatch, change):
+    ref, state, baseline = _successor_working_allocation_fixture(tmp_path, monkeypatch)
+    if change == "baseline":
+        baseline = {**baseline, "sha256": "f" * 64}
+    elif change == "cleanup":
+        state["reservations"]["TEMP-P1"]["cleanup_open"] = True
+    elif change == "blocked":
+        state["budget_blocked"] = ["TEMP-P1"]
+    elif change == "predecessor_success":
+        # The source itself is immutable and source-pinned; a success outcome
+        # is rejected before the baseline transaction can be admitted.
+        payload = ref.json()
+        payload["predecessor_closeout"] = _source(tmp_path / "SYNTHETIC-success-closeout.json", {
+            "kind": "standing-S1-S3-predecessor-closeout", "stage_id": "TEMP-O33-STAGE",
+            "authority_sha256": "c" * 64,
+            "lifecycle_terminal_and_cleanup_closed": True, "verified_pair_success": True
+        }).model_dump(mode="json")
+        ref = _source(tmp_path / "SYNTHETIC-successor-success.json", payload)
+        monkeypatch.setattr(fc, "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", ref.sha256)
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(ref, **_chain())
+        return
+    elif change == "history":
+        state["source_history"].clear()
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_working_allocation_baseline(ref, state=state,
+            raw_sha256=baseline["sha256"], scope_id="thesis-primary")
+
+
+def test_successor_source_production_pin_remains_unset(tmp_path):
+    ref = _source(tmp_path / "SYNTHETIC-unpinned-successor.json", {
+        "kind": "genuine-human-standing-S1-S3-successor-working-allocation"})
+    assert fc._CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256 is None
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_working_allocation_source(ref, **_chain())
+
+
 @pytest.mark.parametrize("bucket, value", [
     ("primary", "11.6284001"), ("uncertainty", "3.4885001"),
     ("tax", "0.0001"), ("replacements", "0.0001"), ("optional", "0.0001"),

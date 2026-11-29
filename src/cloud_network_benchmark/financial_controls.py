@@ -280,6 +280,10 @@ _O32_NEXT_PAIR_FUNDING_USD = {
     'tax': Decimal('0'), 'replacements': Decimal('0'), 'total': Decimal('15.1056'),
 }
 _CONTINUATION_WORKING_ALLOCATION_SHA256: str | None = "561f4075afc92dd480be4398849f9b161523c9d69baf0ba7bf63dac693cccac1"
+# A distinct, one-intent Source is required for each later pair. Keep this
+# unset until the sole operator binds the actual closed successor baseline.
+_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256: str | None = None
+_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER: Mapping[str, Any] | None = None
 _CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256 = 'ce032ba8f2a6967d1f38c8eef39355454a48c6bb0459fe16a150f0ff1c5a35b2'
 _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256 = 'ae762a8c5db01f76e797e1dd0fa0834d8026510a97ad2ad836c77a06b59a2ff2'
 _CURRENT_LEDGER_NEXT_INSTRUCTION_PATH = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
@@ -312,6 +316,13 @@ def validate_continuation_working_allocation_source(
         ref: Source, *, total_ceiling_amendment: Source,
         prior_budget_amendment: Source, prior_ceiling_amendment: Source) -> Source:
     """Validate a separate standing Source without replaying O32's consumed top-up."""
+    if (isinstance(ref, Source)
+            and _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256 is not None
+            and ref.sha256 == _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256):
+        return _validate_continuation_successor_working_allocation_source(ref,
+            total_ceiling_amendment=total_ceiling_amendment,
+            prior_budget_amendment=prior_budget_amendment,
+            prior_ceiling_amendment=prior_ceiling_amendment)
     if (_CONTINUATION_WORKING_ALLOCATION_SHA256 is None
             or not isinstance(ref, Source)
             or ref.sha256 != _CONTINUATION_WORKING_ALLOCATION_SHA256):
@@ -383,10 +394,121 @@ def validate_continuation_working_allocation_source(
     return ref
 
 
+def _validate_continuation_successor_working_allocation_source(
+        ref: Source, *, total_ceiling_amendment: Source,
+        prior_budget_amendment: Source, prior_ceiling_amendment: Source) -> Source:
+    """Validate one fresh pair Source against the standing, bounded S1/S3 decision."""
+    validate_o32_total_ceiling_amendment_source(
+        total_ceiling_amendment, prior_budget_amendment=prior_budget_amendment,
+        prior_ceiling_amendment=prior_ceiling_amendment)
+    try:
+        payload = ref.json()
+        instruction_ref = Source.model_validate(payload.get('current_instruction_source'))
+        prior_ref = Source.model_validate(payload.get('prior_working_allocation_source'))
+        closeout_ref = Source.model_validate(payload.get('predecessor_closeout'))
+        instruction = instruction_ref.json()
+        closeout = closeout_ref.json()
+    except Exception:
+        raise FinancialError('financial_amendment_invalid') from None
+    baseline = payload.get('current_closed_ledger')
+    intent = payload.get('predecessor_intent')
+    message = payload.get('source_message')
+    if not isinstance(instruction, Mapping) or not isinstance(closeout, Mapping):
+        raise FinancialError('financial_amendment_invalid')
+    instruction_message = instruction.get('source_message')
+    if (isinstance(intent, Mapping) and isinstance(intent.get('authority_sha256'), str)
+            and isinstance(intent.get('stage_id'), str)):
+        if (closeout.get('authority_sha256') != intent['authority_sha256']
+                or closeout.get('stage_id') != intent['stage_id']):
+            raise FinancialError('financial_amendment_invalid')
+    try:
+        validate_continuation_working_allocation_source(prior_ref,
+            total_ceiling_amendment=total_ceiling_amendment,
+            prior_budget_amendment=prior_budget_amendment,
+            prior_ceiling_amendment=prior_ceiling_amendment)
+    except FinancialError:
+        raise FinancialError('financial_amendment_invalid') from None
+    if (_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER is None
+            or payload.get('schema_version') != 1
+            or payload.get('kind') != 'genuine-human-standing-S1-S3-successor-working-allocation'
+            or baseline != _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER
+            or not isinstance(baseline, Mapping)
+            or isinstance(baseline.get('revision'), bool)
+            or not isinstance(baseline.get('revision'), int)
+            or not isinstance(baseline.get('sha256'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}', baseline['sha256'])
+            or payload.get('whole_thesis_and_cumulative_cash_ceiling_eur') != '1000'
+            or payload.get('pair_working_funding_max_usd') != {
+                'primary': '11.6284', 'uncertainty': '3.4885', 'tax': '0',
+                'replacements': '0', 'optional': '0', 'total': '15.1169'}
+            or payload.get('parent_cap_eur') != '8' or payload.get('stage_cap_eur') != '16'
+            or payload.get('new_reserve_release_eur') != '0'
+            or payload.get('predecessor_terminal_and_cleanup_closed_required') is not True
+            or payload.get('stop_after_first_verified_pair') is not True
+            or payload.get('normal_all_cloud_S1_S3_only') is not True
+            or payload.get('DAY_or_WEEK_or_pilot_authority') is not False
+            or payload.get('dispatch_by_this_record') is not False
+            or payload.get('ledger_or_funding_mutation_by_this_record') is not False
+            or not isinstance(intent, Mapping)
+            or intent.get('source_sha256') != _CONTINUATION_WORKING_ALLOCATION_SHA256
+            or not isinstance(intent.get('stage_id'), str) or not intent['stage_id']
+            or not isinstance(intent.get('authority_sha256'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}', intent['authority_sha256'])
+            or instruction_ref.sha256 != _CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256
+            or instruction_ref.path != _CURRENT_LEDGER_NEXT_INSTRUCTION_PATH
+            or instruction.get('kind') != 'genuine-human-current-ledger-correction-and-next-S1-S3'
+            or not isinstance(message, Mapping) or message.get('role') != 'user'
+            or message.get('raw_line_sha256') != _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256
+            or not isinstance(instruction_message, Mapping)
+            or instruction_message.get('raw_line_sha256')
+                != _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256
+            or prior_ref.sha256 != _CONTINUATION_WORKING_ALLOCATION_SHA256
+            or closeout.get('kind') != 'standing-S1-S3-predecessor-closeout'
+            or closeout.get('lifecycle_terminal_and_cleanup_closed') is not True
+            or closeout.get('verified_pair_success') is not False):
+        raise FinancialError('financial_amendment_invalid')
+    return ref
+
+
 def validate_continuation_working_allocation_baseline(ref: Source, *, state: Mapping[str, Any],
         raw_sha256: str, scope_id: str) -> None:
     """Bind a post-correction allocation to its exact closed ledger and verified events."""
     payload = ref.json()
+    if payload.get('kind') == 'genuine-human-standing-S1-S3-successor-working-allocation':
+        baseline = payload.get('current_closed_ledger')
+        intent = payload.get('predecessor_intent')
+        if (_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256 is None
+                or ref.sha256 != _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256
+                or baseline != _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER
+                or not isinstance(intent, Mapping)
+                or scope_id != 'thesis-primary' or state.get('scope_id') != scope_id
+                or state.get('revision') != baseline.get('revision')
+                or raw_sha256 != baseline.get('sha256')
+                or state.get('cleanup_open') != [] or state.get('cleanup_blocked') != []
+                or state.get('budget_blocked') not in ([], None)):
+            raise FinancialError('financial_amendment_invalid')
+        prior = []
+        for row in state.get('source_history', []):
+            allocation = row.get('continuation_working_allocation') if isinstance(row, Mapping) else None
+            prior_intent = allocation.get('intent') if isinstance(allocation, Mapping) else None
+            if (isinstance(allocation, Mapping) and isinstance(prior_intent, Mapping)
+                    and allocation.get('source_sha256') == intent.get('source_sha256')
+                    and prior_intent.get('stage_id') == intent.get('stage_id')
+                    and prior_intent.get('authority_sha256') == intent.get('authority_sha256')):
+                prior.append(allocation)
+        rows = [(rid, record) for rid, record in state.get('reservations', {}).items()
+            if isinstance(record, Mapping)
+            and isinstance(record.get('financial'), Mapping)
+            and record.get('financial', {}).get('stage_id') == intent.get('stage_id')
+            and record.get('financial', {}).get('authority', {}).get('sha256') == intent.get('authority_sha256')]
+        if (len(prior) != 1 or len(rows) != 2
+                or any(record.get('cleanup_open') is not False
+                    or record.get('lifecycle_terminal') is not True
+                    or record.get('provider_cleanup') != {p: True for p in ('aws', 'azure', 'gcp')}
+                    or record.get('financial_terminal_state') is not None
+                    for _, record in rows)):
+            raise FinancialError('financial_amendment_invalid')
+        return
     receipt_ref = payload.get('correction_receipt')
     if receipt_ref is None:
         baseline = payload.get('current_closed_ledger')
