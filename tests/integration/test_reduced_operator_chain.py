@@ -614,7 +614,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 quote_payload = json.loads(quote_path.read_text(encoding="utf-8"))
                 quote_completed = datetime.fromisoformat(
                     quote_payload["completed_at_utc"].replace("Z", "+00:00"))
-                quote_checked_on = quote_payload["price_checked_on"]
+                quote_checked_on = quote_completed.astimezone(timezone.utc).date().isoformat()
                 predecessor_card_path = Path(
                     "/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/"
                     "fixed-batch-KoPvIO/protected-compact/"
