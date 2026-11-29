@@ -1065,11 +1065,24 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         settings["pricing"]["continuation_working_allocation_amendment"] = standing_source_ref
         if (standing_corrected_temp and standing_payload.get("kind") ==
                 "genuine-human-standing-S1-S3-successor-working-allocation"):
-            assert getattr(financial_controls,
-                "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", None) == standing_source_sha256
-            assert getattr(financial_controls,
-                "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER", None) == \
-                standing_payload.get("current_closed_ledger")
+            if standing_source_sha256 == getattr(financial_controls,
+                    "_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256", None):
+                assert getattr(financial_controls,
+                    "_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_LEDGER", None) == \
+                    standing_payload.get("current_closed_ledger")
+                assert standing_payload.get("prior_working_allocation_source", {}).get("sha256") == \
+                    getattr(financial_controls,
+                        "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", None)
+                assert standing_payload.get("current_instruction_source", {}).get("sha256") == \
+                    financial_controls._CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256
+                assert standing_payload.get("source_message", {}).get("raw_line_sha256") == \
+                    financial_controls._CURRENT_LEDGER_NEXT_RAW_LINE_SHA256
+            else:
+                assert getattr(financial_controls,
+                    "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", None) == standing_source_sha256
+                assert getattr(financial_controls,
+                    "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER", None) == \
+                    standing_payload.get("current_closed_ledger")
         else:
             monkeypatch.setattr(financial_controls,
                 "_CONTINUATION_WORKING_ALLOCATION_SHA256", standing_source_sha256)

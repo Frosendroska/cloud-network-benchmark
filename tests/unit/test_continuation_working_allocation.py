@@ -283,6 +283,75 @@ def _successor_working_allocation_fixture(tmp_path, monkeypatch):
     return ref, state, successor_baseline
 
 
+def _next_successor_candidate(tmp_path, monkeypatch):
+    consumed, state, baseline = _successor_working_allocation_fixture(tmp_path, monkeypatch)
+    original_pin = fc._CONTINUATION_WORKING_ALLOCATION_SHA256
+    consumed_pin = fc._CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256
+    payload = consumed.json()
+    intent = dict(payload["predecessor_intent"])
+    intent["source_sha256"] = consumed.sha256
+    payload.update(prior_working_allocation_source=consumed.model_dump(mode="json"),
+        predecessor_intent=intent)
+    ref = _source(tmp_path / "SYNTHETIC-next-successor.json", payload)
+    monkeypatch.setattr(fc, "_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256", ref.sha256)
+    monkeypatch.setattr(fc, "_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_LEDGER", baseline)
+    # The new candidate must preserve both earlier production pins verbatim.
+    assert fc._CONTINUATION_WORKING_ALLOCATION_SHA256 == original_pin
+    assert fc._CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256 == consumed_pin == consumed.sha256
+    assert ref.sha256 not in (original_pin, consumed_pin)
+    state["source_history"] = [{"continuation_working_allocation": {
+        "source_sha256": consumed.sha256,
+        "cost_source_sha256": intent["cost_source_sha256"],
+        "intent": {"stage_id": intent["stage_id"],
+            "authority_sha256": intent["authority_sha256"]}}}]
+    return ref, state, baseline
+
+
+def test_next_successor_is_separately_pinned_after_consumed_successor(tmp_path, monkeypatch):
+    ref, state, baseline = _next_successor_candidate(tmp_path, monkeypatch)
+    monkeypatch.setattr(fc, "validate_o32_total_ceiling_amendment_source",
+        lambda *args, **kwargs: args[0])
+    assert fc.validate_continuation_working_allocation_source(ref, **_chain()) == ref
+    fc.validate_continuation_working_allocation_baseline(ref, state=state,
+        raw_sha256=baseline["sha256"], scope_id="thesis-primary")
+
+
+@pytest.mark.parametrize("change", ["pin", "baseline", "prior_source", "intent", "bytes"])
+def test_next_successor_rejects_stale_or_changed_bindings(tmp_path, monkeypatch, change):
+    ref, _state, baseline = _next_successor_candidate(tmp_path, monkeypatch)
+    monkeypatch.setattr(fc, "validate_o32_total_ceiling_amendment_source",
+        lambda *args, **kwargs: args[0])
+    if change == "pin":
+        monkeypatch.setattr(fc, "_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256", None)
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(ref, **_chain())
+    elif change == "baseline":
+        monkeypatch.setattr(fc, "_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_LEDGER",
+            {**baseline, "revision": baseline["revision"] + 1})
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(ref, **_chain())
+    elif change == "bytes":
+        Path(ref.path).write_bytes(Path(ref.path).read_bytes() + b" ")
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(ref, **_chain())
+    else:
+        payload = ref.json()
+        if change == "prior_source":
+            payload["prior_working_allocation_source"]["sha256"] = "f" * 64
+        else:
+            payload["predecessor_intent"]["source_sha256"] = "f" * 64
+        changed = _source(tmp_path / f"SYNTHETIC-next-{change}.json", payload)
+        monkeypatch.setattr(fc, "_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256",
+            changed.sha256)
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(changed, **_chain())
+
+
+def test_next_successor_production_pins_default_unset():
+    assert fc._CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256 is None
+    assert fc._CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_LEDGER is None
+
+
 def test_successor_source_is_separately_pinned_and_binds_latest_closed_predecessor(
         tmp_path, monkeypatch):
     ref, state, baseline = _successor_working_allocation_fixture(tmp_path, monkeypatch)

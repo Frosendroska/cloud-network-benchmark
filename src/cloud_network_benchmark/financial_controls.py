@@ -304,8 +304,12 @@ _O32_NEXT_PAIR_FUNDING_USD = {
 _CONTINUATION_WORKING_ALLOCATION_SHA256: str | None = "561f4075afc92dd480be4398849f9b161523c9d69baf0ba7bf63dac693cccac1"
 # A distinct, one-intent Source is required for each later pair. Keep this
 # unset until the sole operator binds the actual closed successor baseline.
-_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256: str | None = "7d5ece143c2814e59f3ddd99e1d7a99c54674c57007b6dabb2342cf16bdbd434"
+_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256: str | None = '7d5ece143c2814e59f3ddd99e1d7a99c54674c57007b6dabb2342cf16bdbd434'
 _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER: Mapping[str, Any] | None = {'revision': 1029, 'sha256': 'ce73ecb5e7b1ef16ba7dcc9a51f033d327771ccf90324eaccd5995df0ef6ebce'}
+# A third, separately pinned candidate may follow the consumed successor. All
+# pins remain disabled until Root binds the genuine source and closed history.
+_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256: str | None = '22b73c39ff13d35314306502b5d0ba282cc8ac30fded06e4c6421b801d963271'
+_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_LEDGER: Mapping[str, Any] | None = {'revision': 1044, 'sha256': 'f73c62f59fa7c468ccb93074ef477ad4cfd12029ee782b5f069dc7ca88bc325e'}
 _CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256 = 'ce032ba8f2a6967d1f38c8eef39355454a48c6bb0459fe16a150f0ff1c5a35b2'
 _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256 = 'ae762a8c5db01f76e797e1dd0fa0834d8026510a97ad2ad836c77a06b59a2ff2'
 _CURRENT_LEDGER_NEXT_INSTRUCTION_PATH = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
@@ -339,12 +343,31 @@ def validate_continuation_working_allocation_source(
         prior_budget_amendment: Source, prior_ceiling_amendment: Source) -> Source:
     """Validate a separate standing Source without replaying O32's consumed top-up."""
     if (isinstance(ref, Source)
+            and _CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256 is not None
+            and ref.sha256 == _CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256):
+        return _validate_continuation_successor_working_allocation_source(ref,
+            total_ceiling_amendment=total_ceiling_amendment,
+            prior_budget_amendment=prior_budget_amendment,
+            prior_ceiling_amendment=prior_ceiling_amendment,
+            expected_baseline=_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_LEDGER,
+            expected_prior_source=_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256,
+            expected_instruction_sha256=_CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256,
+            expected_instruction_path=_CURRENT_LEDGER_NEXT_INSTRUCTION_PATH,
+            expected_raw_line_sha256=_CURRENT_LEDGER_NEXT_RAW_LINE_SHA256,
+            expected_kind='genuine-human-standing-S1-S3-successor-working-allocation')
+    if (isinstance(ref, Source)
             and _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256 is not None
             and ref.sha256 == _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256):
         return _validate_continuation_successor_working_allocation_source(ref,
             total_ceiling_amendment=total_ceiling_amendment,
             prior_budget_amendment=prior_budget_amendment,
-            prior_ceiling_amendment=prior_ceiling_amendment)
+            prior_ceiling_amendment=prior_ceiling_amendment,
+            expected_baseline=_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER,
+            expected_prior_source=_CONTINUATION_WORKING_ALLOCATION_SHA256,
+            expected_instruction_sha256=_CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256,
+            expected_instruction_path=_CURRENT_LEDGER_NEXT_INSTRUCTION_PATH,
+            expected_raw_line_sha256=_CURRENT_LEDGER_NEXT_RAW_LINE_SHA256,
+            expected_kind='genuine-human-standing-S1-S3-successor-working-allocation')
     if (_CONTINUATION_WORKING_ALLOCATION_SHA256 is None
             or not isinstance(ref, Source)
             or ref.sha256 != _CONTINUATION_WORKING_ALLOCATION_SHA256):
@@ -418,7 +441,13 @@ def validate_continuation_working_allocation_source(
 
 def _validate_continuation_successor_working_allocation_source(
         ref: Source, *, total_ceiling_amendment: Source,
-        prior_budget_amendment: Source, prior_ceiling_amendment: Source) -> Source:
+        prior_budget_amendment: Source, prior_ceiling_amendment: Source,
+        expected_baseline: Mapping[str, Any] | None,
+        expected_prior_source: str | None,
+        expected_instruction_sha256: str | None,
+        expected_instruction_path: str | None,
+        expected_raw_line_sha256: str | None,
+        expected_kind: str) -> Source:
     """Validate one fresh pair Source against the standing, bounded S1/S3 decision."""
     validate_o32_total_ceiling_amendment_source(
         total_ceiling_amendment, prior_budget_amendment=prior_budget_amendment,
@@ -488,10 +517,14 @@ def _validate_continuation_successor_working_allocation_source(
             prior_ceiling_amendment=prior_ceiling_amendment)
     except FinancialError:
         raise FinancialError('financial_amendment_invalid') from None
-    if (_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER is None
+    if (expected_baseline is None
+            or expected_prior_source is None
+            or expected_instruction_sha256 is None
+            or expected_instruction_path is None
+            or expected_raw_line_sha256 is None
             or payload.get('schema_version') != 1
-            or payload.get('kind') != 'genuine-human-standing-S1-S3-successor-working-allocation'
-            or baseline != _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER
+            or payload.get('kind') != expected_kind
+            or baseline != expected_baseline
             or not isinstance(baseline, Mapping)
             or isinstance(baseline.get('revision'), bool)
             or not isinstance(baseline.get('revision'), int)
@@ -510,7 +543,7 @@ def _validate_continuation_successor_working_allocation_source(
             or payload.get('dispatch_by_this_record') is not False
             or payload.get('ledger_or_funding_mutation_by_this_record') is not False
             or not isinstance(intent, Mapping)
-            or intent.get('source_sha256') != _CONTINUATION_WORKING_ALLOCATION_SHA256
+            or intent.get('source_sha256') != expected_prior_source
             or not isinstance(intent.get('stage_id'), str) or not intent['stage_id']
             or not isinstance(intent.get('authority_sha256'), str)
             or not re.fullmatch(r'[0-9a-f]{64}', intent['authority_sha256'])
@@ -520,15 +553,15 @@ def _validate_continuation_successor_working_allocation_source(
             or len(intent['reservation_ids']) != 2
             or not all(isinstance(value, str) and value for value in intent['reservation_ids'])
             or len(set(intent['reservation_ids'])) != 2
-            or instruction_ref.sha256 != _CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256
-            or instruction_ref.path != _CURRENT_LEDGER_NEXT_INSTRUCTION_PATH
+            or instruction_ref.sha256 != expected_instruction_sha256
+            or instruction_ref.path != expected_instruction_path
             or instruction.get('kind') != 'genuine-human-current-ledger-correction-and-next-S1-S3'
             or not isinstance(message, Mapping) or message.get('role') != 'user'
-            or message.get('raw_line_sha256') != _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256
+            or message.get('raw_line_sha256') != expected_raw_line_sha256
             or not isinstance(instruction_message, Mapping)
             or instruction_message.get('raw_line_sha256')
-                != _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256
-            or prior_ref.sha256 != _CONTINUATION_WORKING_ALLOCATION_SHA256
+                != expected_raw_line_sha256
+            or prior_ref.sha256 != expected_prior_source
             or closeout.get('kind') != 'standing-S1-S3-predecessor-closeout'
             or original_closeout.get('kind') is None
             or not str(original_closeout.get('kind')).endswith('-terminal-failed-cleanup-closed')
@@ -586,12 +619,21 @@ def validate_continuation_working_allocation_baseline(ref: Source, *, state: Map
         raw_sha256: str, scope_id: str) -> None:
     """Bind a post-correction allocation to its exact closed ledger and verified events."""
     payload = ref.json()
-    if payload.get('kind') == 'genuine-human-standing-S1-S3-successor-working-allocation':
+    candidate_kind = payload.get('kind')
+    if candidate_kind in (
+            'genuine-human-standing-S1-S3-successor-working-allocation',
+            'genuine-human-standing-S1-S3-next-successor-working-allocation'):
+        next_generation = (ref.sha256 ==
+            _CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256)
+        pinned_sha = (_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256
+            if next_generation else _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256)
+        pinned_baseline = (_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_LEDGER
+            if next_generation else _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER)
         baseline = payload.get('current_closed_ledger')
         intent = payload.get('predecessor_intent')
-        if (_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256 is None
-                or ref.sha256 != _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256
-                or baseline != _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER
+        if (pinned_sha is None
+                or ref.sha256 != pinned_sha
+                or baseline != pinned_baseline
                 or not isinstance(intent, Mapping)
                 or scope_id != 'thesis-primary' or state.get('scope_id') != scope_id
                 or state.get('revision') != baseline.get('revision')
