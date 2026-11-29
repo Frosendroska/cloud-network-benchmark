@@ -2253,7 +2253,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     result = None
     try:
         driver = CampaignDriver(clock=lifecycle_clock, sleep=lifecycle_clock.sleep)
-        if os.environ.get("CNB_ARCHIVE_DEBIT_COMPONENT_ONLY") == "1":
+        component_only_mode = os.environ.get("CNB_ARCHIVE_DEBIT_COMPONENT_ONLY") == "1"
+        mixed_component_mode = os.environ.get("CNB_ARCHIVE_DEBIT_MIXED_COMPONENT_ONLY") == "1"
+        if component_only_mode or mixed_component_mode:
             if not machine_plan_mode:
                 raise AssertionError("component-only mode requires the existing machine-plan test mode")
             component_ledger_for_component = BudgetLedger(ledger_path_for_trace,
@@ -2278,6 +2280,122 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 ledger_temp = Path(settings["ledger"]["path"]).resolve()
                 if not ledger_temp.is_relative_to(tmp_path.resolve()):
                     raise AssertionError("component ledger escaped pytest TEMP")
+                if mixed_component_mode:
+                    from concurrent.futures import ThreadPoolExecutor
+                    from cloud_network_benchmark.orchestration import _remaining_f11_allowance
+                    runtime_allowances = {}
+                    for reservation_id, entry in zip(component_reservations,
+                            activated_stage["entries"], strict=True):
+                        runtime = load_runtime_config(Path(entry["runtime_config_path"]),
+                            selected_providers=set(entry["run_ids"]))
+                        runtime_allowances[reservation_id] = _remaining_f11_allowance(
+                            runtime["allowance"], "retrieval")
+                    clock_now = lifecycle_clock.utc_now()
+                    monotonic_base = lifecycle_clock.monotonic()
+                    wall_base = time.monotonic()
+
+                    def mixed_worker(path, scope_id, session_id, reservation_id,
+                            provider, remaining, shape):
+                        def utc_now():
+                            return clock_now + timedelta(
+                                seconds=time.monotonic() - wall_base)
+                        def monotonic_now():
+                            return monotonic_base + (time.monotonic() - wall_base)
+                        ledger = BudgetLedger(Path(path), scope_id=scope_id,
+                            utc_now=utc_now, monotonic_now=monotonic_now,
+                            controller_session_id=session_id)
+                        row = {"shape": shape, "provider": provider,
+                            "fit_seconds": 0.0, "debits": []}
+                        try:
+                            started = time.monotonic()
+                            fit = ledger.check_stage_fit(reservation_id,
+                                stage="retrieval", remaining=remaining)
+                            row["fit_seconds"] = time.monotonic() - started
+                            row["fit_eligible"] = fit.eligible
+                            row["fit_reasons"] = list(fit.reason_codes)
+                            if fit.eligible is not True:
+                                return row
+                            for part_index in range(2):
+                                started = time.monotonic()
+                                accepted = ledger.debit_result_transfer(reservation_id,
+                                    provider=provider,
+                                    attempt_id=f"mixed-{shape}-{reservation_id}-{provider}-part-{part_index}",
+                                    maximum_payload_bytes=1)
+                                row["debits"].append({"accepted": accepted,
+                                    "elapsed_seconds": time.monotonic() - started})
+                            return row
+                        except BaseException as exc:
+                            row["exception_type"] = type(exc).__name__
+                            row["exception"] = str(exc)
+                            return row
+
+                    mixed_tasks = [(reservation_id, provider,
+                        runtime_allowances[reservation_id])
+                        for reservation_id in component_reservations
+                        for provider in ("aws", "azure", "gcp")]
+                    context = multiprocessing.get_context("fork")
+                    process_results = context.Queue()
+                    processes = []
+                    def process_mixed_worker(selected, output):
+                        with ThreadPoolExecutor(max_workers=3) as pool:
+                            output.put(list(pool.map(
+                                lambda task: mixed_worker(str(ledger_path_for_trace),
+                                    settings["ledger"]["scope_id"], stage["controller_session_id"],
+                                    task[0], task[1], task[2], "two-process"),
+                                selected)))
+                    for reservation_id in component_reservations:
+                        process_tasks = [task for task in mixed_tasks
+                            if task[0] == reservation_id]
+                        proc = context.Process(target=process_mixed_worker,
+                            args=(process_tasks, process_results))
+                        proc.start()
+                        processes.append(proc)
+                    two_process_results = [process_results.get(timeout=90)
+                        for _ in processes]
+                    for proc in processes:
+                        proc.join(timeout=90)
+                        if proc.exitcode != 0:
+                            raise AssertionError(f"mixed component process exited {proc.exitcode}")
+                    two_process_rows = [row for batch in two_process_results for row in batch]
+
+                    with ThreadPoolExecutor(max_workers=6) as pool:
+                        one_process_rows = list(pool.map(
+                            lambda task: mixed_worker(str(ledger_path_for_trace),
+                                settings["ledger"]["scope_id"], stage["controller_session_id"],
+                                task[0], task[1], task[2], "one-process"),
+                            mixed_tasks))
+                    for row in two_process_rows + one_process_rows:
+                        if (row.get("fit_eligible") is not True
+                                or len(row.get("debits", [])) != 2
+                                or any(item.get("accepted") is not True for item in row["debits"])):
+                            raise AssertionError("mixed stage-fit/debit component operation failed: "
+                                + json.dumps(row, sort_keys=True))
+                    for shape in ("two-process", "one-process"):
+                        duplicate = component_ledger.debit_result_transfer(
+                            component_reservations[0], provider="aws",
+                            attempt_id=f"mixed-{shape}-{component_reservations[0]}-aws-part-0",
+                            maximum_payload_bytes=1)
+                        if duplicate is not False:
+                            raise AssertionError(f"{shape} mixed component duplicate was accepted")
+                    print("ARCHIVE_DEBIT_MIXED_COMPONENT=" + json.dumps({
+                        "scope": "component_only_TEMP_ledger_no_provider_or_cleanup",
+                        "two_process_2x3": two_process_rows,
+                        "one_process_6": one_process_rows}, sort_keys=True))
+                    after_mixed = component_ledger._read()
+                    if any(after_mixed["reservations"].get(key)
+                            != before_component["reservations"].get(key)
+                            for key in original_reservations):
+                        raise AssertionError("mixed debit operations changed another reservation row")
+                    if (after_mixed["funding_remaining"] != before_component["funding_remaining"]
+                            or after_mixed["source_history"][:len(before_component["source_history"])]
+                                != before_component["source_history"]
+                            or after_mixed.get("history", [])[:len(before_component.get("history", []))]
+                                != before_component.get("history", [])):
+                        raise AssertionError("mixed debit operations changed funding or retained source history")
+                    if native_history and Path(native_history_source).read_bytes() != native_history_bytes:
+                        raise AssertionError("mixed component changed the pinned native snapshot bytes")
+                    print("MIXED_COMPONENT_ONLY_COMPLETE")
+                    return {"component_only": True, "mixed_component_only": True}
                 tasks = []
                 for reservation_id in component_reservations:
                     record = before_component["reservations"][reservation_id]
@@ -2362,7 +2480,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         result = driver.activate_frozen_draft(bundle_path, stage_id=stage["stage_id"],
             settings_path=settings_path, execute=True, root=repository_root,
             acceptance_plan_authority_path=machine_authority_path)
-        if os.environ.get("CNB_ARCHIVE_DEBIT_COMPONENT_ONLY") == "1":
+        if (os.environ.get("CNB_ARCHIVE_DEBIT_COMPONENT_ONLY") == "1"
+                or os.environ.get("CNB_ARCHIVE_DEBIT_MIXED_COMPONENT_ONLY") == "1"):
             if not isinstance(result, dict) or not result.get("dispatch", {}).get("component_only"):
                 raise AssertionError("component-only activation did not reach its isolated dispatch seam")
             pytest.skip("COMPONENT_ONLY_COMPLETE; no lifecycle dispatched")
