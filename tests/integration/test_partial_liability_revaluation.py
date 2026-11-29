@@ -5,7 +5,7 @@ import copy
 import hashlib
 import json
 from decimal import Decimal, ROUND_CEILING
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -101,7 +101,7 @@ def _approval(book: BudgetLedger, rid: str, tmp_path: Path, *, disposition="with
     return approval_ref, expected
 
 
-def _batch_fixture(tmp_path: Path, *, count=4):
+def _batch_fixture(tmp_path: Path, *, count=4, human_authority_source=None):
     book, plans, _card, _card_path = synthetic_finances(tmp_path, count=count, paid=True)
     for request, plan in plans:
         assert book.reserve(request, plan=plan).status == "reserved"
@@ -160,14 +160,17 @@ def _batch_fixture(tmp_path: Path, *, count=4):
             "funding_disposition": "withdraw_from_commitment",
             "funding_by_bucket": {key: str(value) for key, value in removed_buckets.items()},
             "residual_providers_eur": residual, "removed_components_by_provider": removed}
-    approval = _save(tmp_path / "SYNTHETIC-four-row-batch-authority.json", {
+    approval_document = {
         "schema_version": 1, "kind": "explicit-human-partial-liability-revaluation-batch",
         "decision": "approved", "authorization_id": "SYNTHETIC_TEST_ONLY",
         "approved_by": "SYNTHETIC_TEST_ONLY", "approved_at_utc": "2026-11-10T00:00:00Z",
         "valid_from_utc": "2026-11-10T00:00:00Z", "valid_until_utc": "2026-11-11T00:00:00Z",
         "scope_id": book.scope_id, "expected_ledger_sha256": expected,
         "idempotency_key": "SYNTHETIC-FOUR-ROW-DECISION", "entries": entries,
-        "fixture_scope": "SYNTHETIC_TEST_ONLY"})
+        "fixture_scope": "SYNTHETIC_TEST_ONLY"}
+    if human_authority_source is not None:
+        approval_document["human_authority_source"] = human_authority_source
+    approval = _save(tmp_path / "SYNTHETIC-four-row-batch-authority.json", approval_document)
     return book, approval, expected
 
 
@@ -260,7 +263,8 @@ def test_synthetic_partial_transaction_rejects_second_distinct_application(tmp_p
 def test_self_authored_human_decision_cannot_authorize_operational_change(tmp_path):
     book, rid = _fixture(tmp_path)
     approval, expected = _approval(book, rid, tmp_path)
-    assert financial_controls._PARTIAL_REVALUATION_HUMAN_DECISION_SHA256 is None
+    assert financial_controls._PARTIAL_REVALUATION_HUMAN_DECISION_SHA256 == (
+        "ce032ba8f2a6967d1f38c8eef39355454a48c6bb0459fe16a150f0ff1c5a35b2")
     with pytest.raises(FinancialError, match="human_decision_unpinned"):
         book.apply_partial_liability_revaluation(reservation_id=rid,
             approval_reference=approval, expected_ledger_sha256=expected)
@@ -289,6 +293,106 @@ def test_four_row_single_decision_batch_binds_one_snapshot_and_writes_atomically
     assert book.apply_partial_liability_revaluations(approval_reference=approval,
         expected_ledger_sha256=expected) == result
     assert book.inspect()["revision"] == revision
+
+
+@pytest.mark.parametrize("disposition", ["withdraw_from_commitment", "return_to_remaining"])
+def test_direct_user_authority_binds_one_atomic_primary_only_four_row_batch(
+        tmp_path, monkeypatch, disposition):
+    text = "SYNTHETIC TEST ONLY: one direct user instruction permits an evidence-bound ledger correction."
+    text_sha = hashlib.sha256(text.encode()).hexdigest()
+    raw_line_sha = hashlib.sha256(b"SYNTHETIC USER RECORD LINE").hexdigest()
+    authority = _save(tmp_path / "SYNTHETIC-direct-user-authority.json", {
+        "schema_version": 1,
+        "kind": "genuine-human-current-ledger-correction-and-next-S1-S3",
+        "decision_timestamp_utc": "2026-11-29T09:27:05.531Z",
+        "exact_human_text": text,
+        "source_message": {"role": "user", "line": 9916,
+            "message_id": "SYNTHETIC-USER-MESSAGE", "raw_line_sha256": raw_line_sha,
+            "text_sha256": text_sha},
+        "record_creation_applied_funding": False,
+        "record_creation_changed_ledger": False,
+        "record_creation_launched_resources": False})
+    monkeypatch.setattr(financial_controls,
+        "_PARTIAL_REVALUATION_HUMAN_DECISION_SHA256", authority["sha256"])
+    monkeypatch.setattr(financial_controls,
+        "_PARTIAL_REVALUATION_HUMAN_MESSAGE_ID", "SYNTHETIC-USER-MESSAGE")
+    monkeypatch.setattr(financial_controls,
+        "_PARTIAL_REVALUATION_HUMAN_RAW_LINE_SHA256", raw_line_sha)
+    monkeypatch.setattr(financial_controls,
+        "_PARTIAL_REVALUATION_HUMAN_TEXT_SHA256", text_sha)
+    book, approval, expected = _batch_fixture(tmp_path, count=4,
+        human_authority_source=authority)
+    book.utc_now = lambda: datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc)
+    approval_document = json.loads(Path(approval["path"]).read_text())
+    for entry in approval_document["entries"].values():
+        entry["funding_disposition"] = disposition
+    approval_document["valid_from_utc"] = "2026-11-29T09:27:05Z"
+    approval_document["valid_until_utc"] = "2026-11-29T10:15:00Z"
+    approval = _save(tmp_path / "SYNTHETIC-direct-user-batch.json", approval_document)
+    before_state = book.inspect()
+    before_revision = before_state["revision"]
+    before_primary_remaining = Decimal(before_state["funding_remaining"]["primary"])
+    result = book.apply_partial_liability_revaluations(approval_reference=approval,
+        expected_ledger_sha256=expected)
+    state = book.inspect()
+    assert len(result) == 4
+    assert all(payload["human_authority_source"] == authority for payload in result.values())
+    assert all(set(payload["removed_by_bucket"]) == {"primary"} for payload in result.values())
+    total_removed = sum((Decimal(payload["removed_by_bucket"]["primary"])
+        for payload in result.values()), Decimal(0))
+    net_remaining = sum((Decimal(payload["net_funding_remaining_delta_usd"])
+        for payload in result.values()), Decimal(0))
+    expected_remaining_delta = (total_removed if disposition == "return_to_remaining"
+        else Decimal(0))
+    assert net_remaining == expected_remaining_delta
+    assert Decimal(state["funding_remaining"]["primary"]) == (
+        before_primary_remaining + expected_remaining_delta)
+    assert state["revision"] == before_revision + 1
+    assert all("uncertainty" not in payload["removed_by_bucket"] for payload in result.values())
+    assert book.apply_partial_liability_revaluations(approval_reference=approval,
+        expected_ledger_sha256=expected) == result
+    assert book.inspect()["revision"] == before_revision + 1
+
+
+def test_direct_user_batch_rejects_forged_authority_source_without_writing(tmp_path, monkeypatch):
+    text = "SYNTHETIC TEST ONLY: direct authority source binding fixture."
+    text_sha = hashlib.sha256(text.encode()).hexdigest()
+    raw_line_sha = hashlib.sha256(b"SYNTHETIC USER RECORD LINE").hexdigest()
+    authority = _save(tmp_path / "SYNTHETIC-direct-user-authority.json", {
+        "schema_version": 1,
+        "kind": "genuine-human-current-ledger-correction-and-next-S1-S3",
+        "decision_timestamp_utc": "2026-11-10T00:00:00Z",
+        "exact_human_text": text,
+        "source_message": {"role": "user", "line": 9916,
+            "message_id": "SYNTHETIC-USER-MESSAGE", "raw_line_sha256": raw_line_sha,
+            "text_sha256": text_sha},
+        "record_creation_applied_funding": False,
+        "record_creation_changed_ledger": False,
+        "record_creation_launched_resources": False})
+    monkeypatch.setattr(financial_controls,
+        "_PARTIAL_REVALUATION_HUMAN_DECISION_SHA256", authority["sha256"])
+    monkeypatch.setattr(financial_controls,
+        "_PARTIAL_REVALUATION_HUMAN_MESSAGE_ID", "SYNTHETIC-USER-MESSAGE")
+    monkeypatch.setattr(financial_controls,
+        "_PARTIAL_REVALUATION_HUMAN_RAW_LINE_SHA256", raw_line_sha)
+    monkeypatch.setattr(financial_controls,
+        "_PARTIAL_REVALUATION_HUMAN_TEXT_SHA256", text_sha)
+    book, approval, expected = _batch_fixture(tmp_path, count=4,
+        human_authority_source=authority)
+    batch = json.loads(Path(approval["path"]).read_text())
+    forged_authority = {**json.loads(Path(authority["path"]).read_text()),
+        "record_creation_changed_ledger": True}
+    forged_ref = _save(tmp_path / "SYNTHETIC-forged-direct-user-authority.json", forged_authority)
+    batch["human_authority_source"] = forged_ref
+    forged_batch = _save(tmp_path / "SYNTHETIC-forged-direct-user-batch.json", batch)
+    before = book.inspect()
+    with pytest.raises(FinancialError, match="authority_invalid"):
+        book.apply_partial_liability_revaluations(approval_reference=forged_batch,
+            expected_ledger_sha256=expected)
+    after = book.inspect()
+    assert after["revision"] == before["revision"]
+    assert all("partial_liability_revaluation" not in row
+        for row in after["reservations"].values())
 
 
 def test_invalid_batch_member_aborts_the_entire_four_row_transaction(tmp_path, monkeypatch):

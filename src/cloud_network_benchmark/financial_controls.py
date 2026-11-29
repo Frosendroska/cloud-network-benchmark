@@ -2173,9 +2173,44 @@ _PARTIAL_REMOVABLE_COMPONENTS = {
     'gcp': frozenset({'compute', 'addresses', 'disks'}),
 }
 
-# Operational use remains closed until the sole operator pins an independently
-# reviewed human decision source in a separate code review.
-_PARTIAL_REVALUATION_HUMAN_DECISION_SHA256: str | None = None
+# Exact direct user authority for the bounded current-ledger correction and
+# next S1/S3. It authorizes an evidence-bound batch transaction, not launch or
+# provider actions. The machine batch must carry this source reference.
+_PARTIAL_REVALUATION_HUMAN_DECISION_SHA256: str | None = (
+    'ce032ba8f2a6967d1f38c8eef39355454a48c6bb0459fe16a150f0ff1c5a35b2')
+_PARTIAL_REVALUATION_HUMAN_MESSAGE_ID = 'msg_01a226a1-2839-77d3-9967-7a2a7e71ea64'
+_PARTIAL_REVALUATION_HUMAN_RAW_LINE_SHA256 = (
+    'ae762a8c5db01f76e797e1dd0fa0834d8026510a97ad2ad836c77a06b59a2ff2')
+_PARTIAL_REVALUATION_HUMAN_TEXT_SHA256 = (
+    'cf619e7f819e282b486fc26cfd641b3d10229f2d9755d641fd410d5913879154')
+
+
+def _validate_direct_partial_batch_authority(document: Mapping[str, Any]) -> tuple[Source, dict[str, Any]] | None:
+    """Validate one machine batch against the exact direct user authority record."""
+    reference = document.get('human_authority_source')
+    if reference is None:
+        return None
+    source, payload = _source_payload(reference,
+        reason='financial_partial_revaluation_authority_invalid')
+    message = payload.get('source_message')
+    text = payload.get('exact_human_text')
+    if (_PARTIAL_REVALUATION_HUMAN_DECISION_SHA256 is None
+            or source.sha256 != _PARTIAL_REVALUATION_HUMAN_DECISION_SHA256
+            or payload.get('schema_version') != 1
+            or payload.get('kind') != 'genuine-human-current-ledger-correction-and-next-S1-S3'
+            or not isinstance(message, Mapping)
+            or message.get('role') != 'user'
+            or message.get('line') != 9916
+            or message.get('message_id') != _PARTIAL_REVALUATION_HUMAN_MESSAGE_ID
+            or message.get('raw_line_sha256') != _PARTIAL_REVALUATION_HUMAN_RAW_LINE_SHA256
+            or message.get('text_sha256') != _PARTIAL_REVALUATION_HUMAN_TEXT_SHA256
+            or not isinstance(text, str)
+            or hashlib.sha256(text.encode()).hexdigest() != _PARTIAL_REVALUATION_HUMAN_TEXT_SHA256
+            or payload.get('record_creation_applied_funding') is not False
+            or payload.get('record_creation_changed_ledger') is not False
+            or payload.get('record_creation_launched_resources') is not False):
+        raise FinancialError('financial_partial_revaluation_authority_invalid')
+    return source, payload
 
 
 def partial_revaluation_identity_sha256(record: Mapping[str, Any]) -> str:
@@ -2294,20 +2329,40 @@ def validate_partial_revaluation_sources(record: Mapping[str, Any], *, scope_id:
         reason='financial_partial_revaluation_authority_invalid')
     identity = partial_revaluation_identity_sha256(record)
     rid = record.get('reservation_id')
-    if (_PARTIAL_REVALUATION_HUMAN_DECISION_SHA256 is None
-            or approval_source.sha256 != _PARTIAL_REVALUATION_HUMAN_DECISION_SHA256):
+    direct_authority = None
+    is_batch = document.get('kind') == 'explicit-human-partial-liability-revaluation-batch'
+    if is_batch:
+        direct_authority = _validate_direct_partial_batch_authority(document)
+    if (direct_authority is None and (_PARTIAL_REVALUATION_HUMAN_DECISION_SHA256 is None
+            or approval_source.sha256 != _PARTIAL_REVALUATION_HUMAN_DECISION_SHA256)):
         raise FinancialError('financial_partial_revaluation_human_decision_unpinned')
-    if document.get('kind') == 'explicit-human-partial-liability-revaluation-batch':
+    if is_batch:
         if not allow_batch or document.get('scope_id') != scope_id:
             raise FinancialError('financial_partial_revaluation_authority_invalid')
         entries = document.get('entries')
         entry = entries.get(rid) if isinstance(entries, Mapping) else None
-        if not isinstance(entry, Mapping):
+        if (not isinstance(entry, Mapping)
+                or (direct_authority is not None and len(entries) != 4)):
+            raise FinancialError('financial_partial_revaluation_authority_invalid')
+        if (direct_authority is not None and set(entry) & {
+                'decision', 'authorization_id', 'approved_by', 'approved_at_utc',
+                'valid_from_utc', 'valid_until_utc'}):
             raise FinancialError('financial_partial_revaluation_authority_invalid')
         approval = {**document, **entry,
             'kind': 'explicit-human-partial-liability-revaluation',
             'reservation_id': rid,
             'idempotency_key': str(document.get('idempotency_key', '')) + ':' + str(rid)}
+        if direct_authority is not None:
+            authority = direct_authority[1]
+            approval.update({
+                'schema_version': 1,
+                'decision': 'approved',
+                'authorization_id': authority['source_message']['message_id'],
+                'approved_by': 'direct-user-record',
+                'approved_at_utc': authority['decision_timestamp_utc'],
+                'scope_id': document.get('scope_id'),
+                'expected_ledger_sha256': document.get('expected_ledger_sha256'),
+            })
     else:
         approval = document
     try:
@@ -2371,6 +2426,8 @@ def validate_partial_revaluation_sources(record: Mapping[str, Any], *, scope_id:
     removals = evidence.get('removed_components_by_provider')
     removed_buckets, removed_providers, residual_usd = _partial_revaluation_components(
         record, evidence, scope_id=scope_id)
+    if direct_authority is not None and set(removed_buckets) != {'primary'}:
+        raise FinancialError('financial_partial_revaluation_funding_invalid')
     if not isinstance(removals, Mapping):
         raise FinancialError('financial_partial_revaluation_invalid')
     total_removed = sum(removed_buckets.values(), Decimal(0))
@@ -2439,6 +2496,8 @@ def validate_partial_revaluation_sources(record: Mapping[str, Any], *, scope_id:
         'prior_released_usd': prior_released_usd,
         'prior_released_by_bucket': prior_released_by_bucket,
         'incurred_usd_at_application': incurred_at_application,
+        'direct_human_authority_source': (direct_authority[0].model_dump(mode='json')
+            if direct_authority is not None else None),
     }
 
 
@@ -2474,6 +2533,7 @@ def _verified_partial_liability_revaluation(record: Mapping[str, Any], state: Ma
         validated['approval']['idempotency_key'].encode()).hexdigest()[:16]
     if (event_id != expected_event_id
             or payload.get('approval_source') != validated['approval_source']
+            or payload.get('human_authority_source') != validated['direct_human_authority_source']
             or payload.get('evidence_source') != validated['evidence_source']
             or payload.get('reservation_identity_sha256') != partial_revaluation_identity_sha256(record)
             or payload.get('removed_by_bucket') != {key: str(value) for key, value in

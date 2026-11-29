@@ -2232,6 +2232,11 @@ class BudgetLedger:
                         raise ValueError("batch partial revaluation exceeds funded bucket allocation")
                 validated_rows[rid] = (rec, validated)
 
+            if (validated_rows and next(iter(validated_rows.values()))[1][
+                    "direct_human_authority_source"] is not None
+                    and len({row[1]["funding_disposition"] for row in validated_rows.values()}) != 1):
+                raise ValueError("direct-authority batch requires one shared funding disposition")
+
             result = {}
             for rid, (rec, validated) in validated_rows.items():
                 removed = validated["removed_by_bucket"]
@@ -2251,6 +2256,7 @@ class BudgetLedger:
                     "expected_ledger_sha256": expected_ledger_sha256,
                     "reservation_identity_sha256": partial_revaluation_identity_sha256(rec),
                     "approval_source": validated["approval_source"],
+                    "human_authority_source": validated["direct_human_authority_source"],
                     "evidence_source": validated["evidence_source"],
                     "removed_by_bucket": {key: str(value) for key, value in sorted(removed.items())},
                     "residual_providers_eur": {key: str(value) for key, value in sorted(
