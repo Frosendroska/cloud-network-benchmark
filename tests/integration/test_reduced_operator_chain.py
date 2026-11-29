@@ -894,8 +894,21 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     settings["approvals"]["calibration_authorized"] = {"confirmed": True,
         "source": str(decision), "fields": {"execution_window_utc": window,
             "dispatch_window_utc": dict(window)}}
-    settings["approvals"]["paired_acceptance"]["fields"].update(
-        execution_window_utc=window, dispatch_window_utc=dispatch_window)
+    paired_fields = settings["approvals"]["paired_acceptance"]["fields"]
+    if standing_corrected_temp:
+        # Match production's canonical UTC serialization of the sourced O33
+        # windows exactly, including offsets/timestamp spelling.
+        canonical_execution_window = campaign_inputs._profile_execution_window(
+            settings["stage_inputs"]["acceptance"], "acceptance")
+        canonical_dispatch_window = campaign_inputs._profile_dispatch_window(
+            settings["stage_inputs"]["acceptance"], "acceptance",
+            canonical_execution_window)
+        paired_fields.update(
+            execution_window_utc=canonical_execution_window,
+            dispatch_window_utc=canonical_dispatch_window)
+    else:
+        paired_fields.update(execution_window_utc=window,
+            dispatch_window_utc=dispatch_window)
     settings["pricing"]["workflow_profiles"] = [ACCEPTANCE_PROFILE, CALIBRATION_PROFILE]
     if native_history:
         if v2_pair_reuse_temp or o32_current_history_temp or standing_first_allocation_temp:
