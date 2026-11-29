@@ -2557,9 +2557,18 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
     assert generated_config['admission']['lifetime_cap_seconds'] == PROFILE_SPECS[
         CALIBRATION_PROFILE]['cap_seconds']
     cost_input = load_cost_inputs(Path(stage['cost_input_path']))
-    source_checked_at = datetime.fromisoformat(
-        source_quote['checked_at'].replace('Z', '+00:00'))
-    assert accepted['prices_checked_on'] == source_checked_at.date().isoformat()
+    source_checked_at = source_quote.get('checked_at')
+    if source_checked_at is None:
+        # Historical price sources omit observation time. This synthetic card
+        # is non-authorizing; midnight binds its date without claiming a quote
+        # timestamp or refreshing the source.
+        source_checked_at = datetime.fromisoformat(
+            f"{accepted['prices_checked_on']}T00:00:00+00:00").isoformat()
+    else:
+        source_checked_at = datetime.fromisoformat(
+            source_checked_at.replace('Z', '+00:00')).isoformat()
+        assert accepted['prices_checked_on'] == datetime.fromisoformat(
+            source_checked_at).date().isoformat()
     assert cost_input.prices_checked_on == accepted['prices_checked_on']
     assert {key: Decimal(value) for key, value in cost_input.payload['funding'].items()
         if key in funding_buckets} == native_funding_totals
@@ -2583,7 +2592,7 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
     valid_until = (now + timedelta(hours=8)).isoformat()
     official_urls = source_quote.get('official_urls') or ['https://example.invalid/SYNTHETIC-NONAUTHORIZING']
     price = {'path':entry['cost_inputs_path'],'sha256':binding['cost_sha256'],
-        'official_urls':official_urls,'checked_at':source_quote['checked_at'],
+        'official_urls':official_urls,'checked_at':source_checked_at,
         'valid_until':valid_until}
     fx_data = {'checked_at':now.isoformat(),'valid_until':valid_until,
         'official_urls':['https://example.invalid/SYNTHETIC-NONAUTHORIZING'],
@@ -2738,8 +2747,10 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
     assert provider_calls == []
 
 
+@pytest.mark.parametrize('with_observation_timestamp', [True, False],
+    ids=['prior-day-observed-source', 'legacy-source-without-checked-at'])
 def test_cal_s1_shared_protected_tail_with_synthetic_closed_snapshot(
-        repository_root, tmp_path, monkeypatch, request):
+        repository_root, tmp_path, monkeypatch, request, with_observation_timestamp):
     """Run the exact protected post-verification tail with explicit synthetic source seams."""
     import cloud_network_benchmark.financial_controls as fc
     from cloud_network_benchmark.admission import BudgetLedger, load_cost_inputs
@@ -2750,16 +2761,25 @@ def test_cal_s1_shared_protected_tail_with_synthetic_closed_snapshot(
     settings['pricing']['source'] = str(tmp_path / 'SYNTHETIC-price-source.json')
     price_path = Path(settings['pricing']['source'])
     synthetic_now = datetime.now(timezone.utc).replace(microsecond=0)
-    synthetic_checked_at = (synthetic_now.replace(hour=23, minute=59, second=59, microsecond=999999)
-        - timedelta(days=1)).isoformat()
+    if with_observation_timestamp:
+        synthetic_checked_at = (synthetic_now.replace(hour=23, minute=59, second=59, microsecond=999999)
+            - timedelta(days=1)).isoformat()
+        synthetic_checked_on = datetime.fromisoformat(synthetic_checked_at).date().isoformat()
+    else:
+        synthetic_checked_at = None
+        synthetic_checked_on = synthetic_now.date().isoformat()
     synthetic_valid_until = (synthetic_now + timedelta(hours=8)).isoformat()
-    price_path.write_text(json.dumps({'official_urls':['https://example.invalid/SYNTHETIC'],
-        'checked_at':synthetic_checked_at,'valid_until':synthetic_valid_until}))
+    synthetic_price = {'official_urls':['https://example.invalid/SYNTHETIC'],
+        'valid_until':synthetic_valid_until}
+    if synthetic_checked_at is not None:
+        synthetic_price['checked_at'] = synthetic_checked_at
+    price_path.write_text(json.dumps(synthetic_price))
     settings['pricing']['id'] = 'SYNTHETIC-CAL-COST-INPUT'
     settings['pricing']['funding'].update(primary='100', replacements='0', tax='20',
         uncertainty='25')
-    settings['pricing']['checked_on'] = datetime.fromisoformat(synthetic_checked_at).date().isoformat()
-    assert settings['pricing']['checked_on'] != synthetic_now.date().isoformat()
+    settings['pricing']['checked_on'] = synthetic_checked_on
+    if with_observation_timestamp:
+        assert settings['pricing']['checked_on'] != synthetic_now.date().isoformat()
     o16_path, o9_path = tmp_path/'SYNTHETIC-O16.json', tmp_path/'SYNTHETIC-O9.json'
     o16_path.write_text('{"synthetic_only":true}')
     o9_path.write_text('{"synthetic_only":true}')
