@@ -516,6 +516,11 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                     "sha256": native_history_sha256}:
                 raise AssertionError("corrected standing Source does not bind the supplied exact ledger snapshot")
             standing_external_payload = source_payload
+            # This supplied post-correction baseline is eligible for the
+            # existing O9/O16 lineage gates because its hash-bound standing
+            # Source links it to the exact immutable snapshot. Keep the
+            # historical allowlists untouched for every other mode.
+            o9_native_history = o16_native_history = True
         if v2_pair_reuse_temp and native_history_sha256 != "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7":
             raise AssertionError("v2 pair reuse TEMP proof requires the exact O26-corrected closed991 snapshot")
         if (native_history_sha256 ==
