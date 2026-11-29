@@ -28,13 +28,15 @@ class FinancialError(ValueError):
 
 _SOURCE_VALIDATION_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _SOURCE_VALIDATION_CACHE_MAX_SOURCES = 128
+_STORED_COMMITMENT_VALIDATION_CACHE_MAX_ROWS = 4096
 _SOURCE_VALIDATION_CACHE: ContextVar[dict[str, Any] | None] = ContextVar(
     "cnb_source_validation_cache", default=None)
 
 
 def _begin_ledger_source_validation_scope() -> Token:
     """Start one ledger-lock-local source verification cache."""
-    return _SOURCE_VALIDATION_CACHE.set({"bytes": {}, "json": {}, "bytes_total": 0})
+    return _SOURCE_VALIDATION_CACHE.set({"bytes": {}, "json": {}, "bytes_total": 0,
+        "stored_commitments": {}, "uncached_source_read_count": 0})
 
 
 def _end_ledger_source_validation_scope(token: Token) -> None:
@@ -135,6 +137,8 @@ class Source(StrictModel):
                 and cache["bytes_total"] + len(raw) <= _SOURCE_VALIDATION_CACHE_MAX_BYTES):
             cache["bytes"][key] = raw
             cache["bytes_total"] += len(raw)
+        elif cache is not None:
+            cache["uncached_source_read_count"] += 1
         return raw
 
     def json(self) -> dict:
@@ -3287,8 +3291,33 @@ def check_shared_finances(state: dict, snapshot: dict, *, remaining_usd: Decimal
             raise FinancialError('financial_provider_ceiling_exceeded')
 
 
+def _stored_commitment_validation_key(record: dict, scope_id: str) -> tuple[str, str] | None:
+    try:
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError):
+        return None
+    return scope_id, hashlib.sha256(canonical).hexdigest()
+
+
 def validate_stored_commitment(record: dict, *, scope_id: str) -> None:
     """Structural durable-state checks only; cleanup never needs fresh source files."""
+    source_cache = _SOURCE_VALIDATION_CACHE.get()
+    uncached_reads_before = (source_cache["uncached_source_read_count"]
+        if source_cache is not None else None)
+    cache_key = (_stored_commitment_validation_key(record, scope_id)
+        if source_cache is not None else None)
+    timing_ref = record.get("financial", {}).get("continuation_timing_proposal")
+    timing_is_immutable_o9 = (timing_ref is None or
+        isinstance(timing_ref, Mapping)
+        and timing_ref.get("sha256") == _O9_TIMING_PROPOSAL_SHA256)
+    # Non-O9 timing validators can depend on their supplied time window. Keep
+    # those rows on the full validator path; O9 validation is immutable and
+    # ignores the legacy now/end arguments. Live authority freshness remains
+    # independently checked by revalidate_financial_record on every operation.
+    if cache_key is not None and timing_is_immutable_o9:
+        if cache_key in source_cache["stored_commitments"]:
+            return
     f = record['financial']
     Source.model_validate(f['authority'])
     if f.get('continuation_authorization') is not None:
@@ -3462,6 +3491,10 @@ def validate_stored_commitment(record: dict, *, scope_id: str) -> None:
             raise FinancialError('financial_ledger_invalid') from exc
     else:
         raise FinancialError('financial_ledger_invalid')
+    if (cache_key is not None and timing_is_immutable_o9 and source_cache is not None
+            and source_cache["uncached_source_read_count"] == uncached_reads_before
+            and len(source_cache["stored_commitments"]) < _STORED_COMMITMENT_VALIDATION_CACHE_MAX_ROWS):
+        source_cache["stored_commitments"][cache_key] = True
 
 
 def revalidate_financial_record(record: dict, *, state: dict, now: datetime, end: datetime,
