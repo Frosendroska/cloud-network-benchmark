@@ -1900,6 +1900,23 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     cal_settings["pricing"].pop("continuation_budget_amendment", None)
     cal_settings["pricing"].pop("continuation_timing_proposal", None)
     cal_settings["pricing"]["funding"] = copy.deepcopy(synthetic_cal_funding)
+    if v2_pair_reuse_temp:
+        from cloud_network_benchmark.v2_precreation_pair import PAIR as V2_PAIR
+        retained_cal_support = retained["reservations"][V2_PAIR[0]["reservation_id"]][
+            "plan"]["cost_envelopes"]["aws"]["components"]["expiry_cleanup_support"]
+        peer_cal_support = retained["reservations"][V2_PAIR[1]["reservation_id"]][
+            "plan"]["cost_envelopes"]["aws"]["components"]["expiry_cleanup_support"]
+        retained_per_region_support = Decimal(str(retained["reservations"][
+            V2_PAIR[0]["reservation_id"]]["plan"]["support"]["aws"][
+                "expiry_cost_allowance_per_region_usd"]))
+        if (retained_cal_support != peer_cal_support
+                or Decimal(str(retained_cal_support["amount_usd"])) != retained_per_region_support):
+            raise AssertionError("retained pair has inconsistent AWS expiry support cost")
+        # The CAL plan below is synthetic and is expected to fail the retained
+        # acceptance-authority scope guard. Keep its AWS source support amount
+        # consistent with the same pinned one-region O22 expiry price.
+        cal_settings["pricing"]["components"]["calibration"]["aws"][
+            "expiry_cleanup_support"] = copy.deepcopy(retained_cal_support)
     cal_settings["state_root"] = str(tmp_path / "calibration-private")
     cal_settings["ledger"]["path"] = str(Path(cal_settings["state_root"]) / "ledger.json")
     calibration_stage = prepare_stage({"stage": "calibration"}, cal_settings,
