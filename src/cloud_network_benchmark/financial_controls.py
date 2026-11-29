@@ -2272,10 +2272,33 @@ def _partial_revaluation_components(record: Mapping[str, Any], evidence: Mapping
         if not isinstance(components, Mapping) or not isinstance(requested, Mapping):
             raise FinancialError('financial_partial_revaluation_invalid')
         try:
-            source_payload = Source(path=envelope['source_path'], sha256=envelope['source_sha256']).json()
+            if envelope.get('source_kind') == 'provider-price-input':
+                from .admission import load_cost_inputs, _provider_price_source_row
+                request = record.get('request')
+                child_ids = record.get('child_identities')
+                if (not isinstance(request, Mapping) or not isinstance(child_ids, Mapping)
+                        or request.get('source_path') != envelope.get('source_path')
+                        or request.get('source_sha256') != envelope.get('source_sha256')):
+                    raise ValueError('stored request source differs from provider envelope')
+                cost_inputs = load_cost_inputs(Path(envelope['source_path']))
+                if cost_inputs.payload_sha256 != envelope.get('source_sha256'):
+                    raise ValueError('provider price input hash differs from stored envelope')
+                provider_source = _provider_price_source_row(cost_inputs.payload, provider,
+                    config_id=request.get('config_id'), run_id=child_ids.get(provider))
+                public_envelope = {key: value for key, value in envelope.items()
+                    if key not in {'source_path', 'source_sha256'}}
+                if not isinstance(provider_source, Mapping) or dict(provider_source) != public_envelope:
+                    raise ValueError('provider price template differs from stored envelope')
+            elif envelope.get('source_kind') == 'synthetic-test-only':
+                source_payload = Source(path=envelope['source_path'],
+                    sha256=envelope['source_sha256']).json()
+                if source_payload.get('fixture_scope') != 'synthetic-test-only':
+                    raise ValueError('synthetic component source lacks fixture scope')
+                provider_source = source_payload.get('provider_run_envelopes', {}).get(provider)
+            else:
+                raise ValueError('unknown component source kind')
         except (FinancialError, KeyError, TypeError, ValueError, OSError):
             raise FinancialError('financial_partial_revaluation_source_invalid') from None
-        provider_source = source_payload.get('provider_run_envelopes', {}).get(provider)
         if not isinstance(provider_source, Mapping):
             raise FinancialError('financial_partial_revaluation_source_invalid')
         source_components = provider_source.get('components')

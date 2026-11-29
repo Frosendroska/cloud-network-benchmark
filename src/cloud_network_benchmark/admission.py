@@ -483,6 +483,20 @@ def rounded_provider_cost_total(rows: Mapping[str, Mapping[str, Any]]) -> Decima
             Decimal("0.0001"), rounding=ROUND_CEILING)
         for row in rows.values()), Decimal("0"))
 
+
+def _provider_price_source_row(payload: Mapping[str, Any], provider: str, *,
+                              config_id: str, run_id: str) -> Mapping[str, Any] | None:
+    """Resolve a saved provider envelope with the same template precedence as admission."""
+    source_row = payload.get("provider_run_envelopes", {}).get(provider)
+    templates = payload.get("provider_run_envelope_templates", {})
+    if templates:
+        source_row = templates.get(config_id, {}).get(provider)
+        if isinstance(source_row, Mapping):
+            if "run_id" in source_row:
+                raise ValueError("cost_envelope_invalid: a run template cannot supply a child identity")
+            source_row = {**source_row, "run_id": run_id}
+    return source_row
+
 AZURE_EXP901_TIMING_PROFILE = "azure_exp901_sweden_acceptance_v1"
 AZURE_EXP901_ALLOWANCE = {
     "registration_seconds": 180, "provision_seconds": 240,
@@ -585,14 +599,9 @@ def _validate_cost_envelopes(plan: "AdmissionPlan", request: ReservationRequest)
         elif envelope["source_kind"] == "provider-price-input":
             if plan.execution_scope != "paid_request" or envelope["source_path"] != plan.costs.source_path or envelope["source_sha256"] != plan.costs.payload_sha256:
                 raise ValueError("cost_envelope_invalid: paid envelope must bind the refreshed cost input")
-            source_row = plan.costs.payload.get("provider_run_envelopes", {}).get(provider)
-            templates = plan.costs.payload.get("provider_run_envelope_templates", {})
-            if templates:
-                source_row = templates.get(plan.resolved_campaign.config_id, {}).get(provider)
-                if isinstance(source_row, Mapping):
-                    if "run_id" in source_row:
-                        raise ValueError("cost_envelope_invalid: a run template cannot supply a child identity")
-                    source_row = {**source_row, "run_id": plan.child_identities[provider]}
+            source_row = _provider_price_source_row(plan.costs.payload, provider,
+                config_id=plan.resolved_campaign.config_id,
+                run_id=plan.child_identities[provider])
         else:
             raise ValueError("cost_envelope_invalid: unknown source kind")
         if not isinstance(source_row, Mapping):

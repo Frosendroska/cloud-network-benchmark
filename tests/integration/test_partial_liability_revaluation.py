@@ -22,7 +22,8 @@ def _save(path: Path, value: dict) -> dict:
     return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
-def _fixture(tmp_path: Path, *, open_cleanup: bool = False, insufficient: bool = False):
+def _fixture(tmp_path: Path, *, open_cleanup: bool = False, insufficient: bool = False,
+             template_source: bool = False):
     """Create a funded, never-launched, wholly synthetic reservation in TEMP."""
     book, plans, _card, _card_path = synthetic_finances(tmp_path, paid=True)
     request, plan = plans[0]
@@ -39,14 +40,17 @@ def _fixture(tmp_path: Path, *, open_cleanup: bool = False, insufficient: bool =
         "final": False, "event_id": None, "history": []} for provider in ("aws", "azure", "gcp")}
     if insufficient:
         record["funding_moves"] = {"primary": "0.01"}
-    components_source = {provider: {"components": copy.deepcopy(envelope["components"])}
-        for provider, envelope in record["plan"]["cost_envelopes"].items()}
-    source_ref = _save(tmp_path / "SYNTHETIC-partial-components.json",
-        {"schema_version": 1, "fixture_scope": "SYNTHETIC_TEST_ONLY",
-         "provider_run_envelopes": components_source})
-    for envelope in record["plan"]["cost_envelopes"].values():
-        envelope["source_path"] = source_ref["path"]
-        envelope["source_sha256"] = source_ref["sha256"]
+    if not template_source:
+        components_source = {provider: {"components": copy.deepcopy(envelope["components"])}
+            for provider, envelope in record["plan"]["cost_envelopes"].items()}
+        source_ref = _save(tmp_path / "SYNTHETIC-partial-components.json",
+            {"schema_version": 1, "fixture_scope": "synthetic-test-only",
+             "provider_run_envelopes": components_source})
+        for envelope in record["plan"]["cost_envelopes"].values():
+            envelope["source_path"] = source_ref["path"]
+            envelope["source_sha256"] = source_ref["sha256"]
+            envelope["source_kind"] = "synthetic-test-only"
+        record["execution_scope"] = "offline_simulation"
     state["cleanup_open"] = [rid] if open_cleanup else []
     book._write(state)
     return book, rid
@@ -101,16 +105,18 @@ def _approval(book: BudgetLedger, rid: str, tmp_path: Path, *, disposition="with
     return approval_ref, expected
 
 
-def _batch_fixture(tmp_path: Path, *, count=4, human_authority_source=None):
+def _batch_fixture(tmp_path: Path, *, count=4, human_authority_source=None,
+                   template_source: bool = False):
     book, plans, _card, _card_path = synthetic_finances(tmp_path, count=count, paid=True)
     for request, plan in plans:
         assert book.reserve(request, plan=plan).status == "reserved"
     state = book.inspect()
-    component_source = {provider: {"components": copy.deepcopy(envelope["components"])}
-        for provider, envelope in next(iter(state["reservations"].values()))["plan"]["cost_envelopes"].items()}
-    components_ref = _save(tmp_path / "SYNTHETIC-batch-components.json",
-        {"schema_version": 1, "fixture_scope": "SYNTHETIC_TEST_ONLY",
-         "provider_run_envelopes": component_source})
+    if not template_source:
+        component_source = {provider: {"components": copy.deepcopy(envelope["components"])}
+            for provider, envelope in next(iter(state["reservations"].values()))["plan"]["cost_envelopes"].items()}
+        components_ref = _save(tmp_path / "SYNTHETIC-batch-components.json",
+            {"schema_version": 1, "fixture_scope": "synthetic-test-only",
+             "provider_run_envelopes": component_source})
     state["cleanup_open"] = []
     for record in state["reservations"].values():
         record["cleanup_open"] = False
@@ -121,9 +127,12 @@ def _batch_fixture(tmp_path: Path, *, count=4, human_authority_source=None):
         record.pop("expiry_registered", None)
         record["provider_billing"] = {provider: {"actual_usd": None, "estimate_usd": None,
             "final": False, "event_id": None, "history": []} for provider in ("aws", "azure", "gcp")}
-        for envelope in record["plan"]["cost_envelopes"].values():
-            envelope["source_path"] = components_ref["path"]
-            envelope["source_sha256"] = components_ref["sha256"]
+        if not template_source:
+            for envelope in record["plan"]["cost_envelopes"].values():
+                envelope["source_path"] = components_ref["path"]
+                envelope["source_sha256"] = components_ref["sha256"]
+                envelope["source_kind"] = "synthetic-test-only"
+            record["execution_scope"] = "offline_simulation"
     book._write(state)
     expected = hashlib.sha256(book.path.read_bytes()).hexdigest()
     entries = {}
@@ -321,7 +330,7 @@ def test_direct_user_authority_binds_one_atomic_primary_only_four_row_batch(
     monkeypatch.setattr(financial_controls,
         "_PARTIAL_REVALUATION_HUMAN_TEXT_SHA256", text_sha)
     book, approval, expected = _batch_fixture(tmp_path, count=4,
-        human_authority_source=authority)
+        human_authority_source=authority, template_source=True)
     book.utc_now = lambda: datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc)
     approval_document = json.loads(Path(approval["path"]).read_text())
     for entry in approval_document["entries"].values():
@@ -498,3 +507,34 @@ def test_follow_on_billing_release_and_final_settlement_preserve_original_partia
     snapshot.update(gross_eur="0", cash_eur="0", providers_eur={p:"0" for p in ("aws","azure","gcp")})
     check_shared_finances(final_state, snapshot, remaining_usd=Decimal(
         final_state["funding_remaining"]["primary"]))
+
+
+def test_partial_source_resolves_saved_provider_price_template_by_config_and_provider(tmp_path):
+    from cloud_network_benchmark.financial_controls import _partial_revaluation_components
+
+    book, rid = _fixture(tmp_path, template_source=True)
+    state = book.inspect()
+    record = state["reservations"][rid]
+    removals = {provider: {"compute": record["plan"]["cost_envelopes"][provider]
+        ["components"]["compute"]["amount_usd"]} for provider in ("aws", "azure", "gcp")}
+    evidence = {"removed_components_by_provider": removals}
+    removed_by_bucket, _, residuals = _partial_revaluation_components(
+        record, evidence, scope_id=book.scope_id)
+    assert set(removed_by_bucket) == {"primary"}
+    assert set(residuals) == {"aws", "azure", "gcp"}
+    assert record["request"]["config_id"] == "exp-903-acceptance"
+
+    wrong_config = copy.deepcopy(record)
+    wrong_config["request"]["config_id"] = "exp-003-acceptance"
+    with pytest.raises(FinancialError, match="financial_partial_revaluation_source_invalid"):
+        _partial_revaluation_components(wrong_config, evidence, scope_id=book.scope_id)
+
+    wrong_source = copy.deepcopy(record)
+    wrong_source["request"]["source_sha256"] = "0" * 64
+    with pytest.raises(FinancialError, match="financial_partial_revaluation_source_invalid"):
+        _partial_revaluation_components(wrong_source, evidence, scope_id=book.scope_id)
+
+    wrong_child = copy.deepcopy(record)
+    wrong_child["child_identities"]["aws"] = "SYNTHETIC-WRONG-CHILD"
+    with pytest.raises(FinancialError, match="financial_partial_revaluation_source_invalid"):
+        _partial_revaluation_components(wrong_child, evidence, scope_id=book.scope_id)
