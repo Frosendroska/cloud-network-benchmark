@@ -2571,10 +2571,13 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                             try:
                                 fd = original_lock(*args, **kwargs)
                                 acquired = time.perf_counter()
+                                from cloud_network_benchmark.financial_controls import (
+                                    _SOURCE_VALIDATION_CACHE)
                                 active_lock_acquisition["value"] = {
                                     "operation": active_lock_operation["label"],
                                     "thread_id": threading.get_ident(),
-                                    "acquired_at": acquired}
+                                    "acquired_at": acquired,
+                                    "source_cache": _SOURCE_VALIDATION_CACHE.get()}
                                 lock_events.append({"operation": active_lock_operation["label"],
                                     "wait_seconds": acquired - started,
                                     "hold_seconds": None, "result": "acquired"})
@@ -2582,7 +2585,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                             except BaseException as exc:
                                 lock_events.append({"operation": active_lock_operation["label"],
                                     "wait_seconds": time.perf_counter() - started,
-                                    "hold_seconds": None, "result": type(exc).__name__})
+                                    "hold_seconds": None, "result": type(exc).__name__,
+                                    "source_cache": None})
                                 raise
 
                         ledger._lock = observed_lock
@@ -2594,6 +2598,14 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                             finally:
                                 acquisition = active_lock_acquisition["value"]
                                 if acquisition is not None:
+                                    cache = acquisition["source_cache"]
+                                    lock_events[-1]["source_cache"] = ({
+                                        "source_count": len(cache["bytes"]),
+                                        "source_bytes": cache["bytes_total"],
+                                        "parsed_json_count": len(cache["json"]),
+                                        "stored_commitment_rows": len(cache["stored_commitments"]),
+                                        "uncached_source_reads": cache["uncached_source_read_count"]}
+                                        if cache is not None else None)
                                     for source_event in reversed(ledger_lock_events):
                                         if (source_event.get("event") == "released"
                                                 and source_event.get("thread_id")
