@@ -2109,7 +2109,7 @@ class BudgetLedger:
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(state, stream, sort_keys=True, separators=(",", ":"))
+                stream.write(json.dumps(state, sort_keys=True, separators=(",", ":")))
                 stream.flush(); os.fsync(stream.fileno())
             os.replace(name, self.path)
             directory = os.open(self.path.parent, os.O_RDONLY)
