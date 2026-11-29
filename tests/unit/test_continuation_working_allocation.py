@@ -218,7 +218,11 @@ def _successor_working_allocation_fixture(tmp_path, monkeypatch):
         "exit_code": 0, "seconds": 0.01, "result": ([] if i < 5 else False),
         "passed": True, "parse_error": None, "stderr": ""} for i in range(6)]
     absence = _source(tmp_path / "SYNTHETIC-independent-absence.json", {
-        "status": "PASS", "no_resource_mutations": True, "rows": absence_rows})
+        "kind": "synthetic-independent-absence-readback", "stage_id": intent["stage_id"],
+        "begin_utc": "2026-11-29T10:00:00Z", "end_utc": "2026-11-29T10:01:00Z",
+        "expected_children": 6, "expected_groups": 2, "rows": absence_rows,
+        "status": "PASS", "GCS_calls": 0, "ledger_writes": 0,
+        "provider_resource_mutations": 0})
     entries = {}
     journal_entries = {}
     for entry_id in entry_ids:
@@ -364,6 +368,84 @@ def test_successor_source_production_pin_remains_unset(tmp_path):
         fc.validate_continuation_working_allocation_source(ref, **_chain())
 
 
+def test_successor_public_reconcile_replay_foreign_intent_and_cleanup_refusal(tmp_path, monkeypatch):
+    original = load_cost_inputs(Path(__file__).parents[1] / "fixtures/f11/cost-inputs.json")
+    ledger = BudgetLedger(tmp_path / "successor-reconcile.json", scope_id="thesis-primary",
+        utc_now=lambda: datetime(2026, 11, 29, tzinfo=timezone.utc),
+        monotonic_now=lambda: 1.0, controller_session_id="successor-reconcile-temp")
+    ledger.initialize(original)
+    initial_sha = hashlib.sha256(ledger.path.read_bytes()).hexdigest()
+    changed = json.loads(json.dumps(original.payload))
+    changed["funding"].update(primary="11", replacements="0", tax="0",
+        uncertainty="3.4", optional="0")
+    cost_path = tmp_path / "successor-reconcile-costs.json"
+    cost_path.write_text(json.dumps(changed, sort_keys=True), encoding="utf-8")
+    updated_costs = load_cost_inputs(cost_path)
+    review = {"evidence_id": "SYNTHETIC-REVIEW", "source_path": "synthetic/review.json",
+        "source_sha256": "b" * 64, "reviewed_payload_sha256": updated_costs.payload_sha256,
+        "scope_id": "thesis-primary", "status": "reviewed"}
+    source, successor_state, successor_baseline = _successor_working_allocation_fixture(
+        tmp_path, monkeypatch)
+    pair_snapshot = {"authority": {"sha256": "a" * 64}, "stage_id": "TEMP-NEXT-STAGE"}
+    monkeypatch.setattr(admission, "_validated_continuation_working_allocation",
+        lambda *_args, **_kwargs: (source, SimpleNamespace(), pair_snapshot))
+    real_baseline_validator = fc.validate_continuation_working_allocation_baseline
+    baseline_calls = []
+    def check_baseline(_ref, *, state, raw_sha256, scope_id):
+        baseline_calls.append(raw_sha256)
+        if scope_id != "thesis-primary" or state.get("cleanup_open") or raw_sha256 != initial_sha:
+            raise fc.FinancialError("financial_amendment_invalid")
+    monkeypatch.setattr(fc, "validate_continuation_working_allocation_baseline", check_baseline)
+    monkeypatch.setattr(admission, "_validate_cost_envelopes",
+        lambda *_args: (Decimal("14.4"),
+            {"primary": Decimal("5.5"), "uncertainty": Decimal("1.7")}, {}))
+    monkeypatch.setattr(fc, "check_shared_finances", lambda *_args, **_kwargs: None)
+    plans = [(SimpleNamespace(), SimpleNamespace()), (SimpleNamespace(), SimpleNamespace())]
+    first = ledger.reconcile_cost_source(updated_costs, review,
+        continuation_working_allocation_amendment=source.model_dump(mode="json"),
+        financial_plans=plans)
+    committed = ledger.path.read_bytes()
+    history = first["source_history"][-1]["continuation_working_allocation"]
+    assert history["intent"] == {"authority_sha256": "a" * 64, "stage_id": "TEMP-NEXT-STAGE"}
+    assert history["incremental_funding_usd"]["primary"] == "0"
+    assert history["unused_funding_withdrawn_usd"]["uncertainty"] == "21.60"
+    replay = ledger.reconcile_cost_source(updated_costs, review,
+        continuation_working_allocation_amendment=source.model_dump(mode="json"),
+        financial_plans=plans)
+    assert replay == first and ledger.path.read_bytes() == committed
+    pair_snapshot["stage_id"] = "TEMP-FOREIGN-STAGE"
+    with pytest.raises(ValueError, match="ledger snapshot changed or correction receipt is invalid"):
+        ledger.reconcile_cost_source(updated_costs, review,
+            continuation_working_allocation_amendment=source.model_dump(mode="json"),
+            financial_plans=plans)
+    assert ledger.path.read_bytes() == committed
+    pair_snapshot["stage_id"] = "TEMP-NEXT-STAGE"
+    before_cleanup_rejection = ledger.path.read_bytes()
+    monkeypatch.setattr(admission, "_validated_continuation_working_allocation",
+        lambda *_args, **_kwargs: (source, SimpleNamespace(), pair_snapshot))
+    # A fresh book with an open cleanup marker must fail before its first write.
+    cleanup_path = tmp_path / "successor-cleanup-negative.json"
+    cleanup_book = BudgetLedger(cleanup_path, scope_id="thesis-primary",
+        utc_now=lambda: datetime(2026, 11, 29, tzinfo=timezone.utc),
+        monotonic_now=lambda: 1.0, controller_session_id="successor-cleanup-temp")
+    cleanup_book.initialize(original)
+    cleanup_before = cleanup_path.read_bytes()
+    def require_predecessor_cleanup_closed(_ref, *, state, raw_sha256, scope_id):
+        open_predecessor = dict(successor_state)
+        open_predecessor["cleanup_open"] = ["TEMP-P1"]
+        return real_baseline_validator(source, state=open_predecessor,
+            raw_sha256=successor_baseline["sha256"], scope_id=scope_id)
+    monkeypatch.setattr(fc, "validate_continuation_working_allocation_baseline",
+        require_predecessor_cleanup_closed)
+    with pytest.raises(ValueError, match="ledger snapshot changed or correction receipt is invalid"):
+        cleanup_book.reconcile_cost_source(updated_costs, review,
+            continuation_working_allocation_amendment=source.model_dump(mode="json"),
+            financial_plans=plans)
+    assert cleanup_path.read_bytes() == cleanup_before
+    assert ledger.path.read_bytes() == before_cleanup_rejection
+    assert baseline_calls == [initial_sha, hashlib.sha256(committed).hexdigest()]
+
+
 @pytest.mark.parametrize("bad_result", [0, None, "resource-present"])
 def test_successor_source_rejects_nonempty_or_ambiguous_absence_rows(
         tmp_path, monkeypatch, bad_result):
@@ -385,6 +467,31 @@ def test_successor_source_rejects_nonempty_or_ambiguous_absence_rows(
     payload["predecessor_closeout"] = _source(
         tmp_path / "SYNTHETIC-invalid-absence-closeout.json", closeout).model_dump(mode="json")
     ref = _source(tmp_path / "SYNTHETIC-invalid-absence-successor.json", payload)
+    monkeypatch.setattr(fc, "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", ref.sha256)
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_working_allocation_source(ref, **_chain())
+
+
+@pytest.mark.parametrize("counter", ["GCS_calls", "ledger_writes", "provider_resource_mutations"])
+def test_successor_source_rejects_absence_report_side_effect_counters(
+        tmp_path, monkeypatch, counter):
+    ref, _state, _baseline = _successor_working_allocation_fixture(tmp_path, monkeypatch)
+    payload = ref.json()
+    closeout = fc.Source.model_validate(payload["predecessor_closeout"]).json()
+    absence_ref = fc.Source.model_validate(closeout["independent_absence"])
+    absence = absence_ref.json()
+    absence[counter] = 1
+    changed_absence = _source(tmp_path / "SYNTHETIC-side-effect-absence.json", absence)
+    original_ref = fc.Source.model_validate(closeout["original_closeout"])
+    original = original_ref.json()
+    original["independent_absence"].update(path=changed_absence.path,
+        sha256=changed_absence.sha256)
+    closeout["original_closeout"] = _source(
+        tmp_path / "SYNTHETIC-side-effect-closeout.json", original).model_dump(mode="json")
+    closeout["independent_absence"] = changed_absence.model_dump(mode="json")
+    payload["predecessor_closeout"] = _source(
+        tmp_path / "SYNTHETIC-side-effect-binding.json", closeout).model_dump(mode="json")
+    ref = _source(tmp_path / "SYNTHETIC-side-effect-successor.json", payload)
     monkeypatch.setattr(fc, "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", ref.sha256)
     with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
         fc.validate_continuation_working_allocation_source(ref, **_chain())

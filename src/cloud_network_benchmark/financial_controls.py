@@ -426,6 +426,9 @@ def _validate_continuation_successor_working_allocation_source(
     except Exception:
         raise FinancialError('financial_amendment_invalid') from None
     instruction_message = instruction.get('source_message')
+    if (not isinstance(original_closeout, Mapping) or not isinstance(original_journal, Mapping)
+            or not isinstance(absence_report, Mapping)):
+        raise FinancialError('financial_amendment_invalid')
     absence_meta = original_closeout.get('independent_absence')
     absence_rows = absence_report.get('rows')
     absence_count = absence_meta.get('checks') if isinstance(absence_meta, Mapping) else None
@@ -447,11 +450,11 @@ def _validate_continuation_successor_working_allocation_source(
             and row.get('parse_error') in ('', None)
             and row.get('stderr') in ('', None)
             for row in absence_rows))
-    absence_mutations_clear = (absence_report.get('resource_mutations') == []
-        or absence_report.get('no_resource_mutations') is True)
-    if (not isinstance(original_closeout, Mapping) or not isinstance(original_journal, Mapping)
-            or not isinstance(absence_report, Mapping)):
-        raise FinancialError('financial_amendment_invalid')
+    absence_mutations_clear = all(
+        isinstance(absence_report.get(key), int)
+        and not isinstance(absence_report.get(key), bool)
+        and absence_report.get(key) == 0
+        for key in ('GCS_calls', 'ledger_writes', 'provider_resource_mutations'))
     original_entries = original_closeout.get('entries')
     journal_entries = original_journal.get('entries')
     if not isinstance(original_entries, Mapping) or not isinstance(journal_entries, Mapping):
