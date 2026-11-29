@@ -417,13 +417,18 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     native_history = native_history_source is not None
     v2_pair_reuse_temp = os.environ.get("CNB_V2_PAIR_REUSE_TEMP_TEST") == "1"
     o32_current_history_temp = os.environ.get("CNB_O32_CURRENT_HISTORY_TEMP_TEST") == "1"
+    standing_first_allocation_temp = os.environ.get(
+        "CNB_STANDING_FIRST_ALLOCATION_TEMP_TEST") == "1"
     o32_total_ceiling_source_path = os.environ.get("CNB_O32_TOTAL_CEILING_SOURCE_PATH")
-    if v2_pair_reuse_temp and o32_current_history_temp:
-        raise AssertionError("closed991 pair reuse and O32 current1007 histories are mutually exclusive")
+    if sum((v2_pair_reuse_temp, o32_current_history_temp,
+            standing_first_allocation_temp)) > 1:
+        raise AssertionError("pair-reuse, O32-current, and standing-current TEMP modes are mutually exclusive")
     if v2_pair_reuse_temp and not native_history:
         raise AssertionError("strict v2 pair reuse qualification requires the exact native closed ledger")
     if o32_current_history_temp and not native_history:
         raise AssertionError("O32 current-history TEMP proof requires the exact native closed1007 ledger")
+    if standing_first_allocation_temp and not native_history:
+        raise AssertionError("standing first-allocation TEMP proof requires the exact native closed1016 ledger")
     native_history_bytes = None
     native_funding_base = None
     native_funding_totals = None
@@ -446,9 +451,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         raise AssertionError("native O22 timing qualification requires its exact Source path and SHA-256")
     if o21_mode and o22_mode:
         raise AssertionError("native O21 and O22 timing sources cannot be combined")
-    if o32_current_history_temp:
+    if o32_current_history_temp or standing_first_allocation_temp:
         if not o22_mode or not o32_total_ceiling_source_path:
-            raise AssertionError("O32 current-history qualification requires exact O22 and O32 sources")
+            raise AssertionError("O32/standing current-history qualification requires exact O22 and O32 sources")
         o32_source_path = Path(o32_total_ceiling_source_path)
         if (not o32_source_path.is_absolute() or o32_source_path.is_symlink()
                 or not o32_source_path.is_file()
@@ -458,6 +463,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     native_history_sha256 = None
     o9_native_history = False
     o16_native_history = False
+    standing_candidate_costs = None
+    standing_review_evidence = None
+    standing_snapshot_source_bytes = None
     if native_history:
         snapshot_path = Path(native_history_source)
         if (not snapshot_path.is_absolute() or snapshot_path.is_symlink()
@@ -468,6 +476,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         if (o32_current_history_temp and native_history_sha256
                 != "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21"):
             raise AssertionError("O32 current-history TEMP proof requires exact closed1007 history")
+        if (standing_first_allocation_temp and native_history_sha256
+                != "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"):
+            raise AssertionError("standing first-allocation TEMP proof requires exact closed1016 history")
         if v2_pair_reuse_temp and native_history_sha256 != "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7":
             raise AssertionError("v2 pair reuse TEMP proof requires the exact O26-corrected closed991 snapshot")
         if (native_history_sha256 ==
@@ -496,7 +507,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             "d3f43df4a9af7755f08628b64dce5e0aa646cad00a771f3bd5ebc7558ba9bc54",
             "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d",
             "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7",
-            "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21"}
+            "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21",
+            "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"}
         o16_native_history = native_history_sha256 in {
             "65ef76ee8d7977ad32619d585cd7c008b362c3894e106aacc996afcd1a96af16",
             "0fb346ee59752657c65b83d448fc27699fe2b729f63776e7281c8477542d5252",
@@ -506,11 +518,13 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             "d3f43df4a9af7755f08628b64dce5e0aa646cad00a771f3bd5ebc7558ba9bc54",
             "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d",
             "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7",
-            "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21"}
+            "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21",
+            "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"}
         if o9_mode and not (o9_native_history or o16_native_history):
             raise AssertionError("O9 sources are qualified only against immutable closed-702, closed-801, or closed-810 history")
-        if o32_current_history_temp and (not o9_mode or not o16_native_history):
-            raise AssertionError("O32 current-history qualification requires the exact O9 and O16 source chain")
+        if (o32_current_history_temp or standing_first_allocation_temp) and (
+                not o9_mode or not o16_native_history):
+            raise AssertionError("current-history funding qualification requires the exact O9 and O16 source chain")
         if native_history_sha256 not in {
                 "607c3419063ed7ffca718b59b6aa7217c84e49e0103aad9f4ecb83947bef168c",
                 "497e552e6eab32822cffcf4ad857616d3693b04492a45c87d3e50160d6b5513e",
@@ -523,7 +537,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 "d3f43df4a9af7755f08628b64dce5e0aa646cad00a771f3bd5ebc7558ba9bc54",
                 "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d",
                 "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7",
-                "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21"}:
+                "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21",
+                "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"}:
             raise AssertionError("native O3 history snapshot differs from the reviewed closed-ledger pin")
         copied_ledger_path = Path(settings["ledger"]["path"])
         if copied_ledger_path.resolve() == snapshot_path.resolve() or copied_ledger_path.exists():
@@ -551,7 +566,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                     "d3f43df4a9af7755f08628b64dce5e0aa646cad00a771f3bd5ebc7558ba9bc54",
                     "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d",
                 "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7",
-                "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21"}):
+                "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21",
+                "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"}):
             raise AssertionError("native O22 timing qualification requires exact O9/O16 sources and immutable closed-885/901/916/931 history")
         continuation_path = Path(continuation_source_path)
         continuation_sha256 = "3d30cf5eeb0b59714ffca6fd91cb315e87e9ae68caa232a11282e71d3d9ed49e"
@@ -634,7 +650,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             if (not quote_path.is_absolute() or quote_path.is_symlink() or not quote_path.is_file()
                     or hashlib.sha256(quote_path.read_bytes()).hexdigest() != quote_source["sha256"]):
                 raise AssertionError("native O22 fresh quote differs from its timing-Source binding")
-            if v2_pair_reuse_temp or o32_current_history_temp:
+            if v2_pair_reuse_temp or o32_current_history_temp or standing_first_allocation_temp:
                 quote_payload = json.loads(quote_path.read_text(encoding="utf-8"))
                 quote_completed = datetime.fromisoformat(
                     quote_payload["completed_at_utc"].replace("Z", "+00:00"))
@@ -678,7 +694,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 raise AssertionError("native O16 ceiling source differs from its reviewed byte pin")
             settings["pricing"]["continuation_ceiling_amendment"] = {
                 "path": str(ceiling_path), "sha256": ceiling_sha256}
-        if o32_current_history_temp:
+        if o32_current_history_temp or standing_first_allocation_temp:
             settings["pricing"]["continuation_total_ceiling_amendment"] = {
                 "path": str(o32_source_path),
                 "sha256": financial_controls._O32_TOTAL_CEILING_AMENDMENT_SHA256}
@@ -773,7 +789,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
            if native_history and (o9_mode or o22_mode)
            else datetime(2026, 11, 26, 22, 0, tzinfo=timezone.utc))
     monkeypatch.setattr(Clock, "__init__", lambda self: setattr(self, "now", now))
-    if v2_pair_reuse_temp or o32_current_history_temp:
+    if v2_pair_reuse_temp or o32_current_history_temp or standing_first_allocation_temp:
         if not v2_predecessor_price_checked_on or not v2_predecessor_price_checked_at:
             raise AssertionError("native O30/O22 price dates must be hash-verified before stage preparation")
         settings["pricing"]["checked_on"] = v2_predecessor_price_checked_on
@@ -823,7 +839,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         execution_window_utc=window, dispatch_window_utc=dispatch_window)
     settings["pricing"]["workflow_profiles"] = [ACCEPTANCE_PROFILE, CALIBRATION_PROFILE]
     if native_history:
-        if v2_pair_reuse_temp or o32_current_history_temp:
+        if v2_pair_reuse_temp or o32_current_history_temp or standing_first_allocation_temp:
             from cloud_network_benchmark.v2_precreation_pair import PAIR
             s1 = retained["reservations"][PAIR[0]["reservation_id"]]
             s3 = retained["reservations"][PAIR[1]["reservation_id"]]
@@ -887,6 +903,19 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             financial_controls.validate_o32_incremental_funding(o32_funding_increment)
             native_funding_totals = {bucket: native_funding_base[bucket]
                 + o32_funding_increment[bucket] for bucket in native_funding_base}
+        elif standing_first_allocation_temp:
+            # Preserve the exact component shortfall when deriving the new
+            # source total from historical consumed allocations.
+            with localcontext() as decimal_context:
+                decimal_context.prec = 80
+                current_free = {bucket: Decimal(str(retained.get(
+                    "funding_remaining", {}).get(bucket, "0")))
+                    for bucket in native_funding_base}
+                standing_funding_increment = {bucket: max(
+                    candidate_additions[bucket] - current_free[bucket], Decimal("0"))
+                    for bucket in native_funding_base}
+                native_funding_totals = {bucket: native_funding_base[bucket]
+                    + standing_funding_increment[bucket] for bucket in native_funding_base}
         else:
             native_funding_totals = {bucket: native_funding_base[bucket] + candidate_additions[bucket]
                 for bucket in native_funding_base}
@@ -899,6 +928,43 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         settings["pricing"]["pending_eur_reserve_release"] = reserve_request
         settings["pricing"]["funding"].update(primary="230", replacements="0", tax="20",
             uncertainty="25", total_limit="300", working_limit="250", protected_buffer="50")
+    standing_source_ref = None
+    if standing_first_allocation_temp:
+        # This authority is deliberately synthetic and exists only in this
+        # disposable test process. It exercises the production Source parser,
+        # typed card, canonical plan validators and locked ledger writer; it is
+        # not a substitute for a genuine human decision or production pin.
+        standing_payload = {
+            "schema_version": 1,
+            "kind": "genuine-human-standing-S1-S3-working-allocation",
+            "whole_thesis_and_cumulative_cash_ceiling_eur": "1000",
+            "pair_working_funding_max_usd": {"primary": "11.6284",
+                "uncertainty": "3.4885", "tax": "0", "replacements": "0",
+                "optional": "0", "total": "15.1169"},
+            "parent_cap_eur": "8", "stage_cap_eur": "16",
+            "new_reserve_release_eur": "0",
+            "predecessor_terminal_and_cleanup_closed_required": True,
+            "stop_after_first_verified_pair": True,
+            "normal_all_cloud_S1_S3_only": True,
+            "DAY_or_WEEK_or_pilot_authority": False,
+            "dispatch_by_this_record": False,
+            "ledger_or_funding_mutation_by_this_record": False,
+            "current_closed_ledger": {"revision": 1016,
+                "sha256": "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"},
+            "source_message": {"role": "user", "raw_line_sha256": "a" * 64},
+            "test_fixture_only": True,
+        }
+        standing_source_path = tmp_path / "SYNTHETIC-TEMP-STANDING-ALLOCATION.json"
+        standing_source_path.write_text(json.dumps(standing_payload, sort_keys=True) + "\n",
+            encoding="utf-8")
+        standing_source_sha256 = hashlib.sha256(standing_source_path.read_bytes()).hexdigest()
+        standing_source_ref = {"path": str(standing_source_path),
+            "sha256": standing_source_sha256}
+        settings["pricing"]["continuation_working_allocation_amendment"] = standing_source_ref
+        if financial_controls._CONTINUATION_WORKING_ALLOCATION_SHA256 is not None:
+            raise AssertionError("production standing Source pin must remain unset before this TEMP test")
+        monkeypatch.setattr(financial_controls,
+            "_CONTINUATION_WORKING_ALLOCATION_SHA256", standing_source_sha256)
     declared_funding = sum(Decimal(settings["pricing"]["funding"][key])
         for key in ("primary", "replacements", "tax", "uncertainty"))
     assert (declared_funding == sum(native_funding_totals.values(), Decimal("0"))
@@ -1000,6 +1066,12 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                     prefix = retained[history_key]
                     if reconciled_state.get(history_key, [])[:len(prefix)] != prefix:
                         raise AssertionError(f"O32 cost reconciliation changed retained {history_key} prefix")
+        elif standing_first_allocation_temp:
+            # The standing Source transaction is intentionally deferred until
+            # the actual generated pair plans and typed card are available.
+            standing_candidate_costs = candidate_costs
+            standing_review_evidence = review_evidence
+            standing_snapshot_source_bytes = native_history_bytes
         else:
             temp_ledger.reconcile_cost_source(candidate_costs, review_evidence)
     stage_results = Path(stage["results_root"])
@@ -1069,7 +1141,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         approved_at=now.isoformat(), valid_from=(now - timedelta(minutes=1)).isoformat(),
         valid_until=valid_until.isoformat(), approved_run_count=6,
         entries=[value for _entry, value in bindings])
-    if v2_pair_reuse_temp or o32_current_history_temp:
+    if v2_pair_reuse_temp or o32_current_history_temp or standing_first_allocation_temp:
         # Bind the TEMP-only typed card to the exact predecessor financial
         # assumptions. This avoids inheriting synthetic FX/fee values while
         # retaining the real per-provider price inputs from the sourced pair.
@@ -1136,11 +1208,11 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         card["other_gross_eur"] = str(historical_external)
         card["other_personal_cash_eur"] = str(historical_external)
     continuation_ceiling = (str(json.loads(o32_source_path.read_text(encoding="utf-8"))[
-            "whole_thesis_ceiling_eur"]) if o32_current_history_temp else
+            "whole_thesis_ceiling_eur"]) if (o32_current_history_temp or standing_first_allocation_temp) else
         "700" if o16_native_history else "500" if o9_native_history else "400")
     provider_ceiling = (str(json.loads(Path(o16_ceiling_amendment_path).read_text(
         encoding="utf-8"))["effective_limits"]["whole_thesis_eur"])
-        if o32_current_history_temp else continuation_ceiling)
+        if o32_current_history_temp or standing_first_allocation_temp else continuation_ceiling)
     card["caps"].update(project_eur=continuation_ceiling,
         working_eur=continuation_ceiling if native_history else "302", protected_eur="0",
         personal_cash_eur=continuation_ceiling, run_eur="8",
@@ -1151,11 +1223,11 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     from cloud_network_benchmark.admission import load_cost_inputs
     costs_hash = load_cost_inputs(cost_file).payload_sha256
     card["price"].update(path=str(cost_file), sha256=costs_hash,
-        checked_at=(v2_predecessor_price_checked_at if (v2_pair_reuse_temp or o32_current_history_temp)
+        checked_at=(v2_predecessor_price_checked_at if (v2_pair_reuse_temp or o32_current_history_temp or standing_first_allocation_temp)
             else now.isoformat()), valid_until=valid_until.isoformat())
     for key in ("fx", "external_liabilities"):
         reference = card[key]
-        if v2_pair_reuse_temp or o32_current_history_temp:
+        if v2_pair_reuse_temp or o32_current_history_temp or standing_first_allocation_temp:
             # Genuine reviewed predecessor sources are immutable. Their
             # checked/validity windows are already required to cover this TEMP
             # qualification; never rewrite a protected source file.
@@ -1217,15 +1289,17 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 raise AssertionError("native O16 ceiling source differs from its reviewed byte pin")
             card["continuation_ceiling_amendment"] = {"path": str(ceiling_path),
                 "sha256": ceiling_sha256}
-        if o32_current_history_temp:
+        if o32_current_history_temp or standing_first_allocation_temp:
             card["continuation_total_ceiling_amendment"] = {
                 "path": str(o32_source_path),
                 "sha256": financial_controls._O32_TOTAL_CEILING_AMENDMENT_SHA256}
+        if standing_first_allocation_temp:
+            card["continuation_working_allocation_amendment"] = standing_source_ref
     # Exercise the production financial validator one unit above the exact
     # source-bound ceiling while keeping all predecessor history and inputs.
     over_working = copy.deepcopy(card)
     over_working["caps"]["working_eur"] = (str(Decimal(continuation_ceiling) + Decimal("1"))
-        if o32_current_history_temp else
+        if o32_current_history_temp or standing_first_allocation_temp else
         "701" if o16_native_history else
         "501" if o9_native_history else "401") if native_history else "303"
     over_working_path = auth_root / "SYNTHETIC-O2-over-working-cap.json"
@@ -1287,6 +1361,108 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     card_path.write_text(json.dumps(card, sort_keys=True) + "\n")
     settings["approvals"]["paid_authorization"] = {"confirmed": True,
         "source": str(card_path), "sha256": hashlib.sha256(card_path.read_bytes()).hexdigest()}
+
+    if standing_first_allocation_temp:
+        # Funding-only qualification stops here, before Terraform mirror
+        # lookup or provider lifecycle code. Plans are still generated from
+        # the real prepared DRAFT entries and use the real typed TEMP card.
+        from cloud_network_benchmark.admission import BudgetLedger
+        from cloud_network_benchmark.lifecycle_runtime import build_admission_request
+        card_ref = {"evidence_id": "SYNTHETIC-TEMP-ONLY-STANDING-CARD",
+            "source_path": str(card_path),
+            "source_sha256": hashlib.sha256(card_path.read_bytes()).hexdigest()}
+        financial_plans = []
+        pair_funding = dict.fromkeys((*native_funding_base, "optional"), Decimal("0"))
+        for entry in stage["entries"]:
+            runtime = load_runtime_config(Path(entry["runtime_config_path"]),
+                selected_providers=set(entry["run_ids"]), allow_missing_approval_evidence=True)
+            runtime["approval_evidence"] = {key: card_ref for key in
+                ("paid_authorization", "f10_offline", "quota_review")}
+            parent, children = load_initialized_campaign(Path(entry["parent_manifest_path"]),
+                repository_root=repository_root, config_path=Path(entry["config_path"]))
+            campaign, _ = resolve_campaign(Path(entry["config_path"]), repository_root)
+            entry_costs = load_cost_inputs(Path(entry["cost_inputs_path"]))
+            request_value, plan_value = build_admission_request(campaign=campaign,
+                parent=parent, children=children, costs=entry_costs, runtime=runtime,
+                ledger_state=temp_ledger._read(),
+                controller_session_id=stage["controller_session_id"])
+            if plan_value.costs.payload_sha256 != standing_candidate_costs.payload_sha256:
+                raise AssertionError("standing pair DRAFT does not use the reviewed candidate cost payload")
+            for bucket, value in plan_value.funding.items():
+                pair_funding[bucket] = pair_funding.get(bucket, Decimal("0")) + Decimal(str(value))
+            financial_plans.append((plan_value, request_value))
+        if len(financial_plans) != 2 or sum(
+                len(plan.child_identities) for plan, _request_value in financial_plans) != 6:
+            raise AssertionError("standing funding TEMP proof needs two real parent plans and six children")
+        if ({bucket: pair_funding[bucket] for bucket in candidate_additions}
+                != candidate_additions or pair_funding["optional"] != 0):
+            raise AssertionError("generated pair component funding differs from the exact candidate shortfall")
+        if standing_snapshot_source_bytes != native_history_bytes:
+            raise AssertionError("standing TEMP baseline is not the exact closed1016 byte source")
+        original_snapshot_path = Path(native_history_source)
+        if original_snapshot_path.read_bytes() != standing_snapshot_source_bytes:
+            raise AssertionError("original closed1016 snapshot changed during TEMP qualification")
+        before_state = temp_ledger._read()
+        before_revision = before_state["revision"]
+        funding_buckets = ("primary", "replacements", "tax", "uncertainty", "optional")
+        before_free = {bucket: Decimal(str(before_state["funding_remaining"].get(bucket, "0")))
+            for bucket in funding_buckets}
+        expected_increment = {bucket: max(pair_funding[bucket] - before_free[bucket], Decimal("0"))
+            for bucket in funding_buckets}
+        if (expected_increment.get("primary", Decimal("0")) <= 0
+                or expected_increment.get("uncertainty", Decimal("0")) <= 0
+                or any(expected_increment.get(bucket, Decimal("0")) != 0
+                    for bucket in ("tax", "replacements"))):
+            raise AssertionError("standing TEMP proof must use the exact positive primary/uncertainty pair shortfall")
+        if sum(expected_increment.values(), Decimal("0")) <= 0:
+            raise AssertionError("standing TEMP proof did not derive a positive actual shortfall")
+        if (not standing_candidate_costs or not standing_review_evidence
+                or standing_source_ref is None):
+            raise AssertionError("standing TEMP funding inputs were not prepared before DRAFT")
+        first_result = temp_ledger.reconcile_cost_source(
+            standing_candidate_costs, standing_review_evidence,
+            continuation_working_allocation_amendment=standing_source_ref,
+            financial_plans=financial_plans)
+        after_state = temp_ledger._read()
+        if (first_result.get("revision") != before_revision + 1
+                or after_state["revision"] != before_revision + 1):
+            raise AssertionError("standing reconciliation must append exactly one TEMP ledger revision")
+        actual_delta = {bucket: Decimal(str(after_state["funding_remaining"].get(bucket, "0")))
+            - before_free[bucket] for bucket in funding_buckets}
+        if actual_delta != expected_increment:
+            raise AssertionError(f"standing reconciliation applied a different per-bucket shortfall: {actual_delta}")
+        standing_record = after_state["source_history"][-1].get("continuation_working_allocation", {})
+        recorded_delta = {bucket: Decimal(str(value)) for bucket, value in
+            standing_record.get("incremental_funding_usd", {}).items()}
+        if recorded_delta != expected_increment:
+            raise AssertionError("standing reconciliation history does not record exact component funding")
+        for state_key in ("reservations", "events", "claims", "campaign_claims"):
+            if after_state.get(state_key) != before_state.get(state_key):
+                raise AssertionError(f"standing funding reconciliation changed existing {state_key}")
+        for history_key in ("history", "source_history"):
+            prefix = before_state.get(history_key, [])
+            if after_state.get(history_key, [])[:len(prefix)] != prefix:
+                raise AssertionError(f"standing reconciliation changed the existing {history_key} prefix")
+        if len(after_state["source_history"]) != len(before_state["source_history"]) + 1:
+            raise AssertionError("standing funding transaction must append exactly one source-history record")
+        replay_before = Path(stage["ledger_path"]).read_bytes()
+        replay_result = temp_ledger.reconcile_cost_source(
+            standing_candidate_costs, standing_review_evidence,
+            continuation_working_allocation_amendment=standing_source_ref,
+            financial_plans=financial_plans)
+        if (Path(stage["ledger_path"]).read_bytes() != replay_before
+                or replay_result["revision"] != after_state["revision"]):
+            raise AssertionError("exact standing funding replay was not byte-identical and idempotent")
+        if original_snapshot_path.read_bytes() != standing_snapshot_source_bytes:
+            raise AssertionError("TEMP standing funding transaction modified the original closed snapshot")
+        print("STANDING_FUNDING_ONLY_TEMP_RESULT=" + json.dumps({
+            "status": "passed_funding_only_temp",
+            "baseline_sha256": hashlib.sha256(standing_snapshot_source_bytes).hexdigest(),
+            "synthetic_source_sha256": standing_source_ref["sha256"],
+            "pre_revision": before_revision, "post_revision": after_state["revision"],
+            "incremental_funding_usd": {key: str(value) for key, value in actual_delta.items()},
+            "replay_idempotent": True, "provider_calls": 0}, sort_keys=True))
+        return
 
     if v2_pair_reuse_temp:
         # Exercise production DRAFT preparation output through the genuine
