@@ -430,6 +430,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     o21_timing_proposal_path = os.environ.get("CNB_O21_TIMING_SOURCE_PATH")
     o22_timing_proposal_path = os.environ.get("CNB_O22_TIMING_SOURCE_PATH")
     o22_timing_proposal_sha256 = os.environ.get("CNB_O22_TIMING_SOURCE_SHA256")
+    v2_predecessor_price_checked_on = None
+    v2_predecessor_price_checked_at = None
     o16_ceiling_amendment_path = os.environ.get("CNB_O16_BUDGET_AMENDMENT_SOURCE_PATH")
     o9_mode = all((o9_resume_source_path, o9_budget_amendment_path, o9_timing_proposal_path))
     o21_mode = bool(o21_timing_proposal_path)
@@ -608,6 +610,34 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             if (not quote_path.is_absolute() or quote_path.is_symlink() or not quote_path.is_file()
                     or hashlib.sha256(quote_path.read_bytes()).hexdigest() != quote_source["sha256"]):
                 raise AssertionError("native O22 fresh quote differs from its timing-Source binding")
+            if v2_pair_reuse_temp:
+                quote_payload = json.loads(quote_path.read_text(encoding="utf-8"))
+                quote_completed = datetime.fromisoformat(
+                    quote_payload["completed_at_utc"].replace("Z", "+00:00"))
+                quote_checked_on = quote_payload["price_checked_on"]
+                predecessor_card_path = Path(
+                    "/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/"
+                    "fixed-batch-KoPvIO/protected-compact/"
+                    "overnight-acceptance-O30-20261128/financial-authorization-O30-01.json")
+                predecessor_card_sha256 = (
+                    "03459f155b938465d034f09e14a638f8af42b85ece14e08b6a919ecf78b62b6f")
+                if (predecessor_card_path.is_symlink() or not predecessor_card_path.is_file()
+                        or hashlib.sha256(predecessor_card_path.read_bytes()).hexdigest()
+                           != predecessor_card_sha256):
+                    raise AssertionError(
+                        "native O30 authorization differs from its exact retained byte pin")
+                predecessor_card = json.loads(
+                    predecessor_card_path.read_text(encoding="utf-8"))
+                predecessor_checked_at = datetime.fromisoformat(
+                    predecessor_card["price"]["checked_at"].replace("Z", "+00:00"))
+                if (predecessor_checked_at.astimezone(timezone.utc).date().isoformat()
+                        != quote_checked_on
+                        or quote_completed.astimezone(timezone.utc).date().isoformat()
+                           != quote_checked_on):
+                    raise AssertionError(
+                        "retained O30 price date differs from the exact O22 fresh quote")
+                v2_predecessor_price_checked_on = quote_checked_on
+                v2_predecessor_price_checked_at = predecessor_checked_at.isoformat()
             settings["pricing"].update({
                 "continuation_timing_proposal": {"path": str(o22_path),
                     "sha256": o22_timing_proposal_sha256},
@@ -715,7 +745,12 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
            if native_history and (o9_mode or o22_mode)
            else datetime(2026, 11, 26, 22, 0, tzinfo=timezone.utc))
     monkeypatch.setattr(Clock, "__init__", lambda self: setattr(self, "now", now))
-    settings["pricing"]["checked_on"] = now.date().isoformat()
+    if v2_pair_reuse_temp:
+        if not v2_predecessor_price_checked_on or not v2_predecessor_price_checked_at:
+            raise AssertionError("native O30/O22 price dates must be hash-verified before stage preparation")
+        settings["pricing"]["checked_on"] = v2_predecessor_price_checked_on
+    else:
+        settings["pricing"]["checked_on"] = now.date().isoformat()
     class FrozenDateTime(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -1046,7 +1081,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     from cloud_network_benchmark.admission import load_cost_inputs
     costs_hash = load_cost_inputs(cost_file).payload_sha256
     card["price"].update(path=str(cost_file), sha256=costs_hash,
-        checked_at=now.isoformat(), valid_until=valid_until.isoformat())
+        checked_at=(v2_predecessor_price_checked_at if v2_pair_reuse_temp
+            else now.isoformat()), valid_until=valid_until.isoformat())
     for key in ("fx", "external_liabilities"):
         reference = card[key]
         if v2_pair_reuse_temp:
