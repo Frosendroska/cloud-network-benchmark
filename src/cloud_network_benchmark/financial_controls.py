@@ -394,6 +394,10 @@ _CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER: Mapping[str, Any] | No
 # Keep both bindings unset until Root supplies its genuine source and baseline.
 _CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_SHA256: str | None = 'c84bba546af462cf4a56fc830d58e3860f87e0b6bda1272bf0374c053ad4d576'
 _CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER: Mapping[str, Any] | None = {'revision': 1086, 'sha256': 'b78e235eccc1a7873ece07cb56d2e0a5ad86901c4c3e7d80370e082a6f64486e'}
+# The sixth candidate may use only a source-bound O37 recovered-cleanup closeout.
+# Root binds its exact Source and closed baseline after reviewing both records.
+_CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_SHA256 = 'cf02bb1a1d8cc9b0aace245cd331ad517ffc91893a0986094c82c0762a4135d1'
+_CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER = {'revision': 1113, 'sha256': 'e19cf8b3e88ced877d68faae8de9bed9443d6847372795825536b5b38b8b4a5f'}
 _CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256 = 'ce032ba8f2a6967d1f38c8eef39355454a48c6bb0459fe16a150f0ff1c5a35b2'
 _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256 = 'ae762a8c5db01f76e797e1dd0fa0834d8026510a97ad2ad836c77a06b59a2ff2'
 _CURRENT_LEDGER_NEXT_INSTRUCTION_PATH = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
@@ -426,6 +430,20 @@ def validate_continuation_working_allocation_source(
         ref: Source, *, total_ceiling_amendment: Source,
         prior_budget_amendment: Source, prior_ceiling_amendment: Source) -> Source:
     """Validate a separate standing Source without replaying O32's consumed top-up."""
+    if (isinstance(ref, Source)
+            and _CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_SHA256 is not None
+            and ref.sha256 == _CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_SHA256):
+        return _validate_continuation_successor_working_allocation_source(ref,
+            total_ceiling_amendment=total_ceiling_amendment,
+            prior_budget_amendment=prior_budget_amendment,
+            prior_ceiling_amendment=prior_ceiling_amendment,
+            expected_baseline=_CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER,
+            expected_prior_source=_CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_SHA256,
+            expected_instruction_sha256=_CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256,
+            expected_instruction_path=_CURRENT_LEDGER_NEXT_INSTRUCTION_PATH,
+            expected_raw_line_sha256=_CURRENT_LEDGER_NEXT_RAW_LINE_SHA256,
+            expected_kind='genuine-human-standing-S1-S3-successor-working-allocation',
+            recovered_cleanup_required=True)
     if (isinstance(ref, Source)
             and _CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_SHA256 is not None
             and ref.sha256 == _CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_SHA256):
@@ -549,6 +567,153 @@ def validate_continuation_working_allocation_source(
     return ref
 
 
+def _validate_recovered_successor_cleanup(*, closeout: Mapping[str, Any],
+        original_closeout: Mapping[str, Any], original_failed_journal: Mapping[str, Any],
+        original_failed_journal_ref: Source, current_journal: Mapping[str, Any],
+        current_journal_ref: Source, cleanup_reconciliation: Mapping[str, Any],
+        cleanup_reconciliation_ref: Source, original_entries: Mapping[str, Any],
+        current_entries: Mapping[str, Any], absence_count: Any,
+        absence_report: Mapping[str, Any], ledger_snapshot: Mapping[str, Any]) -> bool:
+    """Verify O37's retained closeout and its source-bound cleanup reconciliation."""
+    providers = {'aws', 'azure', 'gcp'}
+    entry_ids = set(original_entries)
+    if not isinstance(ledger_snapshot, Mapping):
+        return False
+    evidence = original_closeout.get('provider_evidence')
+    if not isinstance(evidence, Mapping) or set(evidence) != entry_ids:
+        return False
+    expected_children = absence_report.get('expected_children')
+    expected_groups = absence_report.get('expected_groups')
+    run_ids = []
+    if (not isinstance(expected_children, Mapping) or set(expected_children) != entry_ids
+            or any(not isinstance(row, Mapping) or set(row) != providers
+                or any(not isinstance(value, str) or not value for value in row.values())
+                for row in expected_children.values())
+            or not isinstance(expected_groups, list) or len(expected_groups) != 2
+            or any(not isinstance(value, str) or not value for value in expected_groups)
+            or len(set(expected_groups)) != 2):
+        return False
+    for row in expected_children.values():
+        run_ids.extend(row.values())
+    if len(run_ids) != 6 or len(set(run_ids)) != 6:
+        return False
+    provider_closure_valid = True
+    for entry_id, item in evidence.items():
+        if (not isinstance(item, Mapping)
+                or not isinstance(item.get('current_provider_cleanup_closed'), Mapping)
+                or set(item['current_provider_cleanup_closed']) != providers
+                or not all(item['current_provider_cleanup_closed'].get(p) is True for p in providers)
+                or not isinstance(item.get('original_provider_outcomes'), Mapping)):
+            return False
+        try:
+            saved_ref = Source.model_validate(item.get('saved_recovery'))
+            saved = saved_ref._json_for_validation()
+        except Exception:
+            return False
+        if not isinstance(saved, Mapping):
+            return False
+        rows = saved.get('providers')
+        if (saved.get('schema_version') != 1
+                or not isinstance(saved.get('attempt_id'), str) or not saved['attempt_id']
+                or not isinstance(saved.get('controller_session_id'), str)
+                or not saved['controller_session_id'] or not isinstance(rows, list) or not rows):
+            return False
+        row_providers = set()
+        for row in rows:
+            if (not isinstance(row, Mapping) or row.get('provider') not in providers
+                    or row.get('provider') in row_providers
+                    or row.get('cleanup_open') is not False):
+                return False
+            row_providers.add(row['provider'])
+        if row_providers != providers:
+            return False
+        original_result = original_entries[entry_id].get('result')
+        if (not isinstance(original_result, Mapping)
+                or not isinstance(original_result.get('provider_results'), Mapping)
+                or set(original_result['provider_results']) != providers
+                or item['original_provider_outcomes'] != original_result['provider_results']):
+            return False
+    failed_entries_valid = (all(isinstance(entry, Mapping) and entry.get('state') == 'failed'
+            and isinstance(entry.get('result'), Mapping)
+            for entry in original_entries.values())
+        and isinstance(original_failed_journal.get('entries'), Mapping)
+        and set(original_failed_journal['entries']) == entry_ids
+        and all(isinstance(row, Mapping) and row.get('state') == 'failed'
+            for row in original_failed_journal['entries'].values()))
+    failed_entries = original_failed_journal.get('entries')
+    cleanup_mutations = {'cleanup_open', 'reconciliation', 'cleanup_acceptance_failed',
+        'execution', 'cleanup_report'}
+    current_entries_valid = (set(current_entries) == entry_ids
+        and isinstance(failed_entries, Mapping)
+        and all(isinstance(row, Mapping) and row.get('state') == 'failed'
+                and isinstance(row.get('result'), Mapping)
+                and isinstance(failed_entries.get(entry_id), Mapping)
+                and isinstance(failed_entries[entry_id].get('result'), Mapping)
+                and {k: v for k, v in row['result'].items() if k not in cleanup_mutations}
+                    == {k: v for k, v in failed_entries[entry_id]['result'].items()
+                        if k not in cleanup_mutations}
+                and row['result'].get('cleanup_open') is False
+                and row['result'].get('execution') == 'not_resumed'
+                and row['result'].get('reconciliation') == 'cleanup_complete'
+                and 'cleanup_acceptance_failed' in row['result']
+                and 'cleanup_report' in row['result']
+            for entry_id, row in current_entries.items())
+        and all(isinstance(failed_entries.get(entry_id), Mapping) for entry_id in entry_ids))
+    reconciliation_entries = cleanup_reconciliation.get('entries')
+    reconciliation_valid = (isinstance(reconciliation_entries, Mapping)
+        and set(reconciliation_entries) == entry_ids
+        and all(isinstance(row, Mapping) and row.get('state') == 'failed'
+            and row.get('cleanup_open') is False
+            and row.get('execution') == 'not_resumed'
+            and row.get('reconciliation') == 'cleanup_complete'
+            for row in reconciliation_entries.values()))
+    measurement_source = original_closeout.get('measurement_source')
+    measurement_tree = original_closeout.get('measurement_tree')
+    ledger = original_closeout.get('ledger')
+    return bool(
+        original_closeout.get('kind') == 'O37-terminal-failed-data-partial-with-recovered-cleanup'
+        and failed_entries_valid and current_entries_valid
+        and reconciliation_valid
+        and provider_closure_valid
+        and original_closeout.get('current_cleanup_closed') is True
+        and original_closeout.get('original_failure_and_late_timing_preserved') is True
+        and original_closeout.get('paid_success_claimed') is False
+        and original_closeout.get('liabilities_released') is False
+        and original_closeout.get('native_validation_complete_and_valid') is False
+        and isinstance(measurement_source, str)
+        and re.fullmatch(r'[0-9a-f]{40,64}', measurement_source)
+        and isinstance(measurement_tree, str)
+        and re.fullmatch(r'[0-9a-f]{40,64}', measurement_tree)
+        and isinstance(ledger, Mapping)
+        and isinstance(ledger.get('reservation_count'), int)
+        and not isinstance(ledger.get('reservation_count'), bool)
+        and isinstance(ledger_snapshot.get('reservations'), Mapping)
+        and ledger.get('reservation_count') == len(ledger_snapshot['reservations'])
+        and isinstance(ledger.get('event_count'), int)
+        and not isinstance(ledger.get('event_count'), bool)
+        and ledger.get('event_count') > 0
+        and isinstance(ledger.get('source_history_count'), int)
+        and not isinstance(ledger.get('source_history_count'), bool)
+        and ledger.get('source_history_count') > 0
+        and absence_count == 11 and absence_report.get('status') == 'PASS'
+        and original_closeout.get('original_failed_journal') == original_failed_journal_ref.model_dump(mode='json')
+        and original_closeout.get('journal') == current_journal_ref.model_dump(mode='json')
+        and original_closeout.get('cleanup_reconciliation')
+            == cleanup_reconciliation_ref.model_dump(mode='json')
+        and closeout.get('original_failed_journal') == original_failed_journal_ref.model_dump(mode='json')
+        and closeout.get('journal') == current_journal_ref.model_dump(mode='json')
+        and closeout.get('cleanup_reconciliation') == cleanup_reconciliation_ref.model_dump(mode='json')
+        and isinstance(cleanup_reconciliation, Mapping)
+        and cleanup_reconciliation.get('stage_id') == original_closeout.get('stage_id')
+        and cleanup_reconciliation.get('measurement_not_resumed') is True
+        and cleanup_reconciliation.get('journal_sha256') == current_journal_ref.sha256
+        and cleanup_reconciliation.get('original_failed_journal')
+            == original_failed_journal_ref.model_dump(mode='json')
+        and isinstance(cleanup_reconciliation.get('result'), Mapping)
+        and cleanup_reconciliation.get('kind') == 'O37-supported-cleanup-only-campaign-reconciliation'
+        and cleanup_reconciliation_ref.sha256 == closeout.get('cleanup_reconciliation', {}).get('sha256'))
+
+
 def _validate_continuation_successor_working_allocation_source(
         ref: Source, *, total_ceiling_amendment: Source,
         prior_budget_amendment: Source, prior_ceiling_amendment: Source,
@@ -557,7 +722,7 @@ def _validate_continuation_successor_working_allocation_source(
         expected_instruction_sha256: str | None,
         expected_instruction_path: str | None,
         expected_raw_line_sha256: str | None,
-        expected_kind: str) -> Source:
+        expected_kind: str, recovered_cleanup_required: bool = False) -> Source:
     """Validate one fresh pair Source against the standing, bounded S1/S3 decision."""
     validate_o32_total_ceiling_amendment_source(
         total_ceiling_amendment, prior_budget_amendment=prior_budget_amendment,
@@ -579,8 +744,17 @@ def _validate_continuation_successor_working_allocation_source(
     try:
         original_closeout_ref = Source.model_validate(closeout.get('original_closeout'))
         original_closeout = original_closeout_ref._json_for_validation()
-        journal_ref = Source.model_validate(closeout.get('original_journal'))
+        journal_ref = Source.model_validate(closeout.get(
+            'journal' if recovered_cleanup_required else 'original_journal'))
         original_journal = journal_ref._json_for_validation()
+        original_failed_journal_ref = (Source.model_validate(closeout.get('original_failed_journal'))
+            if recovered_cleanup_required else None)
+        original_failed_journal = (original_failed_journal_ref._json_for_validation()
+            if recovered_cleanup_required else None)
+        cleanup_reconciliation_ref = (Source.model_validate(closeout.get('cleanup_reconciliation'))
+            if recovered_cleanup_required else None)
+        cleanup_reconciliation = (cleanup_reconciliation_ref._json_for_validation()
+            if recovered_cleanup_required else None)
         absence_ref = Source.model_validate(closeout.get('independent_absence'))
         absence_report = absence_ref._json_for_validation()
         snapshot_ref = Source.model_validate(closeout.get('ledger_snapshot'))
@@ -590,9 +764,14 @@ def _validate_continuation_successor_working_allocation_source(
     if (not isinstance(original_closeout, Mapping) or not isinstance(original_journal, Mapping)
             or not isinstance(absence_report, Mapping)):
         raise FinancialError('financial_amendment_invalid')
+    if (recovered_cleanup_required
+            and (not isinstance(original_failed_journal, Mapping)
+                or not isinstance(cleanup_reconciliation, Mapping))):
+        raise FinancialError('financial_amendment_invalid')
     absence_meta = original_closeout.get('independent_absence')
     absence_rows = absence_report.get('rows')
-    absence_count = absence_meta.get('checks') if isinstance(absence_meta, Mapping) else None
+    absence_count = (len(absence_rows) if recovered_cleanup_required and isinstance(absence_rows, list)
+        else absence_meta.get('checks') if isinstance(absence_meta, Mapping) else None)
     absence_rows_pass = (isinstance(absence_rows, list)
         and isinstance(absence_count, int) and not isinstance(absence_count, bool)
         and len(absence_rows) == absence_count and absence_count > 0
@@ -618,6 +797,8 @@ def _validate_continuation_successor_working_allocation_source(
         for key in ('GCS_calls', 'ledger_writes', 'provider_resource_mutations'))
     original_entries = original_closeout.get('entries')
     journal_entries = original_journal.get('entries')
+    if recovered_cleanup_required:
+        original_entries = original_failed_journal.get('entries')
     if not isinstance(original_entries, Mapping) or not isinstance(journal_entries, Mapping):
         raise FinancialError('financial_amendment_invalid')
     try:
@@ -627,6 +808,17 @@ def _validate_continuation_successor_working_allocation_source(
             prior_ceiling_amendment=prior_ceiling_amendment)
     except FinancialError:
         raise FinancialError('financial_amendment_invalid') from None
+    if recovered_cleanup_required:
+        if not _validate_recovered_successor_cleanup(closeout=closeout,
+                original_closeout=original_closeout, original_failed_journal=original_failed_journal,
+                original_failed_journal_ref=original_failed_journal_ref,
+                current_journal=original_journal, current_journal_ref=journal_ref,
+                cleanup_reconciliation=cleanup_reconciliation,
+                cleanup_reconciliation_ref=cleanup_reconciliation_ref,
+                original_entries=original_entries, current_entries=journal_entries,
+                absence_count=absence_count, absence_report=absence_report,
+                ledger_snapshot=snapshot_ref._json_for_validation()):
+            raise FinancialError('financial_amendment_invalid')
     if (expected_baseline is None
             or expected_prior_source is None
             or expected_instruction_sha256 is None
@@ -674,17 +866,25 @@ def _validate_continuation_successor_working_allocation_source(
             or prior_ref.sha256 != expected_prior_source
             or closeout.get('kind') != 'standing-S1-S3-predecessor-closeout'
             or original_closeout.get('kind') is None
-            or not str(original_closeout.get('kind')).endswith('-terminal-failed-cleanup-closed')
-            or not isinstance(original_closeout.get('source_revision'), str)
-            or not re.fullmatch(r'[0-9a-f]{40,64}', original_closeout['source_revision'])
-            or not isinstance(original_closeout.get('source_tree'), str)
-            or not re.fullmatch(r'[0-9a-f]{40,64}', original_closeout['source_tree'])
+            or (not recovered_cleanup_required
+                and not str(original_closeout.get('kind')).endswith('-terminal-failed-cleanup-closed'))
+            or (recovered_cleanup_required
+                and original_closeout.get('kind') != 'O37-terminal-failed-data-partial-with-recovered-cleanup')
+            or (not recovered_cleanup_required and not isinstance(original_closeout.get('source_revision'), str))
+            or (not recovered_cleanup_required
+                and not re.fullmatch(r'[0-9a-f]{40,64}', original_closeout['source_revision']))
+            or (not recovered_cleanup_required and not isinstance(original_closeout.get('source_tree'), str))
+            or (not recovered_cleanup_required
+                and not re.fullmatch(r'[0-9a-f]{40,64}', original_closeout['source_tree']))
             or original_closeout.get('stage_id') != intent.get('stage_id')
-            or not isinstance(original_closeout.get('journal_sha256'), str)
-            or not re.fullmatch(r'[0-9a-f]{64}', original_closeout['journal_sha256'])
-            or journal_ref.sha256 != original_closeout['journal_sha256']
+            or (not recovered_cleanup_required and not isinstance(original_closeout.get('journal_sha256'), str))
+            or (not recovered_cleanup_required
+                and not re.fullmatch(r'[0-9a-f]{64}', original_closeout['journal_sha256']))
+            or (not recovered_cleanup_required and journal_ref.sha256 != original_closeout['journal_sha256'])
+            or (recovered_cleanup_required and original_closeout.get('original_failed_journal')
+                != original_failed_journal_ref.model_dump(mode='json'))
             or set(journal_entries) != set(original_entries)
-            or original_closeout.get('native_acceptance_valid') is not False
+            or (not recovered_cleanup_required and original_closeout.get('native_acceptance_valid') is not False)
             or len(original_entries) != 2
             or not isinstance(original_closeout.get('independent_absence'), Mapping)
             or not isinstance(original_closeout.get('ledger'), Mapping)
@@ -695,7 +895,9 @@ def _validate_continuation_successor_working_allocation_source(
             or original_closeout['ledger'].get('snapshot') != snapshot_ref.path
             or original_closeout['ledger'].get('sha256') != snapshot_ref.sha256
             or closeout.get('independent_absence') != absence_ref.model_dump(mode='json')
-            or closeout.get('original_journal') != journal_ref.model_dump(mode='json')
+            or (closeout.get('original_journal') != journal_ref.model_dump(mode='json')
+                if not recovered_cleanup_required else
+                closeout.get('journal') != journal_ref.model_dump(mode='json'))
             or closeout.get('ledger_snapshot') != snapshot_ref.model_dump(mode='json')
             or not isinstance(absence_meta, Mapping)
             or not isinstance(absence_meta.get('path'), str)
@@ -703,25 +905,27 @@ def _validate_continuation_successor_working_allocation_source(
             or not re.fullmatch(r'[0-9a-f]{64}', absence_meta['sha256'])
             or absence_ref.path != absence_meta['path']
             or absence_ref.sha256 != absence_meta['sha256']
-            or absence_meta.get('status') != 'PASS'
+            or (not recovered_cleanup_required and absence_meta.get('status') != 'PASS')
             or absence_report.get('status') != 'PASS'
-            or not absence_mutations_clear or not absence_rows_pass):
+            or not absence_mutations_clear or not absence_rows_pass
+            or (recovered_cleanup_required and absence_count != 11)):
         raise FinancialError('financial_amendment_invalid')
-    for entry in original_entries.values():
-        if (not isinstance(entry, Mapping) or entry.get('state') != 'failed'
-                or entry.get('cleanup_open') is not False
-                or not isinstance(entry.get('provider_results'), Mapping)
-                or set(entry['provider_results']) != {'aws', 'azure', 'gcp'}):
-            raise FinancialError('financial_amendment_invalid')
-        for provider_report in entry['provider_results'].values():
-            if (not isinstance(provider_report, Mapping)
-                    or provider_report.get('cleanup_state') != 'succeeded'):
+    if not recovered_cleanup_required:
+        for entry in original_entries.values():
+            if (not isinstance(entry, Mapping) or entry.get('state') != 'failed'
+                    or entry.get('cleanup_open') is not False
+                    or not isinstance(entry.get('provider_results'), Mapping)
+                    or set(entry['provider_results']) != {'aws', 'azure', 'gcp'}):
                 raise FinancialError('financial_amendment_invalid')
-    for entry in journal_entries.values():
-        if (not isinstance(entry, Mapping) or entry.get('state') != 'failed'
-                or not isinstance(entry.get('result'), Mapping)
-                or entry['result'].get('cleanup_open') is not False):
-            raise FinancialError('financial_amendment_invalid')
+            for provider_report in entry['provider_results'].values():
+                if (not isinstance(provider_report, Mapping)
+                        or provider_report.get('cleanup_state') != 'succeeded'):
+                    raise FinancialError('financial_amendment_invalid')
+        for entry in journal_entries.values():
+            if (not isinstance(entry, Mapping) or entry.get('state') != 'failed'
+                    or not isinstance(entry.get('result'), Mapping)
+                    or entry['result'].get('cleanup_open') is not False):
+                raise FinancialError('financial_amendment_invalid')
     return ref
 
 
@@ -733,7 +937,10 @@ def validate_continuation_working_allocation_baseline(ref: Source, *, state: Map
     if candidate_kind in (
             'genuine-human-standing-S1-S3-successor-working-allocation',
             'genuine-human-standing-S1-S3-next-successor-working-allocation'):
-        if ref.sha256 == _CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_SHA256:
+        if ref.sha256 == _CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_SHA256:
+            pinned_sha = _CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_SHA256
+            pinned_baseline = _CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER
+        elif ref.sha256 == _CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_SHA256:
             pinned_sha = _CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_SHA256
             pinned_baseline = _CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER
         elif ref.sha256 == _CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256:

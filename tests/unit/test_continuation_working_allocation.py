@@ -625,6 +625,203 @@ def test_fifth_successor_pin_defaults_unset_and_keeps_prior_pins():
     assert fc._CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER is None
 
 
+def _sixth_recovered_cleanup_candidate(tmp_path, monkeypatch):
+    fifth, _state, fifth_baseline, _earlier = _fifth_successor_candidate(tmp_path, monkeypatch)
+    sixth, state, baseline = _successor_after_candidate(
+        tmp_path, fifth, fifth_baseline, 36)
+    payload = sixth.json()
+    closeout = fc.Source.model_validate(payload['predecessor_closeout']).json()
+    original = fc.Source.model_validate(closeout['original_closeout']).json()
+    entry_ids = ['V-S1', 'V-S3']
+    providers = ('aws', 'azure', 'gcp')
+    original_provider_results = {provider: {'cleanup_state': 'failed',
+        'execution_state': 'failed'} for provider in providers}
+    original_failed_journal = _source(
+        tmp_path / 'SYNTHETIC-O37-original-failed-journal.json', {
+            'entries': {entry_id: {'state': 'failed',
+                'result': {'primary_failure': 'synthetic-provider-failure',
+                    'cleanup_open': True, 'provider_results': original_provider_results}}
+                for entry_id in entry_ids}})
+    current_journal = _source(tmp_path / 'SYNTHETIC-O37-cleanup-only-journal.json', {
+        'entries': {entry_id: {'state': 'failed',
+            'result': {'primary_failure': 'synthetic-provider-failure',
+                'cleanup_open': False, 'reconciliation': 'cleanup_complete',
+                'cleanup_acceptance_failed': False, 'execution': 'not_resumed',
+                'cleanup_report': {'status': 'complete'},
+                'provider_results': original_provider_results}}
+            for entry_id in entry_ids}})
+    snapshot = fc.Source.model_validate(closeout['ledger_snapshot']).json()
+    snapshot['reservations'] = {f'TEMP-O37-reservation-{i}': {} for i in range(167)}
+    snapshot_ref = _source(tmp_path / 'SYNTHETIC-O37-ledger-snapshot.json', snapshot)
+    baseline['sha256'] = snapshot_ref.sha256
+    payload['current_closed_ledger'] = baseline
+    absence_rows = [{'index': i, 'argv': ['synthetic-absence-check', str(i)],
+        'exit_code': 0, 'seconds': 0.01, 'result': ([] if i < 10 else False),
+        'passed': True, 'parse_error': None, 'stderr': ''} for i in range(11)]
+    absence = _source(tmp_path / 'SYNTHETIC-O37-independent-absence.json', {
+        'kind': 'synthetic-independent-absence-readback', 'stage_id': original['stage_id'],
+        'begin_utc': '2026-11-29T10:00:00Z', 'end_utc': '2026-11-29T10:01:00Z',
+        'expected_children': {entry_id: {provider: f'TEMP-O37-{entry_id}-{provider}-RUN'
+            for provider in providers} for entry_id in entry_ids},
+        'expected_groups': list(entry_ids), 'rows': absence_rows,
+        'status': 'PASS', 'GCS_calls': 0, 'ledger_writes': 0,
+        'provider_resource_mutations': 0})
+    original['kind'] = 'O37-terminal-failed-data-partial-with-recovered-cleanup'
+    original.pop('entries', None)
+    original.pop('source_revision', None)
+    original.pop('source_tree', None)
+    original.pop('journal_sha256', None)
+    original.pop('native_acceptance_valid', None)
+    original['measurement_source'] = 'a' * 40
+    original['measurement_tree'] = 'a' * 40
+    original['original_failed_journal'] = original_failed_journal.model_dump(mode='json')
+    original['journal'] = current_journal.model_dump(mode='json')
+    original['current_cleanup_closed'] = True
+    original['native_validation_complete_and_valid'] = False
+    original['original_failure_and_late_timing_preserved'] = True
+    original['paid_success_claimed'] = False
+    original['liabilities_released'] = False
+    original['ledger'].update(reservation_count=len(snapshot['reservations']),
+        event_count=433, source_history_count=271, snapshot=snapshot_ref.path,
+        revision=baseline['revision'], sha256=snapshot_ref.sha256)
+    original['independent_absence'] = {'path': absence.path, 'sha256': absence.sha256}
+    provider_evidence = {}
+    for entry_id in entry_ids:
+        saved = _source(tmp_path / f'SYNTHETIC-O37-{entry_id}-saved-recovery.json', {
+            'schema_version': 1, 'attempt_id': f'TEMP-{entry_id}-ATTEMPT',
+            'controller_session_id': 'TEMP-O37-RECOVERY',
+            'reservation_id': 'TEMP-O37-RESERVATION',
+            'ledger_path': snapshot_ref.path, 'ledger_scope_id': 'thesis-primary',
+            'providers': [{'provider': provider, 'deployment_id': f'TEMP-{provider}',
+                'journal_reference': f'TEMP-{provider}-JOURNAL',
+                'expiry_registered': True, 'creation_may_have_started': True,
+                'cleanup_open': False} for provider in providers],
+            'retry_consumed_ids': [], 'initialization_failure': 'synthetic-failure'})
+        provider_evidence[entry_id] = {
+            'saved_recovery': saved.model_dump(mode='json'),
+            'current_provider_cleanup_closed': {p: True for p in providers},
+            'original_provider_outcomes': original_provider_results}
+    reconciliation = _source(tmp_path / 'SYNTHETIC-O37-cleanup-reconciliation.json', {
+        'kind': 'O37-supported-cleanup-only-campaign-reconciliation', 'stage_id': original['stage_id'],
+        'measurement_not_resumed': True,
+        'original_failed_journal': original_failed_journal.model_dump(mode='json'),
+        'journal_sha256': current_journal.sha256,
+        'entries': {entry_id: {'state': 'failed', 'cleanup_open': False,
+            'execution': 'not_resumed', 'reconciliation': 'cleanup_complete'}
+            for entry_id in entry_ids},
+        'result': {'cleanup_complete': True}})
+    original['cleanup_reconciliation'] = reconciliation.model_dump(mode='json')
+    original['provider_evidence'] = provider_evidence
+    original_ref = _source(tmp_path / 'SYNTHETIC-O37-original-closeout.json', original)
+    closeout.update(original_closeout=original_ref.model_dump(mode='json'),
+        original_failed_journal=original_failed_journal.model_dump(mode='json'),
+        journal=current_journal.model_dump(mode='json'),
+        cleanup_reconciliation=reconciliation.model_dump(mode='json'),
+        independent_absence=absence.model_dump(mode='json'),
+        ledger_snapshot=snapshot_ref.model_dump(mode='json'))
+    closeout_ref = _source(tmp_path / 'SYNTHETIC-O37-recovered-closeout.json', closeout)
+    payload['predecessor_closeout'] = closeout_ref.model_dump(mode='json')
+    sixth = _source(tmp_path / 'SYNTHETIC-O38-recovered-successor.json', payload)
+    monkeypatch.setattr(fc, '_CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_SHA256',
+        sixth.sha256)
+    monkeypatch.setattr(fc, '_CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER',
+        baseline)
+    return sixth, state, baseline
+
+
+def test_sixth_successor_accepts_only_hash_bound_recovered_cleanup(tmp_path, monkeypatch):
+    sixth, state, baseline = _sixth_recovered_cleanup_candidate(tmp_path, monkeypatch)
+    monkeypatch.setattr(fc, 'validate_o32_total_ceiling_amendment_source',
+        lambda *args, **kwargs: args[0])
+    assert fc.validate_continuation_working_allocation_source(sixth, **_chain()) == sixth
+    fc.validate_continuation_working_allocation_baseline(sixth, state=state,
+        raw_sha256=baseline['sha256'], scope_id='thesis-primary')
+
+
+@pytest.mark.parametrize('change', ['cleanup_open', 'missing_recovery',
+    'missing_absence_check', 'rewritten_original_outcome', 'wrong_prior',
+    'duplicate_intent', 'predecessor_open', 'duplicate_absence_run',
+    'duplicate_absence_group'])
+def test_sixth_successor_rejects_incomplete_or_rewritten_recovery(
+        tmp_path, monkeypatch, change):
+    sixth, _state, _baseline = _sixth_recovered_cleanup_candidate(tmp_path, monkeypatch)
+    monkeypatch.setattr(fc, 'validate_o32_total_ceiling_amendment_source',
+        lambda *args, **kwargs: args[0])
+    payload = sixth.json()
+    closeout = fc.Source.model_validate(payload['predecessor_closeout']).json()
+    if change == 'wrong_prior':
+        payload['prior_working_allocation_source'] = _source(
+            tmp_path / 'SYNTHETIC-O37-wrong-prior.json', {'kind': 'wrong-prior'}
+        ).model_dump(mode='json')
+    elif change == 'duplicate_intent':
+        payload['predecessor_intent']['reservation_ids'][1] = (
+            payload['predecessor_intent']['reservation_ids'][0])
+    elif change == 'predecessor_open':
+        original = fc.Source.model_validate(closeout['original_closeout']).json()
+        original['ledger']['cleanup_open'] = ['TEMP-open-liability']
+        closeout['original_closeout'] = _source(
+            tmp_path / 'SYNTHETIC-O37-open-predecessor.json', original).model_dump(mode='json')
+    elif change == 'cleanup_open':
+        original = fc.Source.model_validate(closeout['original_closeout']).json()
+        original['provider_evidence']['V-S1']['current_provider_cleanup_closed']['azure'] = False
+        closeout['original_closeout'] = _source(
+            tmp_path / 'SYNTHETIC-O37-open-provider-closeout.json', original).model_dump(mode='json')
+        reconciliation = fc.Source.model_validate(closeout['cleanup_reconciliation']).json()
+        reconciliation['entries']['V-S1']['cleanup_open'] = True
+        closeout['cleanup_reconciliation'] = _source(
+            tmp_path / 'SYNTHETIC-O37-open-reconciliation.json', reconciliation).model_dump(mode='json')
+    elif change == 'missing_recovery':
+        original = fc.Source.model_validate(closeout['original_closeout']).json()
+        original['provider_evidence'].pop(next(iter(original['provider_evidence'])))
+        closeout['original_closeout'] = _source(
+            tmp_path / 'SYNTHETIC-O37-missing-recovery.json', original).model_dump(mode='json')
+    elif change == 'missing_absence_check':
+        absence = fc.Source.model_validate(closeout['independent_absence']).json()
+        absence['rows'].pop()
+        absence['checks'] = 10
+        absence_ref = _source(tmp_path / 'SYNTHETIC-O37-ten-absence.json', absence)
+        closeout['independent_absence'] = absence_ref.model_dump(mode='json')
+        original = fc.Source.model_validate(closeout['original_closeout']).json()
+        original['independent_absence'] = {'path': absence_ref.path,
+            'sha256': absence_ref.sha256, 'status': 'PASS', 'checks': 10}
+        closeout['original_closeout'] = _source(
+            tmp_path / 'SYNTHETIC-O37-ten-absence-closeout.json', original).model_dump(mode='json')
+    elif change in ('duplicate_absence_run', 'duplicate_absence_group'):
+        absence = fc.Source.model_validate(closeout['independent_absence']).json()
+        if change == 'duplicate_absence_run':
+            row = absence['expected_children']['V-S1']
+            row['azure'] = row['aws']
+        else:
+            absence['expected_groups'][1] = absence['expected_groups'][0]
+        absence_ref = _source(tmp_path / f'SYNTHETIC-O37-{change}.json', absence)
+        closeout['independent_absence'] = absence_ref.model_dump(mode='json')
+        original = fc.Source.model_validate(closeout['original_closeout']).json()
+        original['independent_absence'] = {'path': absence_ref.path,
+            'sha256': absence_ref.sha256}
+        closeout['original_closeout'] = _source(
+            tmp_path / f'SYNTHETIC-O37-{change}-closeout.json', original).model_dump(mode='json')
+    else:
+        original = fc.Source.model_validate(closeout['original_closeout']).json()
+        original['provider_evidence']['V-S1']['original_provider_outcomes'] = {}
+        closeout['original_closeout'] = _source(
+            tmp_path / 'SYNTHETIC-O37-rewritten-outcome-closeout.json', original).model_dump(mode='json')
+    changed = _source(tmp_path / f'SYNTHETIC-O37-invalid-{change}.json', {
+        **payload, 'predecessor_closeout': _source(
+            tmp_path / f'SYNTHETIC-O37-invalid-closeout-{change}.json', closeout
+        ).model_dump(mode='json')})
+    monkeypatch.setattr(fc, '_CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_SHA256',
+        changed.sha256)
+    with pytest.raises(fc.FinancialError, match='financial_amendment_invalid'):
+        fc.validate_continuation_working_allocation_source(changed, **_chain())
+
+
+def test_sixth_successor_production_pins_default_unset_and_keeps_prior_pins():
+    assert fc._CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_SHA256 is None
+    assert fc._CONTINUATION_SIXTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER is None
+    assert fc._CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_SHA256 is None
+    assert fc._CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER is None
+
+
 def test_successor_source_is_separately_pinned_and_binds_latest_closed_predecessor(
         tmp_path, monkeypatch):
     ref, state, baseline = _successor_working_allocation_fixture(tmp_path, monkeypatch)

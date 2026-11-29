@@ -998,6 +998,10 @@ def _roundtrip_f09_archive_capsule(*, tmp_path, repository_root, parent_path, ch
         (root / item.destination_path).unlink(missing_ok=True)
     child_doc = json.loads(child_path.read_text(encoding="utf-8"))
     child_doc["artifact_records"] = []
+    if fault == "late_projection":
+        # The capsule retains original provider stage times, while a later
+        # reconciliation has already advanced the child manifest high-water mark.
+        child_doc["updated_at"] = (clock.utc_now() + timedelta(hours=1)).isoformat()
     child_path.write_text(json.dumps(child_doc, sort_keys=True), encoding="utf-8")
     reservation = lifecycle.reservation_evidence
     capsule_path = tmp_path / "archive-pending.json"
@@ -1074,15 +1078,17 @@ def _roundtrip_f09_archive_capsule(*, tmp_path, repository_root, parent_path, ch
                 expected_capsule_sha256=capsule["sha256"], backend=backend, bucket="f09-fixture-archive",
                 archive_staging_root=restore_staging, materialization_root=materialized,
                 repository_root=repository_root, maximum_part_bytes=2_000_000,
-                evaluated_at=clock.utc_now() + timedelta(minutes=1), **quota_args)
+                evaluated_at=clock.utc_now() + (timedelta(hours=2) if fault == "late_projection"
+            else timedelta(minutes=1)), **quota_args)
         restored = {"status": "archive_integrity_rejected"}
     else:
         restored = restore_and_finalize_batch_capsule(capsule_path=capsule_path,
             expected_capsule_sha256=capsule["sha256"], backend=backend, bucket="f09-fixture-archive",
             archive_staging_root=restore_staging, materialization_root=materialized,
             repository_root=repository_root, maximum_part_bytes=2_000_000,
-            evaluated_at=clock.utc_now() + timedelta(minutes=1), **quota_args)
-    if fault in {None, "nested_stage", "nested_stage_prune"}:
+            evaluated_at=clock.utc_now() + (timedelta(hours=2) if fault == "late_projection"
+                else timedelta(minutes=1)), **quota_args)
+    if fault in {None, "nested_stage", "nested_stage_prune", "late_projection"}:
         assert restored["status"] == "replayed", restored.get("validation")
         assert restored["validation"][provider]["status"]["data_validity"] == "valid"
         assert Path(restored["analysis"]["report_path"]).is_file()
@@ -1162,6 +1168,7 @@ def _roundtrip_f09_archive_capsule(*, tmp_path, repository_root, parent_path, ch
     ("failure_check", True, True, "valid", "eu-north-1", "missing_part"),
     ("failure_check", True, True, "valid", "eu-north-1", "mutated_part"),
     ("failure_check", True, True, "valid", "eu-north-1", "wrong_generation"),
+    ("failure_check", True, True, "valid", "eu-north-1", "late_projection"),
     ("failure_check", True, True, "valid", "eu-north-1", "nested_stage"),
     ("failure_check", True, True, "valid", "eu-north-1", "nested_stage_prune"),
     ("failure_check", True, True, "valid", "eu-north-1", "reconcile_campaign"),
@@ -1186,7 +1193,7 @@ def test_actual_f11_reserve_then_aws_protect_claim_provision_and_cleanup_fake_on
     from cloud_network_benchmark.manifests import StaticGitProvenance
     archive_roundtrip = (full_native and late_tail and expected_validity == "valid"
         and region == "eu-north-1" and archive_fault in {None, "invalid_native", "missing_part",
-            "mutated_part", "wrong_generation", "nested_stage", "nested_stage_prune",
+            "mutated_part", "wrong_generation", "late_projection", "nested_stage", "nested_stage_prune",
             "reconcile_campaign", "prune_and_reconcile",
             "quota_underflow"})
     if archive_roundtrip:

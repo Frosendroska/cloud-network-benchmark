@@ -1684,6 +1684,8 @@ def test_public_destroy_cleans_authorized_shared_watcher_cohort(
                     return self._result(request, outcome=CommandOutcome.TIMED_OUT,
                         stderr="bounded offline timeout")
                 return super().run(request)
+
+
             self.requests.append(request)
             action = request.action_type
             if action.startswith("azure_auxiliary_activity_"):
@@ -1814,6 +1816,130 @@ def test_public_destroy_cleans_authorized_shared_watcher_cohort(
     for (_d, o) in ready:
         timer = json.loads(o.cleanup_timing_path.read_text(encoding="utf-8"))
         assert timer["absence_verified_at"] is not None
+
+
+@pytest.mark.parametrize("expiry_failures,advance_to,expected_cleanup,first_outcome", [
+    (0, None, "succeeded", None),
+    (1, None, "succeeded", "failed"),
+    (2, None, "failed", "failed"),
+    (1, 1500.0, "failed", "failed"),
+    (1, None, "failed", "timed_out"),
+])
+def test_profile_cleanup_retries_only_one_failed_expiry_destroy_with_original_budget(
+        repository_root: Path,tmp_path: Path,expiry_failures,advance_to,expected_cleanup,first_outcome):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration)
+    mono={"value":1100.0}
+
+    class ExpiryDestroyRunner(ProfileCleanupRunner):
+        def __init__(self,*args,**kwargs):
+            super().__init__(*args,**kwargs)
+            self.remaining_failures=expiry_failures
+        def run(self,request):
+            if request.action_type=="expiry_destroy" and self.remaining_failures:
+                self.requests.append(request)
+                self.remaining_failures-=1
+                if advance_to is not None:
+                    mono["value"]=advance_to
+                else:
+                    mono["value"]+=30.7889
+                outcome=CommandOutcome(first_outcome)
+                return CommandResult(action_id=request.action_id,outcome=outcome,
+                    started_at=now,finished_at=now+timedelta(seconds=30.7889),duration_seconds=30.7889,
+                    exit_code=None if outcome==CommandOutcome.TIMED_OUT else 1,
+                    stdout="",stderr="injected Terraform nonzero result")
+            return super().run(request)
+
+    runner=ExpiryDestroyRunner(d,o,now)
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:mono["value"],utc_now=lambda:now+timedelta(seconds=mono["value"]-1100.0))
+    assert result.cleanup_state==expected_cleanup, result.failures
+    attempts=[request for request in runner.requests if request.action_type=="expiry_destroy"]
+    expected_attempts=2 if first_outcome=="failed" and advance_to is None and expiry_failures>=1 else 1
+    assert len(attempts)==expected_attempts
+    if expected_attempts==2:
+        assert attempts[0].action_id != attempts[1].action_id
+        receipts=[row for row in result.actions if row.get("action_id") in
+            {attempts[0].action_id,attempts[1].action_id}]
+        if expected_cleanup=="succeeded":
+            assert [row["outcome"] for row in receipts]==["failed","succeeded"]
+            assert "injected Terraform nonzero result" in receipts[0]["stderr"]
+        else:
+            journal=json.loads((o.attempt_root/"recovery.json").read_text())
+            saved=[row for row in journal["actions"]
+                if row.get("request",{}).get("action_type")=="expiry_destroy"]
+            assert [row["result"]["outcome"] for row in saved]==["failed","failed"]
+    if expected_cleanup=="succeeded":
+        assert not result.launch_blocked
+        assert any(request.action_type=="role_definition_cleanup_inventory" for request in runner.requests)
+    else:
+        assert result.launch_blocked
+
+
+@pytest.mark.parametrize("scope_mutation", [
+    ("resource_group", "foreign-resource-group"),
+    ("expiry.role_assignment_id", "/subscriptions/foreign/resourceGroups/foreign/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0000-000000000001"),
+    ("expiry.role_definition_id", None),
+])
+def test_profile_cleanup_does_not_retry_after_journal_scope_changes(
+        repository_root: Path,tmp_path: Path,scope_mutation):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration)
+
+    class ScopeChangingRunner(ProfileCleanupRunner):
+        def run(self,request):
+            if request.action_type=="expiry_destroy":
+                self.requests.append(request)
+                journal=o.attempt_root/"recovery.json"
+                state=json.loads(journal.read_text())
+                key,value=scope_mutation
+                if key.startswith("expiry."):
+                    state["expiry"][key.split(".",1)[1]]=value
+                else:
+                    state[key]=value
+                journal.write_text(json.dumps(state))
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
+                    started_at=now,finished_at=now+timedelta(seconds=30.7889),duration_seconds=30.7889,
+                    exit_code=1,stdout="",stderr="injected nonzero")
+            return super().run(request)
+
+    runner=ScopeChangingRunner(d,o,now)
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:1130.7889,utc_now=lambda:now+timedelta(seconds=130.7889))
+    assert result.cleanup_state=="failed" and result.launch_blocked
+    assert sum(request.action_type=="expiry_destroy" for request in runner.requests)==1
+
+
+def test_profile_cleanup_does_not_retry_after_original_utc_deadline(
+        repository_root: Path,tmp_path: Path):
+    now=datetime(2026,11,20,12,1,40,tzinfo=timezone.utc)
+    d,o,start=profile_attempt(repository_root,tmp_path,now)
+    registration=AutomationRunner(d,o,now)
+    expiry=register_profile_expiry(d,o,start,now,registration)
+    mono={"value":1100.0}
+    wall={"value":now+timedelta(seconds=100)}
+
+    class UtcExpiredRunner(ProfileCleanupRunner):
+        def run(self,request):
+            if request.action_type=="expiry_destroy":
+                self.requests.append(request)
+                timer=json.loads(o.cleanup_timing_path.read_text())
+                wall["value"]=datetime.fromisoformat(timer["routine_deadline_utc"])+timedelta(microseconds=1)
+                mono["value"]+=30.7889
+                return CommandResult(action_id=request.action_id,outcome=CommandOutcome.FAILED,
+                    started_at=now,finished_at=now+timedelta(seconds=30.7889),duration_seconds=30.7889,
+                    exit_code=1,stdout="",stderr="injected nonzero")
+            return super().run(request)
+
+    runner=UtcExpiredRunner(d,o,now)
+    result=destroy(d.model_copy(update={"expiry":type(d.expiry)(value=expiry)}),o,runner,
+        clock=lambda:mono["value"],utc_now=lambda:wall["value"])
+    assert result.cleanup_state=="failed" and result.launch_blocked
+    assert sum(request.action_type=="expiry_destroy" for request in runner.requests)==1
 
 
 def test_cleanup_resume_accepts_exact_missing_automation_account_for_all_owned_children(

@@ -135,7 +135,7 @@ def test_failed_prepare_aborts_ready_barrier_before_siblings_wait(tmp_path, monk
 
 
 def test_real_failed_prepare_runs_cleanup_and_persists_cause_in_child_manifest(tmp_path):
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
     import json
     from pathlib import Path
     from cloud_network_benchmark.lifecycle_adapters import prepare_remote_pair
@@ -179,6 +179,8 @@ def test_real_failed_prepare_runs_cleanup_and_persists_cause_in_child_manifest(t
     def outcome(stage):
         def callback():
             called.append(stage)
+            if stage == "cleanup":
+                raise RuntimeError("synthetic cleanup failure")
             return ProviderStageOutcome(stage, True, {"synthetic": True})
         return callback
 
@@ -198,7 +200,7 @@ def test_real_failed_prepare_runs_cleanup_and_persists_cause_in_child_manifest(t
         context=LifecycleContext("synthetic-prepare-failure", 1, 100000, 100000), clock=Clock())
     result = lifecycle.provider_results["aws"]
     assert not lifecycle.completed and result.execution_state == "failed"
-    assert result.cleanup_state == "succeeded" and "cleanup" in called
+    assert result.cleanup_state == "failed" and "cleanup" in called
     assert remote_calls and result.values["prepare"].succeeded is False
     assert result.primary_failure == "aws prepare failed (adapter reported prepare unsuccessful)"
 
@@ -206,9 +208,37 @@ def test_real_failed_prepare_runs_cleanup_and_persists_cause_in_child_manifest(t
     child_path, result_root = Path(child_ref.manifest_path), Path(child_ref.result_path)
     if not child_path.is_absolute(): child_path = ROOT / child_path
     if not result_root.is_absolute(): result_root = ROOT / result_root
+    original_failure_at = result.stage_times["prepare"]["finished_at"]
+    original_cleanup_at = result.stage_times["cleanup"]["finished_at"]
+    later_manifest_at = max(Clock.utc_now(), original_cleanup_at) + timedelta(hours=1)
+    child_document = json.loads(child_path.read_text(encoding="utf-8"))
+    child_document["updated_at"] = later_manifest_at.isoformat()
+    child_path.write_text(json.dumps(child_document, sort_keys=True), encoding="utf-8")
+    evaluated_at = later_manifest_at + timedelta(hours=1)
     _sync_manifest(parent_path=parent_path, child_path=child_path, root=result_root, child=child,
-        result=result, reservation=None, evaluated_at=Clock.utc_now())
+        result=result, reservation=None, evaluated_at=evaluated_at)
     saved = ChildRunManifest.model_validate_json(child_path.read_text(encoding="utf-8"))
+    first_replay_events = list(saved.lifecycle_events)
+    assert saved.failure.occurred_at == original_failure_at
+    assert saved.actual_finished_at == original_failure_at
+    assert saved.cleanup_failure.occurred_at == original_cleanup_at
+    failure_event = next(event for event in saved.lifecycle_events
+        if event.state_domain == "execution" and event.state == "failed")
+    cleanup_events = [event for event in saved.lifecycle_events
+        if event.state_domain == "cleanup"]
+    assert failure_event.occurred_at == later_manifest_at
+    assert cleanup_events and all(event.occurred_at == later_manifest_at for event in cleanup_events)
+    assert result.stage_times["prepare"]["finished_at"] == original_failure_at
+    assert result.stage_times["cleanup"]["finished_at"] == original_cleanup_at
+    _sync_manifest(parent_path=parent_path, child_path=child_path, root=result_root, child=child,
+        result=result, reservation=None, evaluated_at=evaluated_at)
+    saved = ChildRunManifest.model_validate_json(child_path.read_text(encoding="utf-8"))
+    assert saved.lifecycle_events == first_replay_events
+    from cloud_network_benchmark.contracts.common import ExecutionState
+    from cloud_network_benchmark.manifests import update_child_execution
+    with pytest.raises(ValueError, match="occurred_at cannot be earlier than the manifest updated_at"):
+        update_child_execution(child_path, ExecutionState.INTERRUPTED,
+            saved.updated_at - timedelta(seconds=1), parent_manifest_path=parent_path)
     evidence = saved.failure.details["prepare_failure_evidence"]
     assert evidence["run_id"] == child.run_id and evidence["provider"] == "aws"
     assert evidence["stage"] == "prepare" and evidence["failures"][0]["category"]

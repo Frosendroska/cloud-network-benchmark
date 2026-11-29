@@ -4103,6 +4103,7 @@ def register_expiry(deployment: ProviderDeploymentInput, request: ExpiryRequest,
 
 def _tf(root: Path, options: AzureRuntimeOptions, runner: CommandRunner, clock: Callable[[], float],
         workdir: str, *args: str, action: str,
+        action_id: str | None = None,
         apply_timeout_seconds: float | None = None,
         before_apply: Callable[[], float] | None = None) -> CommandResult:
     state = root / ("expiry.tfstate" if workdir.endswith("/expiry") else "pair.tfstate")
@@ -4112,8 +4113,50 @@ def _tf(root: Path, options: AzureRuntimeOptions, runner: CommandRunner, clock: 
         argv += [f"-state={state}"]
     if args and args[0] == "init":
         argv += [f"-backend-config=path={state}", "-lockfile=readonly"]
-    return _command(runner, options, root, argv, action, clock,
+    return _command(runner, options, root, argv, action, clock, action_id=action_id,
         apply_timeout_seconds=apply_timeout_seconds, before_apply=before_apply)
+
+
+def _expiry_destroy_retry_has_budget(options: AzureRuntimeOptions, clock: Callable[[], float],
+                                     utc_now: Callable[[], datetime], journal: Path,
+                                     expected_state: dict[str, Any]) -> bool:
+    """Require a full normal command allowance under every original cleanup bound."""
+    try:
+        current = json.loads(journal.read_text(encoding="utf-8"))
+        for key in ("run_id", "deployment_id", "config_sha256", "resource_group", "vm_ids",
+                    "terraform_inputs", "terraform_input_sha256"):
+            if current.get(key) != expected_state.get(key):
+                return False
+        expected_expiry = expected_state.get("expiry", {})
+        current_expiry = current.get("expiry", {})
+        for key in ("resource_group_id", "automation_account_id", "principal_id", "role_assignment_id",
+                    "role_definition_id", "job_schedule_id", "schedule", "runbook", "metadata"):
+            if current_expiry.get(key) != expected_expiry.get(key):
+                return False
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    required = float(options.command_timeout_seconds)
+    deadline = min(float(options.cap_deadline_monotonic),
+        float(options.workflow_stage_deadline_monotonic
+            if options.workflow_stage_deadline_monotonic is not None else options.cap_deadline_monotonic))
+    remaining = deadline - float(clock())
+    if options.bounded_recovery_deadline_utc is not None:
+        remaining = min(remaining, (options.bounded_recovery_deadline_utc
+            - utc_now().astimezone(UTC)).total_seconds())
+    if options.cleanup_timing_active and options.cleanup_timing_phase != "routine":
+        return False
+    if options.cleanup_timing_active:
+        try:
+            timing = json.loads(options.cleanup_timing_path.read_text(encoding="utf-8"))
+            mono = timing.get("routine_deadline_monotonic")
+            wall = timing.get("routine_deadline_utc")
+            if not isinstance(mono, (int, float)) or not isinstance(wall, str):
+                return False
+            remaining = min(remaining, float(mono) - float(clock()),
+                (datetime.fromisoformat(wall) - utc_now().astimezone(UTC)).total_seconds())
+        except (OSError, ValueError, TypeError):
+            return False
+    return remaining >= required
 
 
 def _key_material(text: str) -> str:
@@ -4643,7 +4686,33 @@ def _destroy_impl(deployment: ProviderDeploymentInput, options: AzureRuntimeOpti
         if any(prereq.get(key) for key in ("role_assignment_id", "role_definition_id", "principal_id")):
             _delete_owned_expiry_roles_before_terraform(runner, options, root, deployment, state, clock, actions)
         _tf(root,options,runner,clock,"terraform/azure/expiry","init","-input=false",action="expiry_recovery_init")
-        exp=_tf(root,options,runner,clock,"terraform/azure/expiry","destroy","-auto-approve","-input=false",f"-var-file={expiry_vars}",action="expiry_destroy")
+        try:
+            exp=_tf(root,options,runner,clock,"terraform/azure/expiry","destroy","-auto-approve","-input=false",
+                f"-var-file={expiry_vars}",action="expiry_destroy")
+        except RuntimeError as first_error:
+            first_message=str(first_error)
+            try:
+                saved_actions=json.loads(journal.read_text(encoding="utf-8")).get("actions",[])
+                receipt=saved_actions[-1]
+                failed_result=receipt.get("result",{})
+                definite_nonzero=(receipt.get("request",{}).get("action_type")=="expiry_destroy"
+                    and failed_result.get("outcome")=="failed"
+                    and type(failed_result.get("exit_code")) is int
+                    and failed_result["exit_code"]!=0
+                    and failed_result.get("action_id")==receipt.get("request",{}).get("action_id"))
+            except (OSError,ValueError,TypeError,AttributeError,IndexError):
+                definite_nonzero=False
+            # Only a completed nonzero Terraform result is retryable. Timeout,
+            # unknown execution, changed ownership and expired timing remain closed.
+            if (not definite_nonzero or "expiry_destroy failed with failed:" not in first_message
+                    or not _expiry_destroy_retry_has_budget(options,clock,utc_now,journal,state)):
+                raise
+            actions.append(failed_result)
+            retry_id=f"azure-{uuid.uuid4()}"
+            while retry_id==receipt["request"]["action_id"]:
+                retry_id=f"azure-{uuid.uuid4()}"
+            exp=_tf(root,options,runner,clock,"terraform/azure/expiry","destroy","-auto-approve","-input=false",
+                f"-var-file={expiry_vars}",action="expiry_destroy",action_id=retry_id)
         actions.append(_safe_cleanup_action(options,exp))
         if account and parent_exists:
             account_absence=_command(runner,options,root,["az","resource","show","--ids",account,"--output","json"],

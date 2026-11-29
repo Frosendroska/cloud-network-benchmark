@@ -1,45 +1,7 @@
---- a/src/iperf_api.c
-+++ b/src/iperf_api.c
-@@ -78,6 +78,7 @@
- #include "iperf_sctp.h"
- #endif /* HAVE_SCTP_H */
- #include "timer.h"
-+#include "cnb_acquisition.h"
- 
- #include "cjson.h"
- #include "units.h"
-@@ -2021,6 +2022,12 @@
-     SLIST_FOREACH(sp, &test->streams, streams) {
- 	sp->result->start_time = sp->result->start_time_fixed = now;
-     }
-+	if (test->role == 's') {
-+	    cnb_acq_anchor(test->cookie);
-+	    cnb_acq_settings(test);
-+	    SLIST_FOREACH(sp, &test->streams, streams)
-+	        cnb_acq_origin(test, sp, &sp->result->start_time, "initial");
-+	}
- 
-     if (test->on_test_start)
-         test->on_test_start(test);
-@@ -3340,6 +3346,8 @@
- 	}
- 	rp->stream_retrans = 0;
- 	rp->start_time = now;
-+	rp->end_time = now;
-+	if (test->role == 's') cnb_acq_origin(test, sp, &rp->start_time, "post_omit");
-     }
- }
- 
-@@ -3378,6 +3385,8 @@
-         memcpy(&temp.interval_end_time, &rp->end_time, sizeof(struct iperf_time));
-         iperf_time_diff(&temp.interval_start_time, &temp.interval_end_time, &temp_time);
-         temp.interval_duration = iperf_time_in_secs(&temp_time);
-+	if (test->role == 's' && !sp->sender && test->protocol->id == Ptcp)
-+	    cnb_acq_receiver_interval(test, sp, &temp);
- 	if (test->protocol->id == Ptcp) {
- 	    if ( has_tcpinfo()) {
- 		save_tcpinfo(sp, &temp);
---- a/src/cnb_acquisition.h
+diff --git a/src/cnb_acquisition.h b/src/cnb_acquisition.h
+new file mode 100644
+index 0000000..7cc444d
+--- /dev/null
 +++ b/src/cnb_acquisition.h
 @@ -0,0 +1,105 @@
 +/* Additive source observations for the CNB_ACQ_V1 evidence stream. */
@@ -147,9 +109,11 @@
 +}
 +
 +#endif
+diff --git a/src/iperf.h b/src/iperf.h
+index 527e549..7291966 100644
 --- a/src/iperf.h
 +++ b/src/iperf.h
-@@ -124,6 +124,8 @@
+@@ -124,6 +124,8 @@ struct iperf_stream_result
      atomic_iperf_size_t bytes_received_this_interval;
      atomic_iperf_size_t bytes_sent_this_interval;
      atomic_iperf_size_t bytes_sent_omit;
@@ -158,7 +122,7 @@
      long stream_prev_total_retrans;
      long stream_retrans;
      long stream_max_rtt;
-@@ -183,6 +185,8 @@
+@@ -183,6 +185,8 @@ struct iperf_stream
  
      pthread_t thr;
      int       done;
@@ -167,9 +131,32 @@
  
      /* configurable members */
      int       local_port;
+diff --git a/src/iperf_api.c b/src/iperf_api.c
+index 7fb741e..5046ac2 100644
 --- a/src/iperf_api.c
 +++ b/src/iperf_api.c
-@@ -2466,7 +2466,9 @@
+@@ -78,6 +78,7 @@
+ #include "iperf_sctp.h"
+ #endif /* HAVE_SCTP_H */
+ #include "timer.h"
++#include "cnb_acquisition.h"
+ 
+ #include "cjson.h"
+ #include "units.h"
+@@ -2021,6 +2022,12 @@ iperf_init_test(struct iperf_test *test)
+     SLIST_FOREACH(sp, &test->streams, streams) {
+ 	sp->result->start_time = sp->result->start_time_fixed = now;
+     }
++	if (test->role == 's') {
++	    cnb_acq_anchor(test->cookie);
++	    cnb_acq_settings(test);
++	    SLIST_FOREACH(sp, &test->streams, streams)
++	        cnb_acq_origin(test, sp, &sp->result->start_time, "initial");
++	}
+ 
+     if (test->on_test_start)
+         test->on_test_start(test);
+@@ -2459,7 +2466,9 @@ send_results(struct iperf_test *test)
  		    r = -1;
  		} else {
  		    cJSON_AddItemToArray(j_streams, j_stream);
@@ -180,7 +167,7 @@
  		    retransmits = (sp->sender && test->sender_has_retransmits) ? sp->result->stream_retrans : -1;
  		    cJSON_AddNumberToObject(j_stream, "id", sp->id);
  		    cJSON_AddNumberToObject(j_stream, "bytes", bytes_transferred);
-@@ -3321,6 +3323,16 @@
+@@ -3314,6 +3323,16 @@ iperf_reset_test(struct iperf_test *test)
  /* Reset all of a test's stats back to zero.  Called when the omitting
  ** period is over.
  */
@@ -197,7 +184,7 @@
  void
  iperf_reset_stats(struct iperf_test *test)
  {
-@@ -3338,7 +3350,13 @@
+@@ -3331,7 +3350,13 @@ iperf_reset_stats(struct iperf_test *test)
  	sp->jitter = 0;
  	rp = sp->result;
          rp->bytes_sent_omit = rp->bytes_sent;
@@ -212,7 +199,16 @@
          rp->bytes_sent_this_interval = rp->bytes_received_this_interval = 0;
  	if (test->sender_has_retransmits == 1) {
  	    struct iperf_interval_results ir; /* temporary results structure */
-@@ -3367,14 +3385,23 @@
+@@ -3340,6 +3365,8 @@ iperf_reset_stats(struct iperf_test *test)
+ 	}
+ 	rp->stream_retrans = 0;
+ 	rp->start_time = now;
++	rp->end_time = now;
++	if (test->role == 's') cnb_acq_origin(test, sp, &rp->start_time, "post_omit");
+     }
+ }
+ 
+@@ -3358,14 +3385,23 @@ iperf_stats_callback(struct iperf_test *test)
      struct iperf_interval_results *irp, temp;
      struct iperf_time temp_time;
      iperf_size_t total_interval_bytes_transferred = 0;
@@ -238,7 +234,16 @@
  
  	irp = TAILQ_LAST(&rp->interval_results, irlisthead);
          /* result->end_time contains timestamp of previous interval */
-@@ -3439,7 +3466,9 @@
+@@ -3378,6 +3414,8 @@ iperf_stats_callback(struct iperf_test *test)
+         memcpy(&temp.interval_end_time, &rp->end_time, sizeof(struct iperf_time));
+         iperf_time_diff(&temp.interval_start_time, &temp.interval_end_time, &temp_time);
+         temp.interval_duration = iperf_time_in_secs(&temp_time);
++	if (test->role == 's' && !sp->sender && test->protocol->id == Ptcp)
++	    cnb_acq_receiver_interval(test, sp, &temp);
+ 	if (test->protocol->id == Ptcp) {
+ 	    if ( has_tcpinfo()) {
+ 		save_tcpinfo(sp, &temp);
+@@ -3428,7 +3466,9 @@ iperf_stats_callback(struct iperf_test *test)
  	    temp.cnt_error = sp->cnt_error;
  	}
          add_to_interval_list(rp, &temp);
@@ -249,7 +254,7 @@
      }
  
      /* Verify that total server's throughput is not above specified limit */
-@@ -3833,7 +3862,8 @@
+@@ -3822,7 +3862,8 @@ iperf_print_results(struct iperf_test *test)
                  }
  
                  bytes_sent = sp->result->bytes_sent - sp->result->bytes_sent_omit;
@@ -259,6 +264,25 @@
                  total_sent += bytes_sent;
                  total_received += bytes_received;
  
+diff --git a/src/iperf_client_api.c b/src/iperf_client_api.c
+index 7ad4c93..b74d0c8 100644
+--- a/src/iperf_client_api.c
++++ b/src/iperf_client_api.c
+@@ -322,6 +322,12 @@ iperf_handle_message_client(struct iperf_test *test)
+                 return -1;
+             if (create_client_timers(test) < 0)
+                 return -1;
++#ifdef CNB_IPERF_TEST_OMIT_TIMER_DELAY_US
++            /* Test seam: expose duration-timer-before-omit-origin skew deterministically. */
++            fprintf(stderr, "CNB_TEST_TIMING_SEAM omit_timer_delay_us=%u\n",
++                    (unsigned)CNB_IPERF_TEST_OMIT_TIMER_DELAY_US);
++            usleep(CNB_IPERF_TEST_OMIT_TIMER_DELAY_US);
++#endif
+             if (create_client_omit_timer(test) < 0)
+                 return -1;
+ 	    if (test->mode)
+diff --git a/src/iperf_server_api.c b/src/iperf_server_api.c
+index 3bd20c6..34e104f 100644
 --- a/src/iperf_server_api.c
 +++ b/src/iperf_server_api.c
 @@ -64,6 +64,8 @@
@@ -270,9 +294,68 @@
  void *
  iperf_server_worker_run(void *s) {
      struct iperf_stream *sp = (struct iperf_stream *) s;
-@@ -232,12 +234,18 @@
+@@ -208,6 +210,52 @@ iperf_accept(struct iperf_test *test)
+ 
+ 
+ /**************************************************************************/
++/*
++ * TEST_END is sent by the client clock.  Keep receiver workers alive and wait
++ * for VM B's own post-omit monotonic window to reach the requested duration
++ * before sampling its final interval.  The bound is the same 4 * 10 second
++ * grace already reserved by create_server_timers().
++ */
++static int
++cnb_wait_receiver_duration(struct iperf_test *test)
++{
++    struct iperf_stream *sp;
++    struct iperf_time now, elapsed;
++    uint64_t minimum_elapsed_us, required_us, remaining_us;
++    int have_receiver;
++
++    if (test->role != 's' || test->protocol->id != Ptcp || test->duration <= 0)
++        return 0;
++
++    required_us = (uint64_t)test->duration * SEC_TO_US;
++    for (;;) {
++        minimum_elapsed_us = UINT64_MAX;
++        have_receiver = 0;
++        if (iperf_time_now(&now) < 0)
++            return -1;
++        SLIST_FOREACH(sp, &test->streams, streams) {
++            if (sp->sender || sp->result == NULL)
++                continue;
++            have_receiver = 1;
++            if (iperf_time_diff(&now, &sp->result->start_time, &elapsed) != 0) {
++                elapsed.secs = 0;
++                elapsed.usecs = 0;
++            }
++            if (iperf_time_in_usecs(&elapsed) < minimum_elapsed_us)
++                minimum_elapsed_us = iperf_time_in_usecs(&elapsed);
++        }
++        if (!have_receiver || minimum_elapsed_us >= required_us)
++            return 0;
++        remaining_us = required_us - minimum_elapsed_us;
++        if (remaining_us > 40 * SEC_TO_US) {
++            errno = ETIMEDOUT;
++            return -1;
++        }
++        if (usleep((useconds_t)(remaining_us > 100000 ? 100000 : remaining_us)) < 0 && errno != EINTR)
++            return -1;
++    }
++}
++
+ int
+ iperf_handle_message_server(struct iperf_test *test)
+ {
+@@ -231,13 +279,24 @@ iperf_handle_message_server(struct iperf_test *test)
+         case TEST_START:
              break;
          case TEST_END:
++            if (cnb_wait_receiver_duration(test) < 0) {
++                i_errno = IESTREAMREAD;
++                iperf_err(test, "receiver measurement ended before its requested monotonic duration");
++                return -1;
++            }
  	    test->done = 1;
 +            /* Sample only after the last receiver worker can update its byte counter. */
 +            if (stop_server_workers(test) < 0) {
@@ -289,7 +372,7 @@
              }
              test->reporter_callback(test);
  	    if (iperf_set_send_state(test, EXCHANGE_RESULTS) != 0)
-@@ -408,33 +416,47 @@
+@@ -408,33 +467,48 @@ create_server_omit_timer(struct iperf_test * test)
      return 0;
  }
  
@@ -338,13 +421,14 @@
 +static void
 +cleanup_server(struct iperf_test *test)
 +{
++    struct iperf_stream *sp;
 +
 +    /* A completed test already stopped workers before its final stats sample. */
 +    (void) stop_server_workers(test);
  
      if (test->debug_level >= DEBUG_LEVEL_INFO) {
          iperf_printf(test, "All threads stopped\n");
-@@ -442,10 +464,11 @@
+@@ -442,10 +516,11 @@ cleanup_server(struct iperf_test *test)
  
      /* Close open streams */
      SLIST_FOREACH(sp, &test->streams, streams) {
@@ -357,9 +441,11 @@
              sp->socket = -1;
  	}
      }
+diff --git a/src/iperf_tcp.c b/src/iperf_tcp.c
+index 71c40a6..32e8b44 100644
 --- a/src/iperf_tcp.c
 +++ b/src/iperf_tcp.c
-@@ -65,7 +65,9 @@
+@@ -65,7 +65,9 @@ iperf_tcp_recv(struct iperf_stream *sp)
      /* Only count bytes received while we're in the correct state. */
      if (sp->test->state == TEST_RUNNING) {
  	sp->result->bytes_received += r;
@@ -370,13 +456,3 @@
      }
      else {
  	if (sp->test->debug)
---- a/src/iperf_server_api.c
-+++ b/src/iperf_server_api.c
-@@ -454,6 +454,7 @@
- static void
- cleanup_server(struct iperf_test *test)
- {
-+    struct iperf_stream *sp;
- 
-     /* A completed test already stopped workers before its final stats sample. */
-     (void) stop_server_workers(test);
