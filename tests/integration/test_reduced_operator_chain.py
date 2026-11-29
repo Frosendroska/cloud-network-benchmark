@@ -1542,7 +1542,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             for bucket in funding_buckets}
         expected_target_delta = {bucket: pair_funding[bucket] - before_free[bucket]
             for bucket in funding_buckets}
-        if ((standing_corrected_temp and
+        successor_allocation_source = (standing_payload.get("kind") ==
+            "genuine-human-standing-S1-S3-successor-working-allocation")
+        if ((standing_corrected_temp and not successor_allocation_source and
                 (expected_increment.get("primary", Decimal("0")) != 0
                  or expected_target_delta.get("primary", Decimal("0")) >= 0
                  or expected_increment.get("uncertainty", Decimal("0")) <= 0))
