@@ -33,6 +33,7 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
     def __init__(self):
         super().__init__()
         self.archive_receive_ids: list[str] = []
+        self.azure_recoverable_cloud_init = None
         self._archive_roots: dict[str, Path] | None = None
         self._archive_helpers: dict[str, Path] | None = None
 
@@ -147,6 +148,24 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
 
     def run(self, request):
         action = request.action_id
+        if action == "f02r-vm_b-cloud-init" and self.azure_recoverable_cloud_init is not None:
+            state = self.azure_recoverable_cloud_init
+            with state["lock"]:
+                if not state["results"]:
+                    if shlex.split(request.argv[-1]) != ["cloud-init", "status", "--wait", "--format", "json"]:
+                        raise ValueError("cloud-init request differs from the supported detailed-status command")
+                    result = super().run(request)
+                    status = json.loads(result.stdout)
+                    warning = "synthetic Azure VM_B recoverable warning"
+                    status["extended_status"] = "degraded done"
+                    status["recoverable_errors"] = {"modules-final": [warning]}
+                    status["modules-final"]["recoverable_errors"] = {"modules-final": [warning]}
+                    result = result.model_copy(update={"outcome": "failed", "exit_code": 2,
+                        "stdout": json.dumps(status, sort_keys=True)})
+                    state["results"].append({"action_id": action,
+                        "outcome": str(result.outcome), "exit_code": result.exit_code,
+                        "stdout": result.stdout})
+                    return result
         if not action.startswith("f09-guest-archive-"):
             return super().run(request)
         self.actions.append(action)

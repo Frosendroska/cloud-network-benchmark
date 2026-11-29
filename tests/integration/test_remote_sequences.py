@@ -1,7 +1,7 @@
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).parents[1]))
-from fixtures.f02r.support import BootstrapRunner,bootstrap_config,connection,deadline,result
+from fixtures.f02r.support import BootstrapRunner,bootstrap_config,cloud_init_status_output,connection,deadline,result
 from cloud_network_benchmark.bootstrap import run_bootstrap
 from cloud_network_benchmark.contracts.common import CommandOutcome
 from cloud_network_benchmark.contracts.execution import CommandResult
@@ -64,7 +64,7 @@ class _CloudInitPropagationRunner:
             return result
         return CommandResult(action_id=request.action_id, outcome=CommandOutcome.SUCCEEDED,
             started_at=now, finished_at=now, duration_seconds=0, exit_code=0,
-            stdout="status: done", stderr="")
+            stdout=cloud_init_status_output(), stderr="")
 
 
 def test_gcp_cloud_init_retries_only_exact_pinned_key_denial(tmp_path):

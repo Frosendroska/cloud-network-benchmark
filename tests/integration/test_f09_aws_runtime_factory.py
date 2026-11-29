@@ -358,7 +358,9 @@ class FakePreparedAwsRunner(FakeAwsRunner):
             name = action.removeprefix("f02r-ready-").rsplit("-", 1)[0]
             tool = name.removeprefix("service-").removeprefix("socket-").removeprefix("unit-config-").removeprefix("process-")
             if name.startswith("cloud-init"):
-                stdout = "status: done"
+                assert shlex.split(request.argv[-1]) == ["cloud-init", "status", "--wait", "--format", "json"]
+                from tests.fixtures.f02r.support import cloud_init_status_output
+                stdout = cloud_init_status_output()
             elif name == "private-icmp":
                 stdout = f"64 bytes from {self.private_b}"
             elif name in {"private-tcp", "ssh-vm-a", "ssh-vm-b"}:
@@ -398,6 +400,8 @@ class FakePreparedAwsRunner(FakeAwsRunner):
                 finished_at=self._now(), duration_seconds=0, exit_code=0, stdout=stdout, stderr="")
         if action.startswith("f02r-") and not action.startswith(("f02r-retrieve-observe-", "f02r-retrieve-")):
             self.actions.append(action)
+            if action.endswith("-cloud-init"):
+                assert shlex.split(request.argv[-1]) == ["cloud-init", "status", "--wait", "--format", "json"]
             if self.full_native and action == "f02r-vm_b-listener-config-iperf3":
                 value = self.bootstrap_runner.run(request)
                 stdout = value.stdout + "Environment=CNB_ACQUISITION_ID=f02r-vm_b-listener-iperf3\n"

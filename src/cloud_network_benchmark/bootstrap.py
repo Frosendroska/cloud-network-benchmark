@@ -674,10 +674,80 @@ def _sha256sum_output(text: str, expected_path: str) -> str | None:
 
 
 def render_commands(config: BootstrapConfig, role: str) -> List[List[str]]:
-    commands: List[List[str]] = [["cloud-init", "status", "--wait"]]
+    commands: List[List[str]] = [["cloud-init", "status", "--wait", "--format", "json"]]
     for source in config.sources:
         commands.extend(_recipe(source, config))
     return commands
+
+
+def _cloud_init_status(stdout: str) -> str | None:
+    """Validate cloud-init's JSON envelope and bounded recoverable diagnostics."""
+    if not isinstance(stdout, str) or len(stdout.encode("utf-8")) > 131072:
+        return None
+    try:
+        parsed = json.loads(stdout)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    required = {"datasource", "boot_status_code", "status", "extended_status",
+        "detail", "errors", "recoverable_errors", "last_update"}
+    enabled_codes = {"enabled-by-generator", "enabled-by-kernel-command-line", "enabled-by-sysvinit"}
+    if (not isinstance(parsed, dict) or not required.issubset(parsed) or
+        parsed["status"] != "done" or not isinstance(parsed["boot_status_code"], str) or
+        parsed["boot_status_code"] not in enabled_codes or
+        not isinstance(parsed["extended_status"], str) or
+        not isinstance(parsed["last_update"], str) or not parsed["last_update"] or
+        not isinstance(parsed["detail"], str) or not parsed["detail"] or
+        (parsed["datasource"] is not None and not isinstance(parsed["datasource"], str)) or
+        not isinstance(parsed["errors"], list) or len(parsed["errors"]) > 32 or
+        any(not isinstance(item, str) or not item or len(item) > 512 for item in parsed["errors"]) or
+        not isinstance(parsed["recoverable_errors"], dict) or len(parsed["recoverable_errors"]) > 16):
+        return None
+    def valid_recoverables(value: Any) -> bool:
+        return (isinstance(value, dict) and len(value) <= 16 and
+            all(isinstance(key, str) and key and len(key) <= 128 and
+                isinstance(items, list) and items and len(items) <= 16 and
+                all(isinstance(item, str) and item and len(item) <= 512 for item in items)
+                for key, items in value.items()))
+
+    recoverable = parsed["recoverable_errors"]
+    if not valid_recoverables(recoverable):
+        return None
+    stage_errors = []
+    stage_recoverable: dict[str, list[str]] = {}
+    stage_fields = [(key, value) for key, value in parsed.items() if key not in required]
+    if len(stage_fields) > 32:
+        return None
+    for key, value in stage_fields:
+        if key == "stage":
+            if value is not None:
+                return None
+            continue
+        if not isinstance(key, str) or not key or not isinstance(value, dict):
+            return None
+        errors = value.get("errors", [])
+        stage_warnings = value.get("recoverable_errors", {})
+        if (not isinstance(errors, list) or len(errors) > 32 or
+            any(not isinstance(item, str) or not item or len(item) > 512 for item in errors) or
+            not valid_recoverables(stage_warnings)):
+            return None
+        stage_errors.extend(errors)
+        for name, items in stage_warnings.items():
+            stage_recoverable.setdefault(name, []).extend(items)
+    if (stage_errors != parsed["errors"] or stage_recoverable != recoverable or parsed["errors"] or
+        sum(len(key) + sum(len(item) for item in items)
+            for key, items in recoverable.items()) > 8192):
+        return None
+    if not recoverable and parsed["extended_status"] == "done":
+        return "complete"
+    if recoverable and parsed["extended_status"] == "degraded done":
+        return "recoverable"
+    return None
+
+
+def _cloud_init_status_accepted(stdout: str, result: Any) -> bool:
+    status = _cloud_init_status(stdout)
+    return ((status == "complete" and result.outcome == CommandOutcome.SUCCEEDED and result.exit_code == 0) or
+        (status == "recoverable" and result.outcome == CommandOutcome.FAILED and result.exit_code == 2))
 
 
 def _failure_result(connection, actions, vm, request, result, category, message, builds, listeners):
@@ -1142,7 +1212,7 @@ def run_bootstrap(connection: ConnectionOutput, config: BootstrapConfig, runner:
         listeners: List[ListenerObservation] = []
         tool_index = 0
         command_runner = _CancellationRunner(runner, cancellation) if cancellation is not None else runner
-        init = [(["cloud-init", "status", "--wait"], "cloud_init_seconds", "cloud_init")]
+        init = [(["cloud-init", "status", "--wait", "--format", "json"], "cloud_init_seconds", "cloud_init")]
         if not _identity_references_available(vm):
             failed_request, failed_result = _request_failure(f"f02r-{role}-transport-preflight", vm, connection.timeouts.command_seconds, ValueError("credential reference unavailable between VMs"))
             actions.append(_action(failed_request.action_id, "ssh", vm, failed_request, failed_result))
@@ -1165,7 +1235,7 @@ def run_bootstrap(connection: ConnectionOutput, config: BootstrapConfig, runner:
                 req = _request(action_id, vm, argv, min(getattr(connection.timeouts, timeout_name), remaining))
                 result = _execute(command_runner, req)
                 actions.append(_action(req.action_id, "ssh", vm, req, result))
-                if result.outcome == CommandOutcome.SUCCEEDED and "done" in result.stdout.lower():
+                if _cloud_init_status_accepted(result.stdout, result):
                     break
                 exact_gcp_key_propagation_denial = (
                     str(getattr(connection.provider, "value", connection.provider)) == "gcp"

@@ -81,6 +81,7 @@ class ReducedCommandRouter:
         self.runtime_roots: dict[str, list[Path]] = {"aws": [], "gcp": [], "azure": []}
         self._plan_protocol: Any = None
         self._delegate = _LeafDelegate(self)
+        self.azure_recoverable_cloud_init = {"lock": threading.Lock(), "results": []}
 
     def install_plan_protocol(self, protocol: Any) -> None:
         """Install ``ReducedPlanProtocol`` for exact GCP/Azure plan/show calls."""
@@ -236,6 +237,8 @@ class ReducedCommandRouter:
             responder.clock = self.clock
             responder.late_tail = True
             responder.protocol_elapsed = 60
+            responder.azure_recoverable_cloud_init = (
+                self.azure_recoverable_cloud_init if provider == "azure" else None)
             base = self.remote_root / run_id / deployment_id
             responder.workspace_roots = {role: base / role for role in ("vm_a", "vm_b")}
             responder.native_root = responder.workspace_roots["vm_a"]

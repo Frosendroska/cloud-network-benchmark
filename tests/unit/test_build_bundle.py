@@ -992,7 +992,8 @@ def test_prebuilt_bootstrap_timeout_keeps_both_role_evidence_and_cancels_followu
         def run(self, request):
             self.requests.append(request)
             if request.action_id.endswith("cloud-init"):
-                return result(request.action_id, "status: done")
+                from tests.fixtures.f02r.support import cloud_init_status_output
+                return result(request.action_id, cloud_init_status_output())
             if "listener-inspect-" in request.action_id:
                 return result(request.action_id, "LoadState=not-found")
             if request.action_id.endswith("prebuilt-packages"):

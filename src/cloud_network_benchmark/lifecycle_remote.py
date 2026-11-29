@@ -321,8 +321,19 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                 deadline=item.deadline, source_root=repository_root,
                 source_revision=item.source_revision,
                 remote_root=runtime["access"]["guest_remote_root"], clock=clock.monotonic)
+            if (not item.prepared.succeeded and ready_triggered_start and
+                measurement_start_barrier is not None):
+                try:
+                    measurement_start_barrier.abort("participant_preparation_failed", nonblocking=True)
+                except Exception:
+                    pass
             return item.prepared
         except Exception as exc:
+            if ready_triggered_start and measurement_start_barrier is not None:
+                try:
+                    measurement_start_barrier.abort("participant_preparation_failed", nonblocking=True)
+                except Exception:
+                    pass
             return ProviderStageOutcome("prepare", False,
                 {"failure": "remote preparation failed", "failure_type": type(exc).__name__,
                  "failure_message": str(exc)[:240]})

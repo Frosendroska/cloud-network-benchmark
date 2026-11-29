@@ -3369,6 +3369,16 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     assert len(router.runtime_roots["azure"]) == 2
     assert len(router.runtime_roots["gcp"]) == 2
     assert len({str(path) for values in router.runtime_roots.values() for path in values}) == 6
+    warning_results = router.azure_recoverable_cloud_init["results"]
+    assert len(warning_results) == 1
+    warning_result = warning_results[0]
+    warning_status = json.loads(warning_result["stdout"])
+    assert warning_result["action_id"] == "f02r-vm_b-cloud-init"
+    assert warning_result["outcome"] == "failed" and warning_result["exit_code"] == 2
+    assert warning_status["status"] == "done" and warning_status["extended_status"] == "degraded done"
+    assert warning_status["errors"] == []
+    assert warning_status["recoverable_errors"] == {
+        "modules-final": ["synthetic Azure VM_B recoverable warning"]}
     routed_guest_roots = {(row["provider"], row["deployment_id"], root)
         for row in router.routed_requests if row["request"].action_id.startswith("f09-guest-")
         for root in row["guest_workspace_roots"]}
