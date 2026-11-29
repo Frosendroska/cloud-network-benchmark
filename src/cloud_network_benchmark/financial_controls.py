@@ -282,8 +282,8 @@ _O32_NEXT_PAIR_FUNDING_USD = {
 _CONTINUATION_WORKING_ALLOCATION_SHA256: str | None = "561f4075afc92dd480be4398849f9b161523c9d69baf0ba7bf63dac693cccac1"
 # A distinct, one-intent Source is required for each later pair. Keep this
 # unset until the sole operator binds the actual closed successor baseline.
-_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256: str | None = None
-_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER: Mapping[str, Any] | None = None
+_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256: str | None = "7d5ece143c2814e59f3ddd99e1d7a99c54674c57007b6dabb2342cf16bdbd434"
+_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER: Mapping[str, Any] | None = {'revision': 1029, 'sha256': 'ce73ecb5e7b1ef16ba7dcc9a51f033d327771ccf90324eaccd5995df0ef6ebce'}
 _CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256 = 'ce032ba8f2a6967d1f38c8eef39355454a48c6bb0459fe16a150f0ff1c5a35b2'
 _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256 = 'ae762a8c5db01f76e797e1dd0fa0834d8026510a97ad2ad836c77a06b59a2ff2'
 _CURRENT_LEDGER_NEXT_INSTRUCTION_PATH = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
