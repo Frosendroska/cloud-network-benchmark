@@ -1466,7 +1466,18 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     # Record real lock wait/hold times for this one synthetic acceptance ledger.
     # This observes the unchanged five-second production timeout and never
     # changes locking behavior or the other campaign/provider locks.
-    ledger_path_for_trace = Path(settings["ledger"]["path"]).resolve(strict=True)
+    ledger_path_for_trace = Path(settings["ledger"]["path"])
+    if not ledger_path_for_trace.exists():
+        # DRAFT preparation intentionally leaves the ledger absent. The lock
+        # observer below needs the same production-initialized TEMP ledger
+        # that activation would create; native-history modes have already
+        # installed their exact snapshot above.
+        from cloud_network_benchmark.admission import BudgetLedger, load_cost_inputs
+        ledger_inputs = load_cost_inputs(Path(stage["cost_input_path"]))
+        BudgetLedger(ledger_path_for_trace, scope_id=stage["scope_id"],
+            utc_now=lambda: now, monotonic_now=time.monotonic,
+            controller_session_id=stage["controller_session_id"]).initialize(ledger_inputs)
+    ledger_path_for_trace = ledger_path_for_trace.resolve(strict=True)
     if not ledger_path_for_trace.is_relative_to(tmp_path.resolve(strict=True)):
         raise AssertionError("lock timing observer must bind to the unique pytest TEMP ledger")
     ledger_lock_path = ledger_path_for_trace.with_name(ledger_path_for_trace.name + ".lock")
