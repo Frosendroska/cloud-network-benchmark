@@ -292,6 +292,10 @@ _O21_FRESH_PRICE_PATH = ('/u/halle/brek/home_at/cnb/private/pre-day-release-2026
 _O21_FRESH_PRICE_SHA256 = '3d971072c677f889bd5c705502f0c729782e0cab90e0bf38261da20a1521201a'
 _O21_PREPARATION_CONTRACT_SHA256 = 'f7b2cab5c5467add428d5c29aac51f4ac0b7d086189900d50aa3e9c9d64063f9'
 _O21_TIMING_UNBOUND = 'UNBOUND' in _O21_TIMING_PROPOSAL_SHA256
+# Root binds one current-ledger-derived timing Source after its quote and
+# window review. Historical O9/O21 and generic O22+ Sources keep their routes.
+_CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_SHA256: str | None = 'f8fdfb85af5bdc729c379672a4400e2d4569ea765d64894dcb87f756f252b64c'
+_CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_PATH: str | None = '/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/fixed-batch-KoPvIO/protected-compact/overnight-acceptance-O37-20261129/derived-successor-timing-proposal-O37-01.json'
 _O16_CEILING_AMENDMENT_SHA256 = '7c2e23e5542316ab6e53e000595542af9912d3887d6ac340e11321e2a6c781c5'
 _O16_REPLY_SHA256 = '2c02acea237042dc7dd0b11c59ff0aca8f41e02f387128296d3722cab7ac8410'
 _O16_CEILING_AMENDMENT_PATH = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
@@ -1255,8 +1259,11 @@ def _validate_bounded_successor_timing_v2(
         ref: Source, *, budget_amendment: Source, resume_source: Source,
         ceiling_amendment: Source | None, retry_scope: Source | None,
         price_source: Source, now: datetime, end: datetime,
-        existing_authorization: bool) -> tuple[datetime, datetime, datetime]:
+        existing_authorization: bool,
+        current_total_ceiling_eur: str | None = None) -> tuple[datetime, datetime, datetime]:
     """Validate a derived period under the standing O9/O16/O4 authority."""
+    if current_total_ceiling_eur not in (None, '1000'):
+        raise FinancialError('financial_amendment_invalid')
     if (ceiling_amendment is None or retry_scope is None
             or not isinstance(price_source, Source)):
         raise FinancialError('financial_amendment_invalid')
@@ -1266,6 +1273,8 @@ def _validate_bounded_successor_timing_v2(
         prior_budget_amendment=budget_amendment)
     validate_o4_retry_cap_removal_source(retry_scope)
     payload = ref._json_for_validation()
+    expected_above_chair = _validate_timing_above_chair_cap(
+        current_total_ceiling_eur, payload.get('caps'))
     root = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
             'fixed-batch-KoPvIO/protected-compact')
     period_pattern = r'(O[0-9]+)-(\d{8})'
@@ -1288,11 +1297,14 @@ def _validate_bounded_successor_timing_v2(
          'path': _O21_TIMING_PROPOSAL_PATH, 'sha256': _O21_TIMING_PROPOSAL_SHA256},
     ]
     caps = {
-        'above_chair_personal_exposure_eur': '400', 'absence_confirmation_seconds': 60,
-        'chair_allowance_eur': '300', 'cumulative_personal_cash_eur': '700',
+        'above_chair_personal_exposure_eur': expected_above_chair,
+        'absence_confirmation_seconds': 60,
+        'chair_allowance_eur': '300',
+        'cumulative_personal_cash_eur': current_total_ceiling_eur or '700',
         'new_reserve_release_eur': '0', 'reimbursement_above_chair_assumed': False,
         'resource_seconds': 4200, 'review_seconds': 120, 'routine_cleanup_seconds': 600,
-        'run_eur': '8', 'stage_eur': '16', 'whole_thesis_eur': '700'}
+        'run_eur': '8', 'stage_eur': '16',
+        'whole_thesis_eur': current_total_ceiling_eur or '700'}
     scope = {
         'CAL': False, 'DAY': False, 'WEEK': False,
         'allowed_config_ids': ['exp-903-acceptance', 'exp-003-acceptance'],
@@ -1303,10 +1315,12 @@ def _validate_bounded_successor_timing_v2(
         'same_case_successors_within_this_period_only': True, 'same_fixed_S1_S3_only': True,
         'same_fixed_hardware_quantities_placement_protocol_and_measurement_path': True}
     contract_limits = {
-        'above_chair_personal_exposure_eur': '400', 'absence_confirmation_seconds': 60,
+        'above_chair_personal_exposure_eur': expected_above_chair,
+        'absence_confirmation_seconds': 60,
         'batch_eur': '16', 'chair_allowance_eur': '300', 'new_reserve_release_eur': '0',
         'parent_eur': '8', 'resource_seconds': 4200, 'review_seconds': 120,
-        'routine_cleanup_seconds': 600, 'total_and_cumulative_cash_eur': '700'}
+        'routine_cleanup_seconds': 600,
+        'total_and_cumulative_cash_eur': current_total_ceiling_eur or '700'}
     contract_scope = {
         'CAL': False, 'DAY': False, 'WEEK': False, 'deliberate_failure_experiments': False,
         'one_active_batch_at_a_time': True, 'parents': 2, 'pilots': False,
@@ -1499,6 +1513,17 @@ def _validate_bounded_successor_timing_v2(
     return dispatch_start, dispatch_end, execution_end
 
 
+def _validate_timing_above_chair_cap(
+        current_total_ceiling_eur: str | None, caps: Any) -> str:
+    """Keep personal exposure equal to the total ceiling less the EUR 300 chair cap."""
+    if current_total_ceiling_eur not in (None, '1000') or not isinstance(caps, Mapping):
+        raise FinancialError('financial_amendment_invalid')
+    expected = '700' if current_total_ceiling_eur == '1000' else '400'
+    if caps.get('above_chair_personal_exposure_eur') != expected:
+        raise FinancialError('financial_amendment_invalid')
+    return expected
+
+
 def validate_continuation_timing_proposal_source(
         ref: Source, *, budget_amendment: Source, resume_source: Source,
         ceiling_amendment: Source | None, retry_scope: Source | None,
@@ -1514,7 +1539,26 @@ def validate_continuation_timing_proposal_source(
     if ref.sha256 == _O9_TIMING_PROPOSAL_SHA256:
         return validate_o9_timing_proposal_source(ref,
             budget_amendment=budget_amendment, resume_source=resume_source)
+    if (ref.path == _O21_TIMING_PROPOSAL_PATH
+            and ref.sha256 != _O21_TIMING_PROPOSAL_SHA256):
+        raise FinancialError('financial_amendment_invalid')
     if ref.sha256 != _O21_TIMING_PROPOSAL_SHA256:
+        try:
+            payload = ref._json_for_validation()
+        except FinancialError:
+            return _validate_bounded_successor_timing_v2(ref,
+                budget_amendment=budget_amendment, resume_source=resume_source,
+                ceiling_amendment=ceiling_amendment, retry_scope=retry_scope,
+                price_source=price_source, now=now, end=end,
+                existing_authorization=existing_authorization)
+        if (ref.sha256 == _CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_SHA256
+                or 'current_ledger_instruction_source' in payload
+                or 'current_total_ceiling_amendment_source' in payload):
+            return _validate_current_ledger_next_timing_proposal(
+                ref, payload=payload, budget_amendment=budget_amendment,
+                resume_source=resume_source, ceiling_amendment=ceiling_amendment,
+                retry_scope=retry_scope, price_source=price_source, now=now,
+                end=end, existing_authorization=existing_authorization)
         return _validate_bounded_successor_timing_v2(ref,
             budget_amendment=budget_amendment, resume_source=resume_source,
             ceiling_amendment=ceiling_amendment, retry_scope=retry_scope,
@@ -1666,6 +1710,48 @@ def validate_continuation_timing_proposal_source(
             or end > execution_end):
         raise FinancialError('financial_authorization_expired')
     return dispatch_start, dispatch_end, execution_end
+
+
+def _validate_current_ledger_next_timing_proposal(
+        ref: Source, *, payload: Mapping[str, Any], budget_amendment: Source,
+        resume_source: Source, ceiling_amendment: Source | None,
+        retry_scope: Source | None, price_source: Source, now: datetime,
+        end: datetime, existing_authorization: bool) -> tuple[datetime, datetime, datetime]:
+    """Bind one new derived period to the current instruction and O32 ceiling."""
+    if (_CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_SHA256 is None
+            or _CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_PATH is None
+            or ref.sha256 != _CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_SHA256
+            or ref.path != _CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_PATH
+            or ceiling_amendment is None):
+        raise FinancialError('financial_amendment_invalid')
+    try:
+        instruction_ref = Source.model_validate(payload.get('current_ledger_instruction_source'))
+        total_ceiling_ref = Source.model_validate(payload.get('current_total_ceiling_amendment_source'))
+        instruction = instruction_ref._json_for_validation()
+    except (FinancialError, TypeError, ValueError):
+        raise FinancialError('financial_amendment_invalid') from None
+    message = instruction.get('source_message')
+    if (instruction_ref.sha256 != _CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256
+            or instruction_ref.path != _CURRENT_LEDGER_NEXT_INSTRUCTION_PATH
+            or instruction.get('kind') != 'genuine-human-current-ledger-correction-and-next-S1-S3'
+            or not isinstance(message, Mapping) or message.get('role') != 'user'
+            or message.get('raw_line_sha256') != _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256
+            or total_ceiling_ref.sha256 != _O32_TOTAL_CEILING_AMENDMENT_SHA256
+            or total_ceiling_ref.path != _O32_TOTAL_CEILING_AMENDMENT_PATH
+            or payload.get('current_total_ceiling_eur') != '1000'
+            or payload.get('current_batch_cap_eur') != '16'
+            or payload.get('current_parent_cap_eur') != '8'
+            or payload.get('current_new_reserve_release_eur') != '0'):
+        raise FinancialError('financial_amendment_invalid')
+    validate_o32_total_ceiling_amendment_source(total_ceiling_ref,
+        prior_budget_amendment=budget_amendment,
+        prior_ceiling_amendment=ceiling_amendment)
+    return _validate_bounded_successor_timing_v2(ref,
+        budget_amendment=budget_amendment, resume_source=resume_source,
+        ceiling_amendment=ceiling_amendment, retry_scope=retry_scope,
+        price_source=price_source, now=now, end=end,
+        existing_authorization=existing_authorization,
+        current_total_ceiling_eur='1000')
 
 
 def _validate_o3_epoch_allocation(total_including_candidate: Decimal,

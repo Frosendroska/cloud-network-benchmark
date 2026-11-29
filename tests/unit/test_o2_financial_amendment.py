@@ -756,6 +756,111 @@ def test_successor_timing_v2_rejects_unowned_source_path(tmp_path):
             now=now, end=now, existing_authorization=False)
 
 
+def _current_ledger_timing_candidate(tmp_path, monkeypatch):
+    period_dir = tmp_path / "overnight-acceptance-O37-20261129"
+    period_dir.mkdir()
+    instruction_path = tmp_path / "current-instruction.json"
+    instruction_payload = {"kind": "genuine-human-current-ledger-correction-and-next-S1-S3",
+        "source_message": {"role": "user",
+            "raw_line_sha256": fc._CURRENT_LEDGER_NEXT_RAW_LINE_SHA256}}
+    instruction_path.write_text(json.dumps(instruction_payload, sort_keys=True), encoding="utf-8")
+    instruction_sha256 = hashlib.sha256(instruction_path.read_bytes()).hexdigest()
+    monkeypatch.setattr(fc, "_CURRENT_LEDGER_NEXT_INSTRUCTION_PATH", str(instruction_path))
+    monkeypatch.setattr(fc, "_CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256", instruction_sha256)
+    total_path = tmp_path / "total-ceiling.json"
+    total_path.write_text("{}\n", encoding="utf-8")
+    total_sha256 = hashlib.sha256(total_path.read_bytes()).hexdigest()
+    monkeypatch.setattr(fc, "_O32_TOTAL_CEILING_AMENDMENT_PATH", str(total_path))
+    monkeypatch.setattr(fc, "_O32_TOTAL_CEILING_AMENDMENT_SHA256", total_sha256)
+    proposal_path = period_dir / "derived-successor-timing-proposal-O37-01.json"
+    proposal = {
+        "current_ledger_instruction_source": {"path": str(instruction_path),
+            "sha256": instruction_sha256},
+        "current_total_ceiling_amendment_source": {"path": str(total_path),
+            "sha256": total_sha256},
+        "current_total_ceiling_eur": "1000", "current_batch_cap_eur": "16",
+        "current_parent_cap_eur": "8", "current_new_reserve_release_eur": "0",
+    }
+    proposal_path.write_text(json.dumps(proposal, sort_keys=True), encoding="utf-8")
+    ref = fc.Source(path=str(proposal_path),
+        sha256=hashlib.sha256(proposal_path.read_bytes()).hexdigest())
+    monkeypatch.setattr(fc, "_CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_PATH", ref.path)
+    monkeypatch.setattr(fc, "_CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_SHA256", ref.sha256)
+    monkeypatch.setattr(fc, "validate_o32_total_ceiling_amendment_source",
+        lambda source, **kwargs: source)
+    return ref
+
+
+def test_current_ledger_timing_requires_exact_new_source_pin(tmp_path):
+    path = tmp_path / "derived-successor-timing-proposal-O37-01.json"
+    payload = {"current_ledger_instruction_source": {},
+        "current_total_ceiling_amendment_source": {}}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    ref = fc.Source(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    assert fc._CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_SHA256 is None
+    assert fc._CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_PATH is None
+    now = datetime(2026, 11, 29, 20, 0, tzinfo=timezone.utc)
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_timing_proposal_source(ref,
+            budget_amendment=fc.Source(path="budget", sha256="1" * 64),
+            resume_source=fc.Source(path="resume", sha256="2" * 64),
+            ceiling_amendment=fc.Source(path="ceiling", sha256="3" * 64),
+            retry_scope=fc.Source(path="retry", sha256="4" * 64),
+            price_source=fc.Source(path="price", sha256="5" * 64),
+            now=now, end=now, existing_authorization=False)
+
+
+@pytest.mark.parametrize("change", ["hash", "path"])
+def test_current_ledger_timing_rejects_wrong_pin_binding(tmp_path, monkeypatch, change):
+    ref = _current_ledger_timing_candidate(tmp_path, monkeypatch)
+    if change == "hash":
+        monkeypatch.setattr(fc, "_CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_SHA256", "f" * 64)
+    else:
+        monkeypatch.setattr(fc, "_CURRENT_LEDGER_NEXT_TIMING_PROPOSAL_PATH",
+            str(tmp_path / "different-timing.json"))
+    now = datetime(2026, 11, 29, 20, 0, tzinfo=timezone.utc)
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_timing_proposal_source(ref,
+            budget_amendment=fc.Source(path="budget", sha256="1" * 64),
+            resume_source=fc.Source(path="resume", sha256="2" * 64),
+            ceiling_amendment=fc.Source(path="ceiling", sha256="3" * 64),
+            retry_scope=fc.Source(path="retry", sha256="4" * 64),
+            price_source=fc.Source(path="price", sha256="5" * 64),
+            now=now, end=now, existing_authorization=False)
+
+
+def test_current_ledger_timing_uses_existing_expiry_gate(tmp_path, monkeypatch):
+    ref = _current_ledger_timing_candidate(tmp_path, monkeypatch)
+    delegated = []
+
+    def expired(source, **kwargs):
+        delegated.append((source, kwargs))
+        raise fc.FinancialError("financial_authorization_expired")
+
+    monkeypatch.setattr(fc, "_validate_bounded_successor_timing_v2", expired)
+    now = datetime(2026, 11, 29, 23, 0, tzinfo=timezone.utc)
+    with pytest.raises(fc.FinancialError, match="financial_authorization_expired"):
+        fc.validate_continuation_timing_proposal_source(ref,
+            budget_amendment=fc.Source(path="budget", sha256="1" * 64),
+            resume_source=fc.Source(path="resume", sha256="2" * 64),
+            ceiling_amendment=fc.Source(path="ceiling", sha256="3" * 64),
+            retry_scope=fc.Source(path="retry", sha256="4" * 64),
+            price_source=fc.Source(path="price", sha256="5" * 64),
+            now=now, end=now + timedelta(minutes=1), existing_authorization=False)
+    assert delegated and delegated[0][1]["now"] == now
+    assert delegated[0][1]["current_total_ceiling_eur"] == "1000"
+
+
+def test_current_total_ceiling_requires_matching_above_chair_exposure():
+    assert fc._validate_timing_above_chair_cap("1000", {
+        "above_chair_personal_exposure_eur": "700"}) == "700"
+    assert fc._validate_timing_above_chair_cap(None, {
+        "above_chair_personal_exposure_eur": "400"}) == "400"
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc._validate_timing_above_chair_cap("1000", {
+            "above_chair_personal_exposure_eur": "400"})
+
+
 def test_closed_anchor_summary_reuses_verified_bytes_and_rechecks_source(tmp_path):
     raw = json.dumps({"revision": 870, "cleanup_open": [], "cleanup_blocked": [],
         "reservations": {"retained": {"financial": {"gross_eur": "1.00"}}}},
