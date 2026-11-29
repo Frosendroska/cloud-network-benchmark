@@ -1,7 +1,10 @@
 """Synthetic O2 policy fixtures; never human authority or provider approval."""
 import hashlib
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -895,6 +898,123 @@ def test_closed_anchor_summary_rejects_duplicate_and_open_cleanup_state():
             "cleanup_blocked": []}, sort_keys=True).encode()
         assert fc._closed_ledger_anchor_summary(open_cleanup) == (870, False, True)
     finally:
+        fc._closed_ledger_anchor_summary.cache_clear()
+
+
+def test_closed_anchor_digest_summary_retains_nine_verified_inputs_without_raw_bytes(tmp_path):
+    fc._closed_ledger_anchor_summary.cache_clear()
+    sources = []
+    raw_values = []
+    try:
+        for revision in range(900, 909):
+            raw = json.dumps({"revision": revision, "cleanup_open": [],
+                "cleanup_blocked": []}, sort_keys=True).encode()
+            path = tmp_path / f"closed-anchor-{revision}.json"
+            path.write_bytes(raw)
+            source = fc.Source(path=str(path), sha256=hashlib.sha256(raw).hexdigest())
+            sources.append(source)
+            raw_values.append(raw)
+
+        repeated = list(zip(sources, range(900, 909), strict=True))
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            summaries = list(pool.map(
+                lambda pair: fc._closed_ledger_anchor_summary(pair[0].read()), repeated))
+        assert summaries == [(revision, True, True) for _, revision in repeated]
+        first_pass = fc._closed_ledger_anchor_summary.cache_info()
+        assert first_pass.misses == 9 and first_pass.hits == 0
+        assert first_pass.currsize == 9 and first_pass.maxsize == 16
+
+        for source, revision in zip(sources, range(900, 909), strict=True):
+            assert fc._closed_ledger_anchor_summary(source.read()) == (revision, True, True)
+        second_pass = fc._closed_ledger_anchor_summary.cache_info()
+        assert second_pass.misses == 9 and second_pass.hits == 9
+        assert second_pass.currsize == 9
+        assert all(isinstance(key, bytes) and len(key) == 32
+            for key in fc._CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE)
+        assert all(isinstance(value, tuple) and len(value) == 3
+            for value in fc._CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE.values())
+        assert not any(raw in fc._CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE for raw in raw_values)
+    finally:
+        fc._closed_ledger_anchor_summary.cache_clear()
+
+
+def test_closed_anchor_digest_summary_is_bounded_and_never_bypasses_source_checks(tmp_path):
+    fc._closed_ledger_anchor_summary.cache_clear()
+    sources = []
+    try:
+        for revision in range(1000, 1017):
+            raw = json.dumps({"revision": revision, "cleanup_open": [],
+                "cleanup_blocked": []}, sort_keys=True).encode()
+            path = tmp_path / f"bounded-anchor-{revision}.json"
+            path.write_bytes(raw)
+            sources.append(fc.Source(path=str(path), sha256=hashlib.sha256(raw).hexdigest()))
+        for source in sources:
+            fc._closed_ledger_anchor_summary(source.read())
+        info = fc._closed_ledger_anchor_summary.cache_info()
+        assert info.currsize == info.maxsize == 16
+        misses = info.misses
+        fc._closed_ledger_anchor_summary(sources[0].read())
+        assert fc._closed_ledger_anchor_summary.cache_info().misses == misses + 1
+
+        changed_path = Path(sources[-1].path)
+        old_source = sources[-1]
+        changed_raw = json.dumps({"revision": 2000, "cleanup_open": [],
+            "cleanup_blocked": []}, sort_keys=True).encode()
+        changed_path.write_bytes(changed_raw)
+        with pytest.raises(fc.FinancialError, match="financial_source_changed"):
+            old_source.read()
+        changed_source = fc.Source(path=str(changed_path),
+            sha256=hashlib.sha256(changed_raw).hexdigest())
+        assert fc._closed_ledger_anchor_summary(changed_source.read()) == (2000, True, True)
+
+        symlink_target = tmp_path / "symlink-target.json"
+        symlink_target.write_bytes(changed_raw)
+        changed_path.unlink()
+        changed_path.symlink_to(symlink_target)
+        with pytest.raises(fc.FinancialError, match="financial_source_missing"):
+            changed_source.read()
+
+        entries_before = len(fc._CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE)
+        duplicate = b'{"revision":1,"revision":2,"cleanup_open":[],"cleanup_blocked":[]}'
+        for _ in range(2):
+            with pytest.raises(fc.FinancialError, match="financial_duplicate_key"):
+                fc._closed_ledger_anchor_summary(duplicate)
+        assert len(fc._CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE) == entries_before
+    finally:
+        fc._closed_ledger_anchor_summary.cache_clear()
+
+
+def test_closed_anchor_digest_summary_cache_is_cleared_after_fork(tmp_path):
+    if not hasattr(os, "fork"):
+        pytest.skip("fork-local cache reset is only available on POSIX")
+    fc._closed_ledger_anchor_summary.cache_clear()
+    path = tmp_path / "fork-anchor.json"
+    raw = json.dumps({"revision": 3100, "cleanup_open": [],
+        "cleanup_blocked": []}, sort_keys=True).encode()
+    path.write_bytes(raw)
+    source = fc.Source(path=str(path), sha256=hashlib.sha256(raw).hexdigest())
+    assert fc._closed_ledger_anchor_summary(source.read()) == (3100, True, True)
+    assert fc._closed_ledger_anchor_summary.cache_info().currsize == 1
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(read_fd)
+            size = fc._closed_ledger_anchor_summary.cache_info().currsize
+            os.write(write_fd, str(size).encode())
+        finally:
+            os.close(write_fd)
+            os._exit(0)
+    os.close(write_fd)
+    try:
+        child_size = int(os.read(read_fd, 32).decode())
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert child_size == 0
+        assert fc._closed_ledger_anchor_summary.cache_info().currsize == 1
+    finally:
+        os.close(read_fd)
         fc._closed_ledger_anchor_summary.cache_clear()
 
 

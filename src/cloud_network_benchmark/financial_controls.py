@@ -9,12 +9,13 @@ import hashlib
 import json
 import os
 import re
+from collections import OrderedDict, namedtuple
 from contextvars import ContextVar, Token
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
-from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -99,9 +100,27 @@ def _unique(pairs):
     return result
 
 
-@lru_cache(maxsize=2)
-def _closed_ledger_anchor_summary(raw: bytes) -> tuple[Any, bool, bool]:
-    """Parse only the immutable anchor fields after each Source hash check."""
+_CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_MAXSIZE = 16
+_CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE: OrderedDict[bytes, tuple[int, bool, bool]] = OrderedDict()
+_CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_LOCK = Lock()
+_CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_HITS = 0
+_CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_MISSES = 0
+_ClosedLedgerAnchorSummaryCacheInfo = namedtuple(
+    "ClosedLedgerAnchorSummaryCacheInfo", "hits misses maxsize currsize")
+
+
+def _closed_ledger_anchor_summary(raw: bytes) -> tuple[int, bool, bool]:
+    """Summarize hash-verified anchor bytes while retaining only a bounded digest key."""
+    global _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_HITS
+    global _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_MISSES
+    digest = hashlib.sha256(raw).digest()
+    with _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_LOCK:
+        cached = _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE.get(digest)
+        if cached is not None:
+            _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE.move_to_end(digest)
+            _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_HITS += 1
+            return cached
+        _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_MISSES += 1
     state = json.loads(raw, object_pairs_hook=_unique,
         parse_constant=lambda _: (_ for _ in ()).throw(FinancialError('financial_amount_invalid')))
     if not isinstance(state, dict):
@@ -109,8 +128,46 @@ def _closed_ledger_anchor_summary(raw: bytes) -> tuple[Any, bool, bool]:
     revision = state.get('revision')
     if isinstance(revision, bool) or not isinstance(revision, int):
         raise FinancialError('financial_source_invalid')
-    return (revision, state.get('cleanup_open') == [],
+    summary = (revision, state.get('cleanup_open') == [],
             state.get('cleanup_blocked') == [])
+    with _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_LOCK:
+        _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE[digest] = summary
+        _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE.move_to_end(digest)
+        while len(_CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE) > _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_MAXSIZE:
+            _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE.popitem(last=False)
+    return summary
+
+
+def _closed_ledger_anchor_summary_cache_clear() -> None:
+    global _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_HITS
+    global _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_MISSES
+    with _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_LOCK:
+        _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE.clear()
+        _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_HITS = 0
+        _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_MISSES = 0
+
+
+def _closed_ledger_anchor_summary_cache_info():
+    with _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_LOCK:
+        return _ClosedLedgerAnchorSummaryCacheInfo(
+            _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_HITS,
+            _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_MISSES,
+            _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_MAXSIZE,
+            len(_CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE))
+
+
+_closed_ledger_anchor_summary.cache_clear = _closed_ledger_anchor_summary_cache_clear
+_closed_ledger_anchor_summary.cache_info = _closed_ledger_anchor_summary_cache_info
+
+
+def _clear_closed_ledger_anchor_summary_cache_after_fork() -> None:
+    global _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_LOCK
+    _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_LOCK = Lock()
+    _closed_ledger_anchor_summary_cache_clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_clear_closed_ledger_anchor_summary_cache_after_fork)
 
 
 class StrictModel(BaseModel):
