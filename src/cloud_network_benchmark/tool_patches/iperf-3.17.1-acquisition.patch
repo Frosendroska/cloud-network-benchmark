@@ -370,3 +370,13 @@
      }
      else {
  	if (sp->test->debug)
+--- a/src/iperf_server_api.c
++++ b/src/iperf_server_api.c
+@@ -454,6 +454,7 @@
+ static void
+ cleanup_server(struct iperf_test *test)
+ {
++    struct iperf_stream *sp;
+ 
+     /* A completed test already stopped workers before its final stats sample. */
+     (void) stop_server_workers(test);

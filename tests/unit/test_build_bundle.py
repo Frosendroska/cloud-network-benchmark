@@ -26,7 +26,7 @@ COMMITS = {
         "https://codeload.github.com/Mellanox/sockperf/tar.gz/5ebd327da983225321818c0355db922515e026bd"),
     "iperf3": ("2acfcfe94e928e74542c9f107e02aa6dd4748a79",
         "tool_patches/iperf-3.17.1-acquisition.patch",
-        "9b0e22a3cf7daf80f0b30e7b06fde3d7fa3f226535384585634a28204c31ca45",
+        "24c05d82c195fcced76e6951e27bc02970e1555727bdbcf75bd59b01b2680bd9",
         "d6b4d2c7b20157c5b7fbd2de66f22bd3428958b5f2e28899151b6e22745886fe",
         "https://codeload.github.com/esnet/iperf/tar.gz/2acfcfe94e928e74542c9f107e02aa6dd4748a79"),
 }
@@ -65,6 +65,8 @@ def test_iperf_patch_samples_one_receiver_counter_and_stops_workers_before_final
     assert "if (sp->socket > -1 && !sp->socket_closed)" in server
     assert "sp->socket_closed = 1;" in server
     assert server.index("test->reporter_callback(test);", final_sample) > final_sample
+    cleanup = server[server.index("cleanup_server(struct iperf_test *test)"):]
+    assert "+    struct iperf_stream *sp;" in cleanup
 
 
 def _result(argv, stdout):
@@ -99,7 +101,7 @@ def evidence(tool: str, binary: bytes, temp: Path) -> dict:
     return {"schema": "CNB_OFFLINE_OPERATIONAL_BUILD_EVIDENCE_V1", "origin": "controller-prebuilt",
         "not_framework_guest_receipt": True, "provider_calls": 0, "success": True,
         "framework_head": ("b52be5252fa081d62b7ef4bd102873908360a200" if tool == "sockperf"
-            else "edd0d853381d561ae68e21fd4e7f891e8e148720"), "driver_sha256": "a"*64,
+            else "d3eb7e2230f3d6e2b083eedceeeed8fb333897aa"), "driver_sha256": "a"*64,
         "source": {"tool": tool, "source_url": url, "source_reference": src.source_reference,
             "archive_name": src.archive_name, "source_sha256": source_sha,
             "observation_patch_path": patch, "observation_patch_sha256": patch_sha,
@@ -135,7 +137,7 @@ def test_imported_operational_evidence_builds_a_hash_bound_two_tool_bundle(tmp_p
     sockperf_evidence = json.loads(receipts["sockperf"]["operational_build_evidence_json"])
     iperf_evidence = json.loads(receipts["iperf3"]["operational_build_evidence_json"])
     assert sockperf_evidence["framework_head"] == "b52be5252fa081d62b7ef4bd102873908360a200"
-    assert iperf_evidence["framework_head"] == "edd0d853381d561ae68e21fd4e7f891e8e148720"
+    assert iperf_evidence["framework_head"] == "d3eb7e2230f3d6e2b083eedceeeed8fb333897aa"
     config = BootstrapConfig(sources=sources, remote_root="/var/lib/cnb", workspace="/var/lib/cnb/work",
         results_workspace="/var/lib/cnb/results", install_prefix="/var/lib/cnb/install",
         prebuilt_bundle={"path": str(bundle_path), "sha256": declared["sha256"]})
@@ -152,7 +154,7 @@ def test_operational_evidence_tampering_fails_bundle_import(tmp_path, mutation):
         if tool == "iperf3":
             if mutation == "source": data["archive_sha256"] = "f"*64
             elif mutation == "patch": data["patch_sha256"] = "f"*64
-            elif mutation == "builder_head_old": data["framework_head"] = "31cb271998fc01c7449318d8fc49d67bdd452d90"
+            elif mutation == "builder_head_old": data["framework_head"] = "edd0d853381d561ae68e21fd4e7f891e8e148720"
             elif mutation == "builder_head_fabricated": data["framework_head"] = "f"*40
             elif mutation == "compiler": data["target_triples"]["c++"]["stdout"] = "aarch64-linux-gnu"
             elif mutation == "target": data["target_os_release"] = 'ID=ubuntu\nVERSION_ID="22.04"\n'

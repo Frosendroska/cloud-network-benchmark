@@ -1084,7 +1084,7 @@ def _bootstrap(prebuilt_bundle=None):
          "source_sha256": "d6b4d2c7b20157c5b7fbd2de66f22bd3428958b5f2e28899151b6e22745886fe",
          "upstream_commit": "2acfcfe94e928e74542c9f107e02aa6dd4748a79",
          "observation_patch_path": "tool_patches/iperf-3.17.1-acquisition.patch",
-         "observation_patch_sha256": "9b0e22a3cf7daf80f0b30e7b06fde3d7fa3f226535384585634a28204c31ca45"}],
+         "observation_patch_sha256": "24c05d82c195fcced76e6951e27bc02970e1555727bdbcf75bd59b01b2680bd9"}],
         "remote_root": "/var/lib/cnb", "workspace": "/var/lib/cnb/work",
         "results_workspace": "/var/lib/cnb/results", "install_prefix": "/var/lib/cnb/install",
         **({"prebuilt_bundle": copy.deepcopy(prebuilt_bundle)} if prebuilt_bundle is not None else {})}

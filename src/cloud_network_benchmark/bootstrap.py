@@ -85,7 +85,7 @@ class SourceBuild(StrictModel):
                 "a35a1daf310551b9f675af4fb7d95a6a10389fda4c7605d70a21554be0773f8e", "sockperf-"),
             "2acfcfe94e928e74542c9f107e02aa6dd4748a79": (
                 "tool_patches/iperf-3.17.1-acquisition.patch",
-                "9b0e22a3cf7daf80f0b30e7b06fde3d7fa3f226535384585634a28204c31ca45",
+                "24c05d82c195fcced76e6951e27bc02970e1555727bdbcf75bd59b01b2680bd9",
                 "d6b4d2c7b20157c5b7fbd2de66f22bd3428958b5f2e28899151b6e22745886fe", "iperf-"),
         }
         expected_prefix = "sockperf-" if self.tool == "sockperf" else "iperf-"
