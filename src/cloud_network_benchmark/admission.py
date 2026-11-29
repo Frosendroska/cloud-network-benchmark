@@ -3346,12 +3346,15 @@ class BudgetLedger:
         if rec.get("financial_terminal_state") in {"cancelled_unused", "contradicted"} and stage != "cleanup":
             return StageDecision(False, ("reservation_terminal",), None)
         if stage != "cleanup":
+            source_scope = _begin_ledger_source_validation_scope()
             try:
                 revalidate_financial_record(rec, state=state, now=self.utc_now(),
                     end=datetime.fromisoformat(rec["evidence"]["expires_at"]["value"]),
                     existing_retrieval=(stage == "retrieval"))
             except FinancialError as exc:
                 return StageDecision(False, (exc.reason,), None)
+            finally:
+                _end_ledger_source_validation_scope(source_scope)
         originals = rec.get("allowance_fields", {})
         remain_fields = {"registration_seconds":remaining.registration_seconds,"provision_seconds":remaining.provision_seconds,
             "readiness_seconds":remaining.readiness_seconds,"stabilization_seconds":remaining.stabilization_seconds,

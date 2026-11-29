@@ -267,6 +267,48 @@ def test_unknown_provider_bill_skips_irrelevant_settlement_event_scan():
     assert _verified_settlement_amounts(record, state) is None
 
 
+def test_check_stage_fit_revalidation_scope_resets_and_rechecks_live_source(tmp_path, monkeypatch):
+    from cloud_network_benchmark import admission as admission_module
+    from cloud_network_benchmark.orchestration import _remaining_f11_allowance
+
+    book, rid, allowance = _paid_reservation(tmp_path)
+    begins = []
+    ends = []
+    original_begin = admission_module._begin_ledger_source_validation_scope
+    original_end = admission_module._end_ledger_source_validation_scope
+    def begin_scope():
+        token = original_begin()
+        begins.append(token)
+        return token
+    def end_scope(token):
+        ends.append(token)
+        return original_end(token)
+    monkeypatch.setattr(admission_module, "_begin_ledger_source_validation_scope", begin_scope)
+    monkeypatch.setattr(admission_module, "_end_ledger_source_validation_scope", end_scope)
+    remaining = _remaining_f11_allowance(allowance, "retrieval")
+
+    first = book.check_stage_fit(rid, stage="retrieval", remaining=remaining)
+    assert first.eligible
+    assert len(begins) == len(ends) == 2  # inspect lock scope plus fresh revalidation scope
+    assert _SOURCE_VALIDATION_CACHE.get() is None
+
+    record = book.inspect()["reservations"][rid]
+    authority_path = Path(record["financial"]["authority"]["path"])
+    authority_path.write_bytes(authority_path.read_bytes() + b" ")
+    second = book.check_stage_fit(rid, stage="retrieval", remaining=remaining)
+    assert not second.eligible and "financial_source_changed" in second.reason_codes
+    assert len(begins) == len(ends) == 5
+    assert _SOURCE_VALIDATION_CACHE.get() is None
+
+    def fail_revalidation(*_args, **_kwargs):
+        raise FinancialError("synthetic-revalidation-failure")
+    monkeypatch.setattr(admission_module, "revalidate_financial_record", fail_revalidation)
+    failed = book.check_stage_fit(rid, stage="retrieval", remaining=remaining)
+    assert not failed.eligible and failed.reason_codes == ("synthetic-revalidation-failure",)
+    assert len(begins) == len(ends) == 7
+    assert _SOURCE_VALIDATION_CACHE.get() is None
+
+
 def test_sourced_price_requires_payload_and_separate_protocol_allowance(tmp_path):
     _, plans, _, _ = synthetic_finances(tmp_path, paid=True)
     envelope = plans[0][1].cost_envelopes["aws"]
