@@ -30,6 +30,29 @@ def test_preview_is_local_and_reports_unresolved_admission(repository_root):
     assert "f11_reservation_not_evaluated" in report["reason_codes"]
 
 
+def test_public_lifecycle_preview_cli_does_not_require_run_authority_args(
+        repository_root, monkeypatch, tmp_path, capsys):
+    from cloud_network_benchmark import lifecycle_cli
+
+    runtime_path = tmp_path / "runtime.json"
+    runtime_path.write_text("{}", encoding="utf-8")
+    runtime = {"sentinel": "preview-runtime"}
+    monkeypatch.chdir(repository_root)
+    monkeypatch.setattr(lifecycle_cli, "load_runtime_config", lambda *_a, **_k: runtime)
+    monkeypatch.setattr(lifecycle_cli, "preview_lifecycle", lambda **_k: {
+        "status": "preview", "paid_eligible": False, "external_calls": 0})
+
+    code = lifecycle_cli.main(["preview", "--config",
+        str(repository_root / "configs/tests/exp-900-single-provider.yaml"),
+        "--cost-inputs", str(repository_root / "tests/fixtures/f11/cost-inputs.json"),
+        "--runtime-config", str(runtime_path), "--format", "json"])
+
+    assert code == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "preview", "paid_eligible": False, "external_calls": 0}
+    assert runtime == {"sentinel": "preview-runtime"}
+
+
 def test_run_refuses_without_paid_prerequisites_and_has_no_side_effects(repository_root, tmp_path, capsys):
     runtime = tmp_path / "runtime.json"; runtime.write_text(json.dumps({"scope": "references-only"}))
     results = tmp_path / "results"
