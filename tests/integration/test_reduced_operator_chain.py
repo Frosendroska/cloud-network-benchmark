@@ -2248,9 +2248,28 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             + json.dumps(final_journal, sort_keys=True, default=str))
     if machine_plan_mode:
         requests = list(Path(settings["state_root"]).rglob("review-request.json"))
-        decisions = list(Path(settings["state_root"]).rglob("accepted-machine-plan-decision.json"))
+        decisions = list(Path(settings["state_root"]).rglob(
+            "machine-plan-decisions/*/*.json"))
         if requests or len(decisions) != 12:
             raise AssertionError(f"expected zero manual requests and twelve durable machine receipts; requests={requests}, receipts={len(decisions)}")
+        persisted = [json.loads(path.read_bytes()) for path in decisions]
+        if (any(document.get("schema_version") != 1
+                or document.get("provider") != path.parent.name
+                or document.get("binding_sha256") != hashlib.sha256(
+                    json.dumps(document.get("binding"), sort_keys=True, indent=2).encode() + b"\n").hexdigest()
+                or document.get("decision_sha256") != hashlib.sha256(
+                    json.dumps(document.get("decision"), sort_keys=True, indent=2).encode() + b"\n").hexdigest()
+                or document.get("decision", {}).get("decision") != "approved"
+                or document.get("decision", {}).get("checked_hashes", {}).get("plan_sha256")
+                    != document.get("binding", {}).get("plan_sha256")
+                for path, document in zip(decisions, persisted))):
+            raise AssertionError("canonical machine decisions differ from their saved plan bindings")
+        if ({document["provider"] for document in persisted} != {"aws", "azure", "gcp"}
+                or any(sum(document["provider"] == provider for document in persisted) != 4
+                    for provider in ("aws", "azure", "gcp"))
+                or any(sum(document["decision"].get("entry_id") == entry_id
+                    for document in persisted) != 6 for entry_id in ("V-S1", "V-S3"))):
+            raise AssertionError("durable machine decisions do not cover both entries and all six provider roots")
         return
 
     if o32_current_history_temp or standing_first_allocation_temp:

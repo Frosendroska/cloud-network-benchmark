@@ -168,7 +168,8 @@ def test_runtime_digest_excludes_only_independently_bound_authority_metadata():
 
 def test_machine_decision_receipt_is_rechecked_before_apply(tmp_path):
     import hashlib
-    from cloud_network_benchmark.terraform_plan import PlanReviewError, _recheck_machine_decision
+    from cloud_network_benchmark.terraform_plan import (
+        PlanReviewError, _recheck_machine_decision)
 
     receipt = {"decision": "approved", "checked_hashes": {"plan_sha256": "abc"}}
     path = tmp_path / "machine-plan-decision.json"
@@ -178,6 +179,55 @@ def test_machine_decision_receipt_is_rechecked_before_apply(tmp_path):
     path.write_text(json.dumps({**receipt, "decision": "rejected"}), encoding="utf-8")
     with pytest.raises(PlanReviewError, match="receipt hash"):
         _recheck_machine_decision(path, digest, receipt)
+
+
+def test_machine_decision_persists_exact_binding_under_private_root(tmp_path):
+    import shutil
+    from cloud_network_benchmark.terraform_plan import (
+        PlanReviewError, _persist_machine_decision, _recheck_persisted_machine_decision)
+
+    private_root = tmp_path / "private-entry"
+    private_root.mkdir(mode=0o700)
+    binding = {"root": "/terraform/aws/pair", "plan_sha256": "a" * 64,
+        "state_sha256": "b" * 64, "scope": [{"address": "vm", "actions": ["create"]}]}
+    receipt = {"decision": "approved", "entry_id": "V-S1",
+        "checked_hashes": {"plan_sha256": "a" * 64, "state_sha256": "b" * 64}}
+    path, digest = _persist_machine_decision(private_root, "azure", binding, receipt)
+    assert path.parent == private_root / "machine-plan-decisions" / "azure"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    volatile_review = tmp_path / "azure-attempt-review"
+    volatile_review.mkdir()
+    (volatile_review / "accepted-machine-plan-decision.json").write_text("volatile copy")
+    shutil.rmtree(volatile_review)
+    assert not volatile_review.exists() and path.is_file()
+    _recheck_persisted_machine_decision(path, digest, binding, receipt, "azure")
+    with pytest.raises(FileExistsError):
+        _persist_machine_decision(private_root, "azure", binding, receipt)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    saved["decision"]["decision"] = "rejected"
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    with pytest.raises(PlanReviewError, match="persisted machine decision hash"):
+        _recheck_persisted_machine_decision(path, digest, binding, receipt, "azure")
+
+
+def test_machine_decision_persistence_rejects_outside_or_symlinked_private_root(tmp_path):
+    from cloud_network_benchmark.terraform_plan import PlanReviewError, _persist_machine_decision
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    linked_root = tmp_path / "linked-private-root"
+    linked_root.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(PlanReviewError, match="absolute non-symlink"):
+        _persist_machine_decision(linked_root, "aws", {}, {})
+
+    private_root = tmp_path / "private-entry"
+    private_root.mkdir()
+    decision_root = private_root / "machine-plan-decisions"
+    decision_root.mkdir(mode=0o700)
+    (decision_root / "aws").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(PlanReviewError, match="private regular directory"):
+        _persist_machine_decision(private_root, "aws", {}, {})
 
 
 def test_provider_factory_handoff_is_paired_only_and_preserves_manual_default(tmp_path):

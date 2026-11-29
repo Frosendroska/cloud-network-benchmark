@@ -148,6 +148,54 @@ def _recheck_machine_decision(path: Path, expected_sha256: str, expected: dict[s
     _same(saved, expected, "machine plan decision receipt")
 
 
+def _persist_machine_decision(private_root: Path, provider: str,
+        binding: dict[str, Any], receipt: dict[str, Any]) -> tuple[Path, str]:
+    """Store the accepted decision below the immutable entry private root."""
+    root = Path(private_root)
+    if (not root.is_absolute() or root.is_symlink() or not root.is_dir()
+            or any(parent.is_symlink() for parent in root.parents)):
+        raise PlanReviewError("machine decision private root must be an absolute non-symlink directory")
+    if provider not in {"aws", "azure", "gcp"}:
+        raise PlanReviewError("machine decision provider is unsupported")
+    root = root.resolve(strict=True)
+    directory = root / "machine-plan-decisions"
+    provider_directory = directory / provider
+    for target in (directory, provider_directory):
+        try:
+            target.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        if target.is_symlink() or not target.is_dir():
+            raise PlanReviewError("machine decision directory is not a private regular directory")
+        if target.stat().st_mode & 0o777 != 0o700:
+            raise PlanReviewError("machine decision directory permissions are not private")
+    binding_sha256 = hashlib.sha256(_json(binding)).hexdigest()
+    receipt_bytes = _json(receipt)
+    document = {"schema_version": 1, "provider": provider,
+        "binding_sha256": binding_sha256, "binding": binding,
+        "decision_sha256": hashlib.sha256(receipt_bytes).hexdigest(),
+        "decision": receipt}
+    path = provider_directory / f"{binding_sha256}.json"
+    _private(path, _json(document))
+    return path, _hash(path)
+
+
+def _recheck_persisted_machine_decision(path: Path, expected_sha256: str,
+        binding: dict[str, Any], receipt: dict[str, Any], provider: str) -> None:
+    """Verify the canonical durable copy still contains the exact binding and decision."""
+    _same(_hash(path), expected_sha256, "persisted machine decision hash")
+    try:
+        saved = json.loads(path.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PlanReviewError("persisted machine decision is unreadable before apply") from exc
+    expected_receipt = _json(receipt)
+    expected = {"schema_version": 1, "provider": provider,
+        "binding_sha256": hashlib.sha256(_json(binding)).hexdigest(),
+        "binding": binding, "decision_sha256": hashlib.sha256(expected_receipt).hexdigest(),
+        "decision": receipt}
+    _same(saved, expected, "persisted machine decision")
+
+
 def _fields(actual: dict, expected: dict, label: str) -> None:
     for key, value in expected.items():
         _same(actual.get(key), value, f"{label}.{key}")
@@ -452,6 +500,8 @@ def reviewed_apply(request: CommandRequest, run: Callable[[CommandRequest], Comm
                    "source_sha256": sources_hash, "scope": scope}
         machine_decision_path = None
         machine_decision_sha256 = None
+        persisted_machine_decision_path = None
+        persisted_machine_decision_sha256 = None
         if machine_authority is not None:
             review_window = review_seconds if review_seconds > 0 else request.timeout_seconds
             review_deadline = min(deadline, time.monotonic() + review_window)
@@ -477,6 +527,9 @@ def reviewed_apply(request: CommandRequest, run: Callable[[CommandRequest], Comm
             machine_decision_path = directory / "machine-plan-decision.json"
             _private(machine_decision_path, _json(receipt))
             machine_decision_sha256 = _hash(machine_decision_path)
+            (persisted_machine_decision_path,
+                persisted_machine_decision_sha256) = _persist_machine_decision(
+                    Path(machine_authority["private_root"]), provider, binding, receipt)
         else:
             if review_admission_path is not None:
                 lock_fd = _review_admission_lock(review_admission_path, review_runtime_deadline)
@@ -509,6 +562,8 @@ def reviewed_apply(request: CommandRequest, run: Callable[[CommandRequest], Comm
             raise PlanReviewError("original apply deadline elapsed or review cutoff/cancellation before acceptance")
         if machine_authority is not None:
             _recheck_machine_decision(machine_decision_path, machine_decision_sha256, receipt)
+            _recheck_persisted_machine_decision(persisted_machine_decision_path,
+                persisted_machine_decision_sha256, binding, receipt, provider)
         _private(directory / ("accepted-review.json" if machine_authority is None
             else "accepted-machine-plan-decision.json"), _json(receipt))
         if lock_fd is not None:
