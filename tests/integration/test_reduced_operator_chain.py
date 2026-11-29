@@ -454,6 +454,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     native_history_bytes = None
     native_funding_base = None
     native_funding_totals = None
+    standing_production_consumed = None
     continuation_source_path = os.environ.get("CNB_O3_CONTINUATION_SOURCE_PATH")
     guard_correction_path = os.environ.get("CNB_O3_LEGACY_USD_GUARD_SOURCE_PATH")
     retry_cap_removal_path = os.environ.get("CNB_O4_RETRY_CAP_REMOVAL_SOURCE_PATH")
@@ -929,16 +930,24 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             total_limit="300", working_limit="250", protected_buffer="50")
         candidate_cost_payload = campaign_inputs._cost_payload(settings, repository_root,
             stage="acceptance", draft=True)
-        with localcontext() as decimal_context:
-            decimal_context.prec = 80
-            candidate_additions = dict.fromkeys(native_funding_base, Decimal("0"))
-            for config_id in ("exp-903-acceptance", "exp-003-acceptance"):
-                for provider_row in candidate_cost_payload["provider_run_envelope_templates"][config_id].values():
-                    for component in provider_row["components"].values():
-                        bucket = component["funding_bucket"]
-                        if bucket not in candidate_additions:
-                            raise AssertionError("candidate run envelope names an unconfigured funding bucket")
-                        candidate_additions[bucket] += Decimal(component["amount_usd"])
+        # Preserve the production plan's bucket accumulation order and default
+        # Decimal context. A higher-precision independent sum can differ from
+        # the actual per-plan funding by a final Decimal unit.
+        candidate_additions = dict.fromkeys(native_funding_base, Decimal("0"))
+        for config_id in ("exp-903-acceptance", "exp-003-acceptance"):
+            parent_funding = {}
+            for provider_row in candidate_cost_payload["provider_run_envelope_templates"][config_id].values():
+                for component in provider_row["components"].values():
+                    bucket = component["funding_bucket"]
+                    if bucket not in candidate_additions:
+                        raise AssertionError("candidate run envelope names an unconfigured funding bucket")
+                    parent_funding[bucket] = parent_funding.get(bucket, Decimal("0")) + Decimal(
+                        component["amount_usd"])
+            # build_admission_request first reduces each parent's provider
+            # envelopes into plan.funding, then this fixture sums those parent
+            # mappings. Preserve that exact order for Decimal equivalence.
+            for bucket, amount_value in parent_funding.items():
+                candidate_additions[bucket] += amount_value
         if v2_pair_reuse_temp:
             expected_reuse = reusable_by_bucket
             # Match reconcile_cost_source's production-order accumulation and
@@ -966,26 +975,30 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             # derive source totals from actual still-consumed commitments plus
             # the requested pair target, allowing the returned primary surplus
             # to be withdrawn through the same reconciliation transaction.
-            with localcontext() as decimal_context:
-                decimal_context.prec = 80
-                if standing_corrected_temp:
-                    consumed = dict.fromkeys(native_funding_base, Decimal("0"))
-                    for record in retained.get("reservations", {}).values():
-                        for bucket, amount_value in record.get("funding_moves", {}).items():
-                            released = Decimal(str(record.get("released_by_bucket", {}).get(bucket, "0")))
-                            consumed[bucket] = consumed.get(bucket, Decimal("0")) + max(
-                                Decimal(str(amount_value)) - released, Decimal("0"))
+            if standing_corrected_temp:
+                consumed = dict.fromkeys(native_funding_base, Decimal("0"))
+                for record in retained.get("reservations", {}).values():
+                    for bucket, amount_value in record.get("funding_moves", {}).items():
+                        released = Decimal(str(record.get("released_by_bucket", {}).get(bucket, "0")))
+                        consumed[bucket] = consumed.get(bucket, Decimal("0")) + max(
+                            Decimal(str(amount_value)) - released, Decimal("0"))
+                standing_production_consumed = consumed
+                # Only source-total addition receives extra precision; the
+                # consumed subtotal above matches reconcile_cost_source's
+                # normal-context accumulation exactly.
+                with localcontext() as decimal_context:
+                    decimal_context.prec = 80
                     native_funding_totals = {bucket: consumed[bucket] + candidate_additions[bucket]
                         for bucket in native_funding_base}
-                else:
-                    current_free = {bucket: Decimal(str(retained.get(
-                        "funding_remaining", {}).get(bucket, "0")))
-                        for bucket in native_funding_base}
-                    standing_funding_increment = {bucket: max(
-                        candidate_additions[bucket] - current_free[bucket], Decimal("0"))
-                        for bucket in native_funding_base}
-                    native_funding_totals = {bucket: native_funding_base[bucket]
-                        + standing_funding_increment[bucket] for bucket in native_funding_base}
+            else:
+                current_free = {bucket: Decimal(str(retained.get(
+                    "funding_remaining", {}).get(bucket, "0")))
+                    for bucket in native_funding_base}
+                standing_funding_increment = {bucket: max(
+                    candidate_additions[bucket] - current_free[bucket], Decimal("0"))
+                    for bucket in native_funding_base}
+                native_funding_totals = {bucket: native_funding_base[bucket]
+                    + standing_funding_increment[bucket] for bucket in native_funding_base}
         else:
             native_funding_totals = {bucket: native_funding_base[bucket] + candidate_additions[bucket]
                 for bucket in native_funding_base}
@@ -1481,6 +1494,18 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         if ({bucket: pair_funding[bucket] for bucket in candidate_additions}
                 != candidate_additions or pair_funding["optional"] != 0):
             raise AssertionError("generated pair component funding differs from the exact candidate shortfall")
+        if standing_corrected_temp:
+            with localcontext() as decimal_context:
+                decimal_context.prec = 80
+                source_target_increment = {bucket: native_funding_totals[bucket]
+                    - standing_production_consumed[bucket] for bucket in native_funding_base}
+            if ({bucket: source_target_increment.get(bucket, Decimal("0"))
+                    for bucket in pair_funding}
+                    != pair_funding):
+                raise AssertionError("corrected source target minus production-order consumed funding differs from actual pair funding")
+            if any(source_target_increment.get(bucket, Decimal("0")) != 0
+                    for bucket in ("tax", "optional")):
+                raise AssertionError("corrected standing target introduced tax or optional funding")
         if standing_snapshot_source_bytes != native_history_bytes:
             raise AssertionError("standing TEMP baseline is not the exact closed1016 byte source")
         original_snapshot_path = Path(native_history_source)
