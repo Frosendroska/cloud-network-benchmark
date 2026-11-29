@@ -1,6 +1,7 @@
 """Synthetic standing-allocation authority tests; never human approval."""
 import hashlib
 import json
+from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -350,6 +351,278 @@ def test_next_successor_rejects_stale_or_changed_bindings(tmp_path, monkeypatch,
 def test_next_successor_production_pins_default_unset():
     assert fc._CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256 is None
     assert fc._CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_LEDGER is None
+
+
+def _fourth_successor_candidate(tmp_path, monkeypatch):
+    prior, state, old_baseline = _next_successor_candidate(tmp_path, monkeypatch)
+    prior_payload = prior.json()
+    baseline_snapshot = _source(tmp_path / "SYNTHETIC-fourth-ledger.json", {
+        "schema_version": 1, "scope_id": "thesis-primary",
+        "revision": old_baseline["revision"] + 1,
+        "cleanup_open": [], "cleanup_blocked": []})
+    baseline = {"revision": old_baseline["revision"] + 1,
+        "sha256": baseline_snapshot.sha256}
+    intent = {"source_sha256": prior.sha256, "stage_id": "TEMP-O35-STAGE",
+        "authority_sha256": "e" * 64, "cost_source_sha256": "d" * 64,
+        "reservation_ids": ["TEMP-O35-P0", "TEMP-O35-P1"]}
+
+    closeout_ref = fc.Source.model_validate(prior_payload["predecessor_closeout"])
+    closeout = closeout_ref.json()
+    original_ref = fc.Source.model_validate(closeout["original_closeout"])
+    original = original_ref.json()
+    original["stage_id"] = intent["stage_id"]
+    original["ledger"].update(revision=baseline["revision"], sha256=baseline["sha256"],
+        snapshot=baseline_snapshot.path, cleanup_open=[], cleanup_blocked=[])
+    original["entries"] = {"TEMP-O35-S1": original["entries"][next(iter(original["entries"]))],
+        "TEMP-O35-S3": original["entries"][next(iter(original["entries"]))]}
+    journal_ref = fc.Source.model_validate(closeout["original_journal"])
+    journal = journal_ref.json()
+    journal["entries"] = {key: {"state": "failed", "result": {"cleanup_open": False}}
+        for key in original["entries"]}
+    journal_source = _source(tmp_path / "SYNTHETIC-fourth-journal.json", journal)
+    original["journal_sha256"] = journal_source.sha256
+    absence_ref = fc.Source.model_validate(closeout["independent_absence"])
+    absence = absence_ref.json()
+    absence["stage_id"] = intent["stage_id"]
+    absence_source = _source(tmp_path / "SYNTHETIC-fourth-absence.json", absence)
+    original["independent_absence"] = {"path": absence_source.path,
+        "sha256": absence_source.sha256, "status": "PASS",
+        "checks": len(absence["rows"])}
+    original_source = _source(tmp_path / "SYNTHETIC-fourth-closeout.json", original)
+    closeout.update(original_closeout=original_source.model_dump(mode="json"),
+        original_journal=journal_source.model_dump(mode="json"),
+        independent_absence=absence_source.model_dump(mode="json"),
+        ledger_snapshot=baseline_snapshot.model_dump(mode="json"))
+    payload = {**prior_payload, "current_closed_ledger": baseline,
+        "prior_working_allocation_source": prior.model_dump(mode="json"),
+        "predecessor_intent": intent,
+        "predecessor_closeout": _source(
+            tmp_path / "SYNTHETIC-fourth-predecessor.json", closeout).model_dump(mode="json")}
+    ref = _source(tmp_path / "SYNTHETIC-fourth-successor.json", payload)
+    monkeypatch.setattr(fc, "_CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256", ref.sha256)
+    monkeypatch.setattr(fc, "_CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER", baseline)
+    state.update(revision=baseline["revision"], cleanup_open=[], cleanup_blocked=[],
+        budget_blocked=[], reservations={key: {"cleanup_open": False,
+            "lifecycle_terminal": True,
+            "provider_cleanup": {p: True for p in ("aws", "azure", "gcp")},
+            "financial_terminal_state": None,
+            "financial": {"stage_id": intent["stage_id"],
+                "authority": {"sha256": intent["authority_sha256"]}}}
+            for key in intent["reservation_ids"]},
+        source_history=[{"continuation_working_allocation": {
+            "source_sha256": prior.sha256, "cost_source_sha256": intent["cost_source_sha256"],
+            "intent": {"stage_id": intent["stage_id"],
+                "authority_sha256": intent["authority_sha256"]}}}])
+    return ref, state, baseline
+
+
+def test_fourth_successor_validates_against_consumed_next_source_and_closed_baseline(
+        tmp_path, monkeypatch):
+    ref, state, baseline = _fourth_successor_candidate(tmp_path, monkeypatch)
+    monkeypatch.setattr(fc, "validate_o32_total_ceiling_amendment_source",
+        lambda *args, **kwargs: args[0])
+    assert fc.validate_continuation_working_allocation_source(ref, **_chain()) == ref
+    fc.validate_continuation_working_allocation_baseline(ref, state=state,
+        raw_sha256=baseline["sha256"], scope_id="thesis-primary")
+
+
+@pytest.mark.parametrize("change", ["source", "baseline", "prior", "history", "open",
+    "baseline_binding", "open_predecessor", "missing_parent", "replayed_intent"])
+def test_fourth_successor_rejects_stale_source_or_predecessor(tmp_path, monkeypatch, change):
+    ref, state, baseline = _fourth_successor_candidate(tmp_path, monkeypatch)
+    monkeypatch.setattr(fc, "validate_o32_total_ceiling_amendment_source",
+        lambda *args, **kwargs: args[0])
+    if change == "source":
+        monkeypatch.setattr(fc, "_CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256", None)
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(ref, **_chain())
+    elif change == "prior":
+        payload = ref.json()
+        payload["predecessor_intent"]["source_sha256"] = "f" * 64
+        changed = _source(tmp_path / "SYNTHETIC-fourth-wrong-prior.json", payload)
+        monkeypatch.setattr(fc, "_CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256",
+            changed.sha256)
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(changed, **_chain())
+    elif change == "baseline_binding":
+        payload = ref.json()
+        payload["current_closed_ledger"] = {**baseline, "revision": baseline["revision"] + 1}
+        changed = _source(tmp_path / "SYNTHETIC-fourth-wrong-baseline.json", payload)
+        monkeypatch.setattr(fc, "_CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256",
+            changed.sha256)
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(changed, **_chain())
+    elif change == "open_predecessor":
+        payload = ref.json()
+        closeout = fc.Source.model_validate(payload["predecessor_closeout"]).json()
+        original = fc.Source.model_validate(closeout["original_closeout"]).json()
+        original["entries"][next(iter(original["entries"]))]["provider_results"]["azure"][
+            "cleanup_state"] = "unknown"
+        closeout["original_closeout"] = _source(
+            tmp_path / "SYNTHETIC-fourth-open-closeout.json", original).model_dump(mode="json")
+        payload["predecessor_closeout"] = _source(
+            tmp_path / "SYNTHETIC-fourth-open-parent.json", closeout).model_dump(mode="json")
+        changed = _source(tmp_path / "SYNTHETIC-fourth-open-source.json", payload)
+        monkeypatch.setattr(fc, "_CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256",
+            changed.sha256)
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(changed, **_chain())
+    else:
+        if change == "baseline":
+            state["revision"] += 1
+        elif change == "history":
+            state["source_history"] = []
+        elif change == "missing_parent":
+            state["reservations"].pop("TEMP-O35-P1")
+        elif change == "replayed_intent":
+            state["source_history"].append(state["source_history"][0])
+        else:
+            state["cleanup_open"] = ["TEMP-O35-P1"]
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_baseline(ref, state=state,
+                raw_sha256=baseline["sha256"], scope_id="thesis-primary")
+
+
+def test_fourth_successor_production_pins_remain_unset():
+    assert fc._CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256 is None
+    assert fc._CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER is None
+
+
+def _successor_after_candidate(tmp_path, prior, previous_baseline, generation):
+    """Build one closed synthetic pair descendant without production pins."""
+    label = f"O{generation}"
+    stage = f"TEMP-{label}-STAGE"
+    reservation_ids = [f"TEMP-{label}-P0", f"TEMP-{label}-P1"]
+    entry_ids = [f"TEMP-{label}-S1", f"TEMP-{label}-S3"]
+    prior_payload = prior.json()
+    snapshot = _source(tmp_path / f"SYNTHETIC-{label}-ledger.json", {
+        "schema_version": 1, "scope_id": "thesis-primary",
+        "revision": previous_baseline["revision"] + 1,
+        "cleanup_open": [], "cleanup_blocked": []})
+    baseline = {"revision": previous_baseline["revision"] + 1,
+        "sha256": snapshot.sha256}
+    intent = {"source_sha256": prior.sha256, "stage_id": stage,
+        "authority_sha256": "e" * 64,
+        "cost_source_sha256": "d" * 64, "reservation_ids": reservation_ids}
+    closeout = fc.Source.model_validate(prior_payload["predecessor_closeout"]).json()
+    original = fc.Source.model_validate(closeout["original_closeout"]).json()
+    original["stage_id"] = stage
+    original["ledger"].update(revision=baseline["revision"], sha256=baseline["sha256"],
+        snapshot=snapshot.path, cleanup_open=[], cleanup_blocked=[])
+    entry_template = deepcopy(next(iter(original["entries"].values())))
+    original["entries"] = {entry_id: deepcopy(entry_template) for entry_id in entry_ids}
+    journal = fc.Source.model_validate(closeout["original_journal"]).json()
+    journal["entries"] = {entry_id: {"state": "failed",
+        "result": {"cleanup_open": False}} for entry_id in entry_ids}
+    journal_source = _source(tmp_path / f"SYNTHETIC-{label}-journal.json", journal)
+    original["journal_sha256"] = journal_source.sha256
+    absence = fc.Source.model_validate(closeout["independent_absence"]).json()
+    absence["stage_id"] = stage
+    absence_source = _source(tmp_path / f"SYNTHETIC-{label}-absence.json", absence)
+    original["independent_absence"] = {"path": absence_source.path,
+        "sha256": absence_source.sha256, "status": "PASS",
+        "checks": len(absence["rows"])}
+    original_source = _source(tmp_path / f"SYNTHETIC-{label}-closeout.json", original)
+    closeout.update(original_closeout=original_source.model_dump(mode="json"),
+        original_journal=journal_source.model_dump(mode="json"),
+        independent_absence=absence_source.model_dump(mode="json"),
+        ledger_snapshot=snapshot.model_dump(mode="json"))
+    payload = {**prior_payload, "current_closed_ledger": baseline,
+        "prior_working_allocation_source": prior.model_dump(mode="json"),
+        "predecessor_intent": intent,
+        "predecessor_closeout": _source(
+            tmp_path / f"SYNTHETIC-{label}-predecessor.json", closeout).model_dump(mode="json")}
+    candidate = _source(tmp_path / f"SYNTHETIC-{label}-successor.json", payload)
+    parent_record = {"cleanup_open": False, "lifecycle_terminal": True,
+        "provider_cleanup": {p: True for p in ("aws", "azure", "gcp")},
+        "financial_terminal_state": None,
+        "financial": {"stage_id": stage, "authority": {"sha256": intent["authority_sha256"]}}}
+    state = {"scope_id": "thesis-primary", "revision": baseline["revision"],
+        "cleanup_open": [], "cleanup_blocked": [], "budget_blocked": [],
+        "reservations": {reservation_id: deepcopy(parent_record)
+            for reservation_id in reservation_ids},
+        "source_history": [{"continuation_working_allocation": {
+            "source_sha256": prior.sha256, "cost_source_sha256": intent["cost_source_sha256"],
+            "intent": {"stage_id": stage, "authority_sha256": intent["authority_sha256"]}}}]}
+    return candidate, state, baseline
+
+
+def _fifth_successor_candidate(tmp_path, monkeypatch):
+    next_source, _state, next_baseline = _next_successor_candidate(tmp_path, monkeypatch)
+    fourth, _fourth_state, fourth_baseline = _successor_after_candidate(
+        tmp_path, next_source, next_baseline, 34)
+    monkeypatch.setattr(fc, "_CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256",
+        fourth.sha256)
+    monkeypatch.setattr(fc, "_CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER",
+        fourth_baseline)
+    monkeypatch.setattr(fc, "validate_o32_total_ceiling_amendment_source",
+        lambda *args, **kwargs: args[0])
+    assert fc.validate_continuation_working_allocation_source(fourth, **_chain()) == fourth
+    fifth, fifth_state, fifth_baseline = _successor_after_candidate(
+        tmp_path, fourth, fourth_baseline, 35)
+    monkeypatch.setattr(fc, "_CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_SHA256",
+        fifth.sha256)
+    monkeypatch.setattr(fc, "_CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER",
+        fifth_baseline)
+    return fifth, fifth_state, fifth_baseline, (next_source, fourth)
+
+
+def test_fifth_successor_uses_fourth_pin_and_closed_baseline(tmp_path, monkeypatch):
+    fifth, state, baseline, prior_generations = _fifth_successor_candidate(tmp_path, monkeypatch)
+    monkeypatch.setattr(fc, "validate_o32_total_ceiling_amendment_source",
+        lambda *args, **kwargs: args[0])
+    assert fifth.json()["prior_working_allocation_source"]["sha256"] == prior_generations[1].sha256
+    assert fc.validate_continuation_working_allocation_source(fifth, **_chain()) == fifth
+    fc.validate_continuation_working_allocation_baseline(fifth, state=state,
+        raw_sha256=baseline["sha256"], scope_id="thesis-primary")
+
+
+@pytest.mark.parametrize("change", ["fifth_pin", "wrong_predecessor", "wrong_baseline",
+    "open_predecessor", "duplicate_intent", "missing_second_parent"])
+def test_fifth_successor_fails_closed_on_unbound_or_ineligible_chain(
+        tmp_path, monkeypatch, change):
+    fifth, state, baseline, _prior_generations = _fifth_successor_candidate(tmp_path, monkeypatch)
+    monkeypatch.setattr(fc, "validate_o32_total_ceiling_amendment_source",
+        lambda *args, **kwargs: args[0])
+    if change == "fifth_pin":
+        monkeypatch.setattr(fc, "_CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_SHA256", None)
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(fifth, **_chain())
+    elif change == "wrong_predecessor":
+        payload = fifth.json()
+        payload["predecessor_intent"]["source_sha256"] = "f" * 64
+        changed = _source(tmp_path / "SYNTHETIC-O35-wrong-predecessor.json", payload)
+        monkeypatch.setattr(fc, "_CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_SHA256",
+            changed.sha256)
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(changed, **_chain())
+    elif change == "wrong_baseline":
+        state["revision"] += 1
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_baseline(fifth, state=state,
+                raw_sha256=baseline["sha256"], scope_id="thesis-primary")
+    elif change == "open_predecessor":
+        state["cleanup_open"] = ["TEMP-O35-P1"]
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_baseline(fifth, state=state,
+                raw_sha256=baseline["sha256"], scope_id="thesis-primary")
+    elif change == "duplicate_intent":
+        state["source_history"].append(deepcopy(state["source_history"][0]))
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_baseline(fifth, state=state,
+                raw_sha256=baseline["sha256"], scope_id="thesis-primary")
+    else:
+        state["reservations"].pop("TEMP-O35-P1")
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_baseline(fifth, state=state,
+                raw_sha256=baseline["sha256"], scope_id="thesis-primary")
+
+
+def test_fifth_successor_pin_defaults_unset_and_keeps_prior_pins():
+    assert fc._CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256 is None
+    assert fc._CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER is None
+    assert fc._CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_SHA256 is None
+    assert fc._CONTINUATION_FIFTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER is None
 
 
 def test_successor_source_is_separately_pinned_and_binds_latest_closed_predecessor(
