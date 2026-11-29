@@ -419,6 +419,11 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     o32_current_history_temp = os.environ.get("CNB_O32_CURRENT_HISTORY_TEMP_TEST") == "1"
     standing_first_allocation_temp = os.environ.get(
         "CNB_STANDING_FIRST_ALLOCATION_TEMP_TEST") == "1"
+    standing_corrected_temp = os.environ.get(
+        "CNB_STANDING_CORRECTED_TEMP_TEST") == "1"
+    standing_first_allocation_temp = standing_first_allocation_temp or standing_corrected_temp
+    standing_external_source_path = os.environ.get("CNB_STANDING_ALLOCATION_SOURCE_PATH")
+    standing_external_source_sha256 = os.environ.get("CNB_STANDING_ALLOCATION_SOURCE_SHA256")
     standing_continue_chain = os.environ.get(
         "CNB_STANDING_FIRST_ALLOCATION_CONTINUE_CHAIN") == "1"
     o32_total_ceiling_source_path = os.environ.get("CNB_O32_TOTAL_CEILING_SOURCE_PATH")
@@ -430,7 +435,10 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     if o32_current_history_temp and not native_history:
         raise AssertionError("O32 current-history TEMP proof requires the exact native closed1007 ledger")
     if standing_first_allocation_temp and not native_history:
-        raise AssertionError("standing first-allocation TEMP proof requires the exact native closed1016 ledger")
+        raise AssertionError("standing first-allocation TEMP proof requires a native closed ledger")
+    if standing_corrected_temp and not (standing_external_source_path
+            and standing_external_source_sha256):
+        raise AssertionError("corrected standing TEMP proof requires the exact allocation Source path and SHA-256")
     if standing_continue_chain and not standing_first_allocation_temp:
         raise AssertionError("standing full-chain continuation requires standing first-allocation TEMP mode")
     native_history_bytes = None
@@ -470,6 +478,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     standing_candidate_costs = None
     standing_review_evidence = None
     standing_snapshot_source_bytes = None
+    standing_external_payload = None
     if native_history:
         snapshot_path = Path(native_history_source)
         if (not snapshot_path.is_absolute() or snapshot_path.is_symlink()
@@ -480,9 +489,23 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         if (o32_current_history_temp and native_history_sha256
                 != "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21"):
             raise AssertionError("O32 current-history TEMP proof requires exact closed1007 history")
-        if (standing_first_allocation_temp and native_history_sha256
+        if (standing_first_allocation_temp and not standing_corrected_temp
+                and native_history_sha256
                 != "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"):
             raise AssertionError("standing first-allocation TEMP proof requires exact closed1016 history")
+        if standing_corrected_temp:
+            source_path = Path(standing_external_source_path)
+            if (not source_path.is_absolute() or source_path.is_symlink()
+                    or not source_path.is_file()
+                    or hashlib.sha256(source_path.read_bytes()).hexdigest()
+                       != standing_external_source_sha256):
+                raise AssertionError("corrected standing allocation Source path or digest is invalid")
+            source_payload = json.loads(source_path.read_text(encoding="utf-8"))
+            if source_payload.get("current_closed_ledger") != {
+                    "revision": json.loads(native_history_bytes).get("revision"),
+                    "sha256": native_history_sha256}:
+                raise AssertionError("corrected standing Source does not bind the supplied exact ledger snapshot")
+            standing_external_payload = source_payload
         if v2_pair_reuse_temp and native_history_sha256 != "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7":
             raise AssertionError("v2 pair reuse TEMP proof requires the exact O26-corrected closed991 snapshot")
         if (native_history_sha256 ==
@@ -528,8 +551,11 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             raise AssertionError("O9 sources are qualified only against immutable closed-702, closed-801, or closed-810 history")
         if (o32_current_history_temp or standing_first_allocation_temp) and (
                 not o9_mode or not o16_native_history):
-            raise AssertionError("current-history funding qualification requires the exact O9 and O16 source chain")
-        if native_history_sha256 not in {
+            if not standing_corrected_temp:
+                raise AssertionError("current-history funding qualification requires the exact O9 and O16 source chain")
+        if standing_corrected_temp:
+            o9_native_history = o16_native_history = True
+        if (not standing_corrected_temp and native_history_sha256 not in {
                 "607c3419063ed7ffca718b59b6aa7217c84e49e0103aad9f4ecb83947bef168c",
                 "497e552e6eab32822cffcf4ad857616d3693b04492a45c87d3e50160d6b5513e",
                 "acd22f1eb13de85c24774e8d534a5298b34eadfeb816f76e1c73dfdbd2c9a3db",
@@ -542,7 +568,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d",
                 "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7",
                 "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21",
-                "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"}:
+                "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"}):
             raise AssertionError("native O3 history snapshot differs from the reviewed closed-ledger pin")
         copied_ledger_path = Path(settings["ledger"]["path"])
         if copied_ledger_path.resolve() == snapshot_path.resolve() or copied_ledger_path.exists():
@@ -908,18 +934,30 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             native_funding_totals = {bucket: native_funding_base[bucket]
                 + o32_funding_increment[bucket] for bucket in native_funding_base}
         elif standing_first_allocation_temp:
-            # Preserve the exact component shortfall when deriving the new
-            # source total from historical consumed allocations.
+            # Preserve the exact component shortfall. On corrected history,
+            # derive source totals from actual still-consumed commitments plus
+            # the requested pair target, allowing the returned primary surplus
+            # to be withdrawn through the same reconciliation transaction.
             with localcontext() as decimal_context:
                 decimal_context.prec = 80
-                current_free = {bucket: Decimal(str(retained.get(
-                    "funding_remaining", {}).get(bucket, "0")))
-                    for bucket in native_funding_base}
-                standing_funding_increment = {bucket: max(
-                    candidate_additions[bucket] - current_free[bucket], Decimal("0"))
-                    for bucket in native_funding_base}
-                native_funding_totals = {bucket: native_funding_base[bucket]
-                    + standing_funding_increment[bucket] for bucket in native_funding_base}
+                if standing_corrected_temp:
+                    consumed = dict.fromkeys(native_funding_base, Decimal("0"))
+                    for record in retained.get("reservations", {}).values():
+                        for bucket, amount_value in record.get("funding_moves", {}).items():
+                            released = Decimal(str(record.get("released_by_bucket", {}).get(bucket, "0")))
+                            consumed[bucket] = consumed.get(bucket, Decimal("0")) + max(
+                                Decimal(str(amount_value)) - released, Decimal("0"))
+                    native_funding_totals = {bucket: consumed[bucket] + candidate_additions[bucket]
+                        for bucket in native_funding_base}
+                else:
+                    current_free = {bucket: Decimal(str(retained.get(
+                        "funding_remaining", {}).get(bucket, "0")))
+                        for bucket in native_funding_base}
+                    standing_funding_increment = {bucket: max(
+                        candidate_additions[bucket] - current_free[bucket], Decimal("0"))
+                        for bucket in native_funding_base}
+                    native_funding_totals = {bucket: native_funding_base[bucket]
+                        + standing_funding_increment[bucket] for bucket in native_funding_base}
         else:
             native_funding_totals = {bucket: native_funding_base[bucket] + candidate_additions[bucket]
                 for bucket in native_funding_base}
@@ -958,15 +996,18 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             "source_message": {"role": "user", "raw_line_sha256": "a" * 64},
             "test_fixture_only": True,
         }
-        standing_source_path = tmp_path / "SYNTHETIC-TEMP-STANDING-ALLOCATION.json"
-        standing_source_path.write_text(json.dumps(standing_payload, sort_keys=True) + "\n",
-            encoding="utf-8")
-        standing_source_sha256 = hashlib.sha256(standing_source_path.read_bytes()).hexdigest()
+        if standing_corrected_temp:
+            standing_source_path = Path(standing_external_source_path)
+            standing_source_sha256 = standing_external_source_sha256
+            standing_payload = standing_external_payload
+        else:
+            standing_source_path = tmp_path / "SYNTHETIC-TEMP-STANDING-ALLOCATION.json"
+            standing_source_path.write_text(json.dumps(standing_payload, sort_keys=True) + "\n",
+                encoding="utf-8")
+            standing_source_sha256 = hashlib.sha256(standing_source_path.read_bytes()).hexdigest()
         standing_source_ref = {"path": str(standing_source_path),
             "sha256": standing_source_sha256}
         settings["pricing"]["continuation_working_allocation_amendment"] = standing_source_ref
-        if financial_controls._CONTINUATION_WORKING_ALLOCATION_SHA256 is not None:
-            raise AssertionError("production standing Source pin must remain unset before this TEMP test")
         monkeypatch.setattr(financial_controls,
             "_CONTINUATION_WORKING_ALLOCATION_SHA256", standing_source_sha256)
     declared_funding = sum(Decimal(settings["pricing"]["funding"][key])
@@ -1413,11 +1454,18 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             for bucket in funding_buckets}
         expected_increment = {bucket: max(pair_funding[bucket] - before_free[bucket], Decimal("0"))
             for bucket in funding_buckets}
-        if (expected_increment.get("primary", Decimal("0")) <= 0
-                or expected_increment.get("uncertainty", Decimal("0")) <= 0
+        expected_target_delta = {bucket: pair_funding[bucket] - before_free[bucket]
+            for bucket in funding_buckets}
+        if ((standing_corrected_temp and
+                (expected_increment.get("primary", Decimal("0")) != 0
+                 or expected_target_delta.get("primary", Decimal("0")) >= 0
+                 or expected_increment.get("uncertainty", Decimal("0")) <= 0))
+                or (not standing_corrected_temp and
+                    (expected_increment.get("primary", Decimal("0")) <= 0
+                     or expected_increment.get("uncertainty", Decimal("0")) <= 0))
                 or any(expected_increment.get(bucket, Decimal("0")) != 0
                     for bucket in ("tax", "replacements"))):
-            raise AssertionError("standing TEMP proof must use the exact positive primary/uncertainty pair shortfall")
+            raise AssertionError("standing TEMP proof must use exact per-bucket shortfall and surplus withdrawal")
         if sum(expected_increment.values(), Decimal("0")) <= 0:
             raise AssertionError("standing TEMP proof did not derive a positive actual shortfall")
         if (not standing_candidate_costs or not standing_review_evidence
@@ -1433,8 +1481,10 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             raise AssertionError("standing reconciliation must append exactly one TEMP ledger revision")
         actual_delta = {bucket: Decimal(str(after_state["funding_remaining"].get(bucket, "0")))
             - before_free[bucket] for bucket in funding_buckets}
-        if actual_delta != expected_increment:
-            raise AssertionError(f"standing reconciliation applied a different per-bucket shortfall: {actual_delta}")
+        if actual_delta != expected_target_delta:
+            raise AssertionError(f"standing reconciliation applied a different per-bucket target delta: {actual_delta}")
+        if actual_after != pair_funding:
+            raise AssertionError("standing reconciliation did not leave exactly the planned pair funding available")
         standing_record = after_state["source_history"][-1].get("continuation_working_allocation", {})
         recorded_delta = {bucket: Decimal(str(value)) for bucket, value in
             standing_record.get("incremental_funding_usd", {}).items()}

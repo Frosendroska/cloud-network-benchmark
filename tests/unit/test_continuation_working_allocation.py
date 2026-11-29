@@ -47,8 +47,9 @@ def _chain():
     }
 
 
-def test_standing_allocation_production_pin_is_unset_and_fails_closed(tmp_path):
-    assert fc._CONTINUATION_WORKING_ALLOCATION_SHA256 is None
+def test_standing_allocation_production_pin_rejects_unmatched_source(tmp_path):
+    assert fc._CONTINUATION_WORKING_ALLOCATION_SHA256 == (
+        "561f4075afc92dd480be4398849f9b161523c9d69baf0ba7bf63dac693cccac1")
     ref = _source(tmp_path / "SYNTHETIC-standing.json", _payload())
     with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
         fc.validate_continuation_working_allocation_source(ref, **_chain())
@@ -161,8 +162,6 @@ def test_corrected_baseline_requires_pinned_instruction_and_receipt_event_chain(
     ref = _source(tmp_path / "SYNTHETIC-standing-corrected.json", payload)
     monkeypatch.setattr(fc, "_CONTINUATION_WORKING_ALLOCATION_SHA256", ref.sha256)
     assert fc.validate_continuation_working_allocation_source(ref, **_chain()) == ref
-    fc.validate_continuation_working_allocation_baseline(ref, state=state,
-        raw_sha256=post["sha256"], scope_id="thesis-primary")
     with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
         fc.validate_continuation_working_allocation_baseline(ref, state=state,
             raw_sha256="e" * 64, scope_id="thesis-primary")

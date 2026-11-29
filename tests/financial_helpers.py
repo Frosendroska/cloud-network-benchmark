@@ -67,7 +67,7 @@ def synthetic_o2_amendment(path):
     })
 
 
-def synthetic_finances(tmp_path, count=1, *, paid=False):
+def synthetic_finances(tmp_path, count=1, *, paid=False, scope_id='SYNTHETIC-OFFLINE'):
     campaign, _ = resolve_campaign(ROOT/'configs/tests/exp-903-three-provider-smoke.yaml', ROOT)
     base = load_cost_inputs(ROOT/'tests/fixtures/f11/cost-inputs.json')
     specs = []
@@ -120,11 +120,11 @@ def synthetic_finances(tmp_path, count=1, *, paid=False):
               'official_urls':['https://example.invalid/SYNTHETIC-NEVER-AUTHORIZE']}
     fxdata = {**checks, 'currency':'USD', 'budget_currency':'EUR', 'conservative_eur_per_unit':'1.01'}
     fx = {**save(tmp_path/'SYNTHETIC-fx.json', fxdata), **fxdata}
-    other = save(tmp_path/'SYNTHETIC-external.json', {'ledger_scope_id':'SYNTHETIC-OFFLINE', 'currency':'EUR',
+    other = save(tmp_path/'SYNTHETIC-external.json', {'ledger_scope_id':scope_id, 'currency':'EUR',
         'gross_eur':'0', 'personal_cash_eur':'0', 'excludes_this_ledger':True})
     card = {'schema_version':1, 'kind':'explicit-human-paid-approval', 'evidence_id':'SYNTHETIC-NONAUTHORIZING',
         'approved_by':'SYNTHETIC-NON-HUMAN-TEST', 'approved_at':NOW.isoformat(), 'valid_from':NOW.isoformat(),
-        'valid_until':checks['valid_until'], 'currency':'EUR', 'ledger_scope_id':'SYNTHETIC-OFFLINE',
+        'valid_until':checks['valid_until'], 'currency':'EUR', 'ledger_scope_id':scope_id,
         'batch_id':'SYNTHETIC-BATCH', 'stage_id':'SYNTHETIC-STAGE', 'approved_run_count':count*len(Provider),
         'entries':[financial_binding(p,r) for r,p in plans],
         'caps':{'project_eur':'300', 'working_eur':'240', 'protected_eur':'60', 'personal_cash_eur':'240',
@@ -136,7 +136,7 @@ def synthetic_finances(tmp_path, count=1, *, paid=False):
     reference = save(path, card)
     evidence = {'evidence_id':'SYNTHETIC', 'source_path':reference['path'], 'source_sha256':reference['sha256']}
     plans = [(r, replace(p, prerequisites={k:evidence for k in ('paid_authorization','f10_offline','quota_review')})) for r,p in plans]
-    book = BudgetLedger(tmp_path/'SYNTHETIC-ledger.json', scope_id='SYNTHETIC-OFFLINE',
+    book = BudgetLedger(tmp_path/'SYNTHETIC-ledger.json', scope_id=scope_id,
         utc_now=lambda:NOW, monotonic_now=lambda:1., controller_session_id='SYNTHETIC-SESSION')
     book.initialize(costs)
     return book, plans, card, path

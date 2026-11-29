@@ -279,7 +279,7 @@ _O32_NEXT_PAIR_FUNDING_USD = {
     'primary': Decimal('11.6266'), 'uncertainty': Decimal('3.4790'),
     'tax': Decimal('0'), 'replacements': Decimal('0'), 'total': Decimal('15.1056'),
 }
-_CONTINUATION_WORKING_ALLOCATION_SHA256: str | None = None
+_CONTINUATION_WORKING_ALLOCATION_SHA256: str | None = "561f4075afc92dd480be4398849f9b161523c9d69baf0ba7bf63dac693cccac1"
 _CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256 = 'ce032ba8f2a6967d1f38c8eef39355454a48c6bb0459fe16a150f0ff1c5a35b2'
 _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256 = 'ae762a8c5db01f76e797e1dd0fa0834d8026510a97ad2ad836c77a06b59a2ff2'
 _CURRENT_LEDGER_NEXT_INSTRUCTION_PATH = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
@@ -429,57 +429,28 @@ def validate_continuation_working_allocation_baseline(ref: Source, *, state: Map
         record = state.get('reservations', {}).get(reservation_id)
         if not isinstance(record, Mapping):
             raise FinancialError('financial_amendment_invalid')
-        event_payload = event.get('payload')
-        if (not isinstance(event_payload, Mapping)
-                or event.get('digest') != hashlib.sha256(
-                    json.dumps(event_payload, sort_keys=True).encode()).hexdigest()
-                or event_payload.get('event_type') != 'partial_liability_revalued'
-                or event_payload.get('reservation_id') != reservation_id
-                or event_payload.get('expected_ledger_sha256')
-                    != receipt.get('pre_correction_closed_ledger', {}).get('sha256')
-                or record.get('partial_liability_revaluation') != {
-                    'event_id': event_id, 'payload': event_payload}
-                or record.get('cleanup_open') is not False
-                or record.get('lifecycle_terminal') is not True
-                or record.get('creation_claims') or record.get('expiry_registered')
-                or any(row.get('final') for row in record.get('provider_billing', {}).values())):
-            raise FinancialError('financial_amendment_invalid')
         try:
-            approval_ref = Source.model_validate(event_payload.get('approval_source'))
-            evidence_ref = Source.model_validate(event_payload.get('evidence_source'))
-            approval = approval_ref.json()
-            evidence_ref.json()
-            batch_key = event_payload.get('batch_idempotency_key')
-            idem = str(batch_key) + ':' + reservation_id if batch_key is not None else str(
-                approval.get('idempotency_key', ''))
-            expected_event_id = 'partial-liability-revaluation:' + reservation_id + ':' + hashlib.sha256(
-                idem.encode()).hexdigest()[:16]
+            verified = _verified_partial_liability_revaluation(record, state, scope_id=scope_id)
         except Exception:
             raise FinancialError('financial_amendment_invalid') from None
-        if (not idem or event_id != expected_event_id
-                or not isinstance(event_payload.get('removed_by_bucket'), Mapping)
-                or not event_payload.get('removed_by_bucket')
-                or event_payload.get('funding_disposition') != 'return_to_remaining'
-                or sum((amount(v) for v in event_payload['removed_by_bucket'].values()), Decimal(0)) <= 0):
+        event_payload = event.get('payload')
+        if (verified is None or not isinstance(event_payload, Mapping)
+                or record.get('partial_liability_revaluation', {}).get('event_id') != event_id
+                or event_payload.get('expected_ledger_sha256')
+                    != receipt.get('pre_correction_closed_ledger', {}).get('sha256')
+                or verified.get('funding_disposition') != 'return_to_remaining'
+                or set(verified.get('removed_by_bucket', {})) != {'primary'}
+                or sum(verified['removed_by_bucket'].values(), Decimal(0)) <= 0):
             raise FinancialError('financial_amendment_invalid')
-        removed = {key: amount(value) for key, value in event_payload['removed_by_bucket'].items()}
-        if (set(removed) - {'primary'} or any(value <= 0 for value in removed.values())):
+        try:
+            direct_source = Source.model_validate(verified.get('direct_human_authority_source'))
+        except Exception:
+            raise FinancialError('financial_amendment_invalid') from None
+        if (direct_source.sha256 != _CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256
+                or direct_source.path != _CURRENT_LEDGER_NEXT_INSTRUCTION_PATH):
             raise FinancialError('financial_amendment_invalid')
-        for bucket, value in removed.items():
-            if bucket not in returned_by_bucket:
-                raise FinancialError('financial_amendment_invalid')
+        for bucket, value in verified['removed_by_bucket'].items():
             returned_by_bucket[bucket] += value
-        prior_by_bucket = {key: amount(value) for key, value in
-            event_payload.get('prior_released_by_bucket', {}).items()}
-        current_by_bucket = {key: amount(value) for key, value in
-            record.get('released_by_bucket', {}).items()}
-        if (any(current_by_bucket.get(key, Decimal(0))
-                    != prior_by_bucket.get(key, Decimal(0)) + value
-                for key, value in removed.items())
-                or amount(record.get('released_usd', '0'))
-                    != amount(event_payload.get('prior_released_usd', '0'))
-                       + sum(removed.values(), Decimal(0))):
-            raise FinancialError('financial_amendment_invalid')
     actual_ids = {event_id for event_id, event in state.get('events', {}).items()
         if isinstance(event, Mapping) and isinstance(event.get('payload'), Mapping)
         and event['payload'].get('event_type') == 'partial_liability_revalued'
@@ -2408,27 +2379,612 @@ def _validate_o3_predecessor_terminal(state: Mapping[str, Any], reservation_id: 
             raise FinancialError('financial_continuation_predecessor_open')
 
 
+def _verified_settlement_amounts(record: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Decimal] | None:
+    """Use lower actuals only after every provider has final sourced billing and closed cleanup."""
+    reservation_id = record.get('reservation_id')
+    providers = set(record.get('plan', {}).get('providers', ()))
+    bills = record.get('provider_billing')
+    if (not providers or not isinstance(bills, Mapping) or set(bills) != providers
+            or record.get('cleanup_open') is not False or record.get('lifecycle_terminal') is not True
+            or record.get('provider_cleanup') != {name: True for name in providers}
+            or reservation_id in state.get('cleanup_open', ())
+            or reservation_id in state.get('cleanup_blocked', ())
+            or reservation_id in state.get('budget_blocked', ())):
+        return None
+    events = state.get('events')
+    if not isinstance(events, Mapping):
+        return None
+    provider_events = {provider: [] for provider in providers}
+    final_events = {}
+    for event_id, candidate in events.items():
+        cp = candidate.get('payload') if isinstance(candidate, Mapping) else None
+        if not isinstance(cp, Mapping) or cp.get('reservation_id') != reservation_id:
+            continue
+        provider = cp.get('provider')
+        if provider in provider_events:
+            provider_events[provider].append(candidate)
+            final_events[event_id] = candidate
+    actuals: dict[str, Decimal] = {}
+    for provider in providers:
+        bill = bills.get(provider)
+        if not isinstance(bill, Mapping) or bill.get('final') is not True:
+            return None
+        event = final_events.get(bill.get('event_id'))
+        payload = event.get('payload') if isinstance(event, Mapping) else None
+        if not isinstance(payload, Mapping):
+            return None
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        try:
+            Source(path=payload.get('source_path', ''), sha256=payload.get('source_sha256', '')).read()
+        except (FinancialError, ValueError, OSError):
+            return None
+        if (event.get('digest') != digest or payload.get('reservation_id') != reservation_id
+                or payload.get('provider') != provider or payload.get('actual') is not True
+                or payload.get('billing_final') is not True
+                or payload.get('billing_amount_kind') != 'cumulative'
+                or payload.get('incurred_usd') is None):
+            return None
+        try:
+            actual = amount(payload['incurred_usd'])
+            if actual != amount(bill.get('actual_usd') or 0):
+                return None
+        except (FinancialError, TypeError, ValueError):
+            return None
+        actuals[provider] = actual
+        cleanup_bound = False
+        for candidate in provider_events[provider]:
+            cp = candidate.get('payload') if isinstance(candidate, Mapping) else None
+            if not isinstance(cp, Mapping) or cp.get('reservation_id') != reservation_id or cp.get('provider') != provider:
+                continue
+            if candidate.get('digest') != hashlib.sha256(json.dumps(cp, sort_keys=True).encode()).hexdigest():
+                continue
+            try:
+                Source(path=cp.get('source_path', ''), sha256=cp.get('source_sha256', '')).read()
+            except (FinancialError, ValueError, OSError):
+                continue
+            if (cp.get('cleanup_verified_absent') is True and cp.get('billable_resources_present') is False
+                    and isinstance(cp.get('absence_evidence_id'), str) and cp.get('absence_evidence_id').strip()
+                    and isinstance(cp.get('absent_resource_ids'), list) and cp.get('absent_resource_ids')
+                    and all(isinstance(item, str) and item.strip() for item in cp.get('absent_resource_ids', []))
+                    and len(set(cp.get('absent_resource_ids', []))) == len(cp.get('absent_resource_ids', []))):
+                cleanup_bound = True
+                break
+        if not cleanup_bound:
+            return None
+    return actuals
+
+
+_PARTIAL_REMOVABLE_COMPONENTS = {
+    'aws': frozenset({'compute', 'addresses', 'disks'}),
+    'azure': frozenset({'compute'}),
+    'gcp': frozenset({'compute', 'addresses', 'disks'}),
+}
+
+# Exact direct user authority for the bounded current-ledger correction and
+# next S1/S3. It authorizes an evidence-bound batch transaction, not launch or
+# provider actions. The machine batch must carry this source reference.
+_PARTIAL_REVALUATION_HUMAN_DECISION_SHA256: str | None = (
+    'ce032ba8f2a6967d1f38c8eef39355454a48c6bb0459fe16a150f0ff1c5a35b2')
+_PARTIAL_REVALUATION_HUMAN_MESSAGE_ID = 'msg_01a226a1-2839-77d3-9967-7a2a7e71ea64'
+_PARTIAL_REVALUATION_HUMAN_RAW_LINE_SHA256 = (
+    'ae762a8c5db01f76e797e1dd0fa0834d8026510a97ad2ad836c77a06b59a2ff2')
+_PARTIAL_REVALUATION_HUMAN_TEXT_SHA256 = (
+    'cf619e7f819e282b486fc26cfd641b3d10229f2d9755d641fd410d5913879154')
+
+
+def _validate_direct_partial_batch_authority(document: Mapping[str, Any]) -> tuple[Source, dict[str, Any]] | None:
+    """Validate one machine batch against the exact direct user authority record."""
+    reference = document.get('human_authority_source')
+    if reference is None:
+        return None
+    source, payload = _source_payload(reference,
+        reason='financial_partial_revaluation_authority_invalid')
+    message = payload.get('source_message')
+    text = payload.get('exact_human_text')
+    if (_PARTIAL_REVALUATION_HUMAN_DECISION_SHA256 is None
+            or source.sha256 != _PARTIAL_REVALUATION_HUMAN_DECISION_SHA256
+            or payload.get('schema_version') != 1
+            or payload.get('kind') != 'genuine-human-current-ledger-correction-and-next-S1-S3'
+            or not isinstance(message, Mapping)
+            or message.get('role') != 'user'
+            or message.get('line') != 9916
+            or message.get('message_id') != _PARTIAL_REVALUATION_HUMAN_MESSAGE_ID
+            or message.get('raw_line_sha256') != _PARTIAL_REVALUATION_HUMAN_RAW_LINE_SHA256
+            or message.get('text_sha256') != _PARTIAL_REVALUATION_HUMAN_TEXT_SHA256
+            or not isinstance(text, str)
+            or hashlib.sha256(text.encode()).hexdigest() != _PARTIAL_REVALUATION_HUMAN_TEXT_SHA256
+            or payload.get('record_creation_applied_funding') is not False
+            or payload.get('record_creation_changed_ledger') is not False
+            or payload.get('record_creation_launched_resources') is not False):
+        raise FinancialError('financial_partial_revaluation_authority_invalid')
+    return source, payload
+
+
+def partial_revaluation_identity_sha256(record: Mapping[str, Any]) -> str:
+    """Hash immutable reservation/cost/authority facts for a partial residual."""
+    plan = record.get('plan', {})
+    envelopes = plan.get('cost_envelopes', {})
+    envelope_identity = {}
+    for provider in plan.get('providers', ()):
+        envelope = envelopes.get(provider, {})
+        envelope_identity[provider] = {
+            'source_path': envelope.get('source_path'),
+            'source_sha256': envelope.get('source_sha256'),
+            'components': {name: {
+                'amount_usd': component.get('amount_usd'),
+                'funding_bucket': component.get('funding_bucket'),
+            } for name, component in sorted(envelope.get('components', {}).items())},
+        }
+    identity = {
+        'reservation_id': record.get('reservation_id'),
+        'reserved_cost_usd': record.get('reserved_cost_usd'),
+        'funding_moves': record.get('funding_moves'),
+        'plan_fingerprint': plan.get('fingerprint'),
+        'providers': sorted(plan.get('providers', ())),
+        'cost_envelopes': envelope_identity,
+        'financial': record.get('financial'),
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _source_payload(reference: Any, *, reason: str) -> tuple[Source, dict[str, Any]]:
+    try:
+        source = Source.model_validate(reference)
+        return source, source.json()
+    except (FinancialError, ValueError, TypeError, OSError):
+        raise FinancialError(reason) from None
+
+
+def _partial_revaluation_components(record: Mapping[str, Any], evidence: Mapping[str, Any],
+                                    *, scope_id: str) -> tuple[dict[str, dict[str, Decimal]], dict[str, Decimal], dict[str, Decimal]]:
+    providers = set(record.get('plan', {}).get('providers', ()))
+    if providers != {'aws', 'azure', 'gcp'}:
+        raise FinancialError('financial_partial_revaluation_invalid')
+    removals = evidence.get('removed_components_by_provider')
+    if not isinstance(removals, Mapping) or set(removals) != providers:
+        raise FinancialError('financial_partial_revaluation_invalid')
+    removed_by_bucket: dict[str, Decimal] = {}
+    removed_by_provider: dict[str, Decimal] = {}
+    residual_usd_by_provider: dict[str, Decimal] = {}
+    envelopes = record['plan']['cost_envelopes']
+    funding = {bucket: amount(value) for bucket, value in record.get('funding_moves', {}).items()}
+    if not funding:
+        raise FinancialError('financial_partial_revaluation_funding_invalid')
+    for provider in sorted(providers):
+        envelope = envelopes.get(provider)
+        if not isinstance(envelope, Mapping):
+            raise FinancialError('financial_partial_revaluation_invalid')
+        components = envelope.get('components')
+        requested = removals.get(provider)
+        if not isinstance(components, Mapping) or not isinstance(requested, Mapping):
+            raise FinancialError('financial_partial_revaluation_invalid')
+        try:
+            if envelope.get('source_kind') == 'provider-price-input':
+                from .admission import load_cost_inputs, _provider_price_source_row
+                request = record.get('request')
+                child_ids = record.get('child_identities')
+                if (not isinstance(request, Mapping) or not isinstance(child_ids, Mapping)
+                        or request.get('source_path') != envelope.get('source_path')
+                        or request.get('source_sha256') != envelope.get('source_sha256')):
+                    raise ValueError('stored request source differs from provider envelope')
+                cost_inputs = load_cost_inputs(Path(envelope['source_path']))
+                if cost_inputs.payload_sha256 != envelope.get('source_sha256'):
+                    raise ValueError('provider price input hash differs from stored envelope')
+                provider_source = _provider_price_source_row(cost_inputs.payload, provider,
+                    config_id=request.get('config_id'), run_id=child_ids.get(provider))
+                public_envelope = {key: value for key, value in envelope.items()
+                    if key not in {'source_path', 'source_sha256'}}
+                if not isinstance(provider_source, Mapping) or dict(provider_source) != public_envelope:
+                    raise ValueError('provider price template differs from stored envelope')
+            elif envelope.get('source_kind') == 'synthetic-test-only':
+                source_payload = Source(path=envelope['source_path'],
+                    sha256=envelope['source_sha256']).json()
+                if source_payload.get('fixture_scope') != 'synthetic-test-only':
+                    raise ValueError('synthetic component source lacks fixture scope')
+                provider_source = source_payload.get('provider_run_envelopes', {}).get(provider)
+            else:
+                raise ValueError('unknown component source kind')
+        except (FinancialError, KeyError, TypeError, ValueError, OSError):
+            raise FinancialError('financial_partial_revaluation_source_invalid') from None
+        if not isinstance(provider_source, Mapping):
+            raise FinancialError('financial_partial_revaluation_source_invalid')
+        source_components = provider_source.get('components')
+        if not isinstance(source_components, Mapping) or {
+                name: {'amount_usd': component.get('amount_usd'),
+                       'funding_bucket': component.get('funding_bucket')}
+                for name, component in source_components.items()} != {
+                name: {'amount_usd': component.get('amount_usd'),
+                       'funding_bucket': component.get('funding_bucket')}
+                for name, component in components.items()}:
+            raise FinancialError('financial_partial_revaluation_source_invalid')
+        removed = Decimal(0)
+        residual = Decimal(0)
+        for name, component in components.items():
+            component_amount = amount(component.get('amount_usd'))
+            if name in requested:
+                if name not in _PARTIAL_REMOVABLE_COMPONENTS[provider]:
+                    raise FinancialError('financial_partial_revaluation_component_forbidden')
+                if amount(requested[name]) != component_amount:
+                    raise FinancialError('financial_partial_revaluation_component_mismatch')
+                bucket = component.get('funding_bucket')
+                if not isinstance(bucket, str) or bucket not in funding:
+                    raise FinancialError('financial_partial_revaluation_funding_invalid')
+                removed_by_bucket[bucket] = removed_by_bucket.get(bucket, Decimal(0)) + component_amount
+                removed += component_amount
+            else:
+                residual += component_amount
+        if set(requested) - set(components):
+            raise FinancialError('financial_partial_revaluation_component_mismatch')
+        if removed <= 0 or residual <= 0:
+            raise FinancialError('financial_partial_revaluation_invalid')
+        removed_by_provider[provider] = removed
+        residual_usd_by_provider[provider] = residual.quantize(Decimal('.0001'), rounding=ROUND_CEILING)
+    for bucket, released in removed_by_bucket.items():
+        stored = record.get('partial_liability_revaluation')
+        stored_payload = stored.get('payload', {}) if isinstance(stored, Mapping) else {}
+        if stored_payload.get('event_type') == 'partial_liability_revalued':
+            already = amount(stored_payload.get('prior_released_by_bucket', {}).get(bucket, '0'))
+        else:
+            already = amount(record.get('released_by_bucket', {}).get(bucket, '0'))
+        if released > funding[bucket] - already:
+            raise FinancialError('financial_partial_revaluation_funding_insufficient')
+    return removed_by_bucket, removed_by_provider, residual_usd_by_provider
+
+
+def validate_partial_revaluation_sources(record: Mapping[str, Any], *, scope_id: str,
+        approval_reference: Any, expected_ledger_sha256: str,
+        allow_batch: bool = False) -> dict[str, Any]:
+    """Validate explicit future approval and source-bound no-VM/fee evidence."""
+    approval_source, document = _source_payload(approval_reference,
+        reason='financial_partial_revaluation_authority_invalid')
+    identity = partial_revaluation_identity_sha256(record)
+    rid = record.get('reservation_id')
+    direct_authority = None
+    is_batch = document.get('kind') == 'explicit-human-partial-liability-revaluation-batch'
+    if is_batch:
+        direct_authority = _validate_direct_partial_batch_authority(document)
+    if (direct_authority is None and (_PARTIAL_REVALUATION_HUMAN_DECISION_SHA256 is None
+            or approval_source.sha256 != _PARTIAL_REVALUATION_HUMAN_DECISION_SHA256)):
+        raise FinancialError('financial_partial_revaluation_human_decision_unpinned')
+    if is_batch:
+        if not allow_batch or document.get('scope_id') != scope_id:
+            raise FinancialError('financial_partial_revaluation_authority_invalid')
+        entries = document.get('entries')
+        entry = entries.get(rid) if isinstance(entries, Mapping) else None
+        if (not isinstance(entry, Mapping)
+                or (direct_authority is not None and len(entries) != 4)):
+            raise FinancialError('financial_partial_revaluation_authority_invalid')
+        if (direct_authority is not None and set(entry) & {
+                'decision', 'authorization_id', 'approved_by', 'approved_at_utc',
+                'valid_from_utc', 'valid_until_utc'}):
+            raise FinancialError('financial_partial_revaluation_authority_invalid')
+        approval = {**document, **entry,
+            'kind': 'explicit-human-partial-liability-revaluation',
+            'reservation_id': rid,
+            'idempotency_key': str(document.get('idempotency_key', '')) + ':' + str(rid)}
+        if direct_authority is not None:
+            authority = direct_authority[1]
+            approval.update({
+                'schema_version': 1,
+                'decision': 'approved',
+                'authorization_id': authority['source_message']['message_id'],
+                'approved_by': 'direct-user-record',
+                'approved_at_utc': authority['decision_timestamp_utc'],
+                'scope_id': document.get('scope_id'),
+                'expected_ledger_sha256': document.get('expected_ledger_sha256'),
+            })
+    else:
+        approval = document
+    try:
+        approved_at = stamp(datetime.fromisoformat(approval['approved_at_utc'].replace('Z', '+00:00')))
+        valid_from = stamp(datetime.fromisoformat(approval['valid_from_utc'].replace('Z', '+00:00')))
+        valid_until = stamp(datetime.fromisoformat(approval['valid_until_utc'].replace('Z', '+00:00')))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise FinancialError('financial_partial_revaluation_authority_invalid') from None
+    if (approval.get('schema_version') != 1
+            or approval.get('kind') != 'explicit-human-partial-liability-revaluation'
+            or approval.get('decision') != 'approved'
+            or not isinstance(approval.get('authorization_id'), str) or not approval['authorization_id'].strip()
+            or not isinstance(approval.get('approved_by'), str) or not approval['approved_by'].strip()
+            or approval.get('scope_id') != scope_id or approval.get('reservation_id') != rid
+            or approval.get('expected_ledger_sha256') != expected_ledger_sha256
+            or approval.get('reservation_identity_sha256') != identity
+            or approved_at < valid_from or approved_at > valid_until or valid_until <= valid_from
+            or not isinstance(approval.get('idempotency_key'), str) or not approval['idempotency_key'].strip()
+            or approval.get('funding_disposition') not in {'return_to_remaining', 'withdraw_from_commitment'}):
+        raise FinancialError('financial_partial_revaluation_authority_invalid')
+    evidence_source, evidence = _source_payload(approval.get('evidence_source'),
+        reason='financial_partial_revaluation_evidence_invalid')
+    if (evidence.get('schema_version') != 1
+            or evidence.get('kind') != 'verified-no-vm-partial-revaluation-evidence'
+            or evidence.get('scope_id') != scope_id or evidence.get('reservation_id') != rid
+            or evidence.get('expected_ledger_sha256') != expected_ledger_sha256
+            or evidence.get('reservation_identity_sha256') != identity
+            or evidence.get('no_creation_proved') is not True
+            or evidence.get('expiry_unregistered') is not True
+            or evidence.get('framework_dispatch_excluded') is not True
+            or evidence.get('cleanup_closed') is not True):
+        raise FinancialError('financial_partial_revaluation_evidence_invalid')
+    providers = set(record.get('plan', {}).get('providers', ()))
+    for collection_name in ('provider_no_vm_sources', 'provider_fee_sources'):
+        rows = evidence.get(collection_name)
+        if not isinstance(rows, Mapping) or set(rows) != providers:
+            raise FinancialError('financial_partial_revaluation_evidence_invalid')
+        for provider in providers:
+            source, payload = _source_payload(rows[provider],
+                reason='financial_partial_revaluation_evidence_invalid')
+            if payload.get('reservation_id') != rid or payload.get('provider') != provider:
+                raise FinancialError('financial_partial_revaluation_evidence_invalid')
+            if collection_name == 'provider_no_vm_sources' and (
+                    payload.get('no_vm_proved') is not True
+                    or payload.get('expiry_unregistered') is not True
+                    or payload.get('framework_dispatch_excluded') is not True):
+                raise FinancialError('financial_partial_revaluation_evidence_invalid')
+            if collection_name == 'provider_fee_sources' and (
+                    payload.get('fee_bound') is not True
+                    or amount(payload.get('maximum_fee_eur')) < 0):
+                raise FinancialError('financial_partial_revaluation_evidence_invalid')
+            if collection_name == 'provider_fee_sources':
+                original_provider_eur = amount(record['financial']['providers_eur'][provider])
+                original_provider_usd = sum((amount(component['amount_usd']) for component in
+                    record['plan']['cost_envelopes'][provider]['components'].values()), Decimal(0))
+                original_provider_usd = original_provider_usd.quantize(Decimal('.0001'), rounding=ROUND_CEILING)
+                retained_margin = max(original_provider_eur - liability(
+                    original_provider_usd * amount(record['financial']['rate'])), Decimal(0))
+                if amount(payload['maximum_fee_eur']) > retained_margin:
+                    raise FinancialError('financial_partial_revaluation_evidence_invalid')
+    removals = evidence.get('removed_components_by_provider')
+    removed_buckets, removed_providers, residual_usd = _partial_revaluation_components(
+        record, evidence, scope_id=scope_id)
+    if direct_authority is not None and set(removed_buckets) != {'primary'}:
+        raise FinancialError('financial_partial_revaluation_funding_invalid')
+    if not isinstance(removals, Mapping):
+        raise FinancialError('financial_partial_revaluation_invalid')
+    total_removed = sum(removed_buckets.values(), Decimal(0))
+    reserved = amount(record['reserved_cost_usd'])
+    stored = record.get('partial_liability_revaluation')
+    stored_payload = stored.get('payload', {}) if isinstance(stored, Mapping) else {}
+    if stored_payload.get('event_type') == 'partial_liability_revalued':
+        prior_released_usd = amount(stored_payload.get('prior_released_usd', '0'))
+        incurred_at_application = amount(stored_payload.get('incurred_usd_at_application'))
+    else:
+        prior_released_usd = amount(record.get('released_usd', '0'))
+        incurred_at_application = amount(record.get('incurred_usd', '0'))
+    if (total_removed <= 0 or total_removed >= reserved
+            or total_removed > max(reserved - incurred_at_application
+                                   - prior_released_usd, Decimal(0))):
+        raise FinancialError('financial_partial_revaluation_funding_insufficient')
+    returned = approval.get('funding_by_bucket')
+    if not isinstance(returned, Mapping):
+        raise FinancialError('financial_partial_revaluation_funding_invalid')
+    normalized_returned = {bucket: amount(value) for bucket, value in returned.items()}
+    if (normalized_returned != removed_buckets
+            or set(normalized_returned) - set(record.get('funding_moves', {}))):
+        raise FinancialError('financial_partial_revaluation_funding_invalid')
+    residual_by_provider = approval.get('residual_providers_eur')
+    financial = record.get('financial', {})
+    if not isinstance(residual_by_provider, Mapping) or set(residual_by_provider) != providers:
+        raise FinancialError('financial_partial_revaluation_invalid')
+    effective_rate = amount(financial.get('rate'))
+    for provider in providers:
+        amount_eur = amount(residual_by_provider[provider])
+        original_eur = amount(financial['providers_eur'][provider])
+        original_usd = sum((amount(component['amount_usd']) for component in
+            record['plan']['cost_envelopes'][provider]['components'].values()), Decimal(0))
+        original_usd = original_usd.quantize(Decimal('.0001'), rounding=ROUND_CEILING)
+        margin = max(original_eur - liability(original_usd * effective_rate), Decimal(0))
+        minimum = liability(residual_usd[provider] * effective_rate) + margin
+        if amount_eur < minimum or amount_eur > original_eur:
+            raise FinancialError('financial_partial_revaluation_residual_invalid')
+    residual_gross = sum((amount(value) for value in residual_by_provider.values()), Decimal(0))
+    original_gross = amount(financial['gross_eur'])
+    if not 0 < residual_gross < original_gross:
+        raise FinancialError('financial_partial_revaluation_residual_invalid')
+    if not record.get('plan', {}).get('providers'):
+        raise FinancialError('financial_partial_revaluation_invalid')
+    if stored_payload.get('event_type') == 'partial_liability_revalued':
+        prior_released_by_bucket = {bucket: amount(value) for bucket, value in
+            stored_payload.get('prior_released_by_bucket', {}).items()}
+    else:
+        prior_released_by_bucket = {bucket: amount(value)
+            for bucket, value in record.get('released_by_bucket', {}).items()}
+    return {
+        'approval_source': approval_source.model_dump(mode='json'),
+        'evidence_source': evidence_source.model_dump(mode='json'),
+        'approval': approval,
+        'evidence': evidence,
+        'removed_by_bucket': removed_buckets,
+        'removed_by_provider': removed_providers,
+        'residual_usd_by_provider': residual_usd,
+        'residual_providers_eur': {provider: amount(value)
+            for provider, value in residual_by_provider.items()},
+        'residual_gross_eur': residual_gross,
+        'residual_reserved_cost_usd': reserved - total_removed,
+        'funding_disposition': approval['funding_disposition'],
+        'valid_from_utc': valid_from,
+        'valid_until_utc': valid_until,
+        'prior_released_usd': prior_released_usd,
+        'prior_released_by_bucket': prior_released_by_bucket,
+        'incurred_usd_at_application': incurred_at_application,
+        'direct_human_authority_source': (direct_authority[0].model_dump(mode='json')
+            if direct_authority is not None else None),
+    }
+
+
+def _verified_partial_liability_revaluation(record: Mapping[str, Any], state: Mapping[str, Any],
+                                             *, scope_id: str) -> dict[str, Any] | None:
+    stored = record.get('partial_liability_revaluation')
+    if stored is None:
+        return None
+    if not isinstance(stored, Mapping):
+        raise FinancialError('financial_partial_revaluation_invalid')
+    rid = record.get('reservation_id')
+    event_id = stored.get('event_id')
+    event = state.get('events', {}).get(event_id) if isinstance(state.get('events'), Mapping) else None
+    payload = event.get('payload') if isinstance(event, Mapping) else None
+    if (not isinstance(event_id, str) or not isinstance(payload, Mapping)
+            or event.get('digest') != hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            or payload.get('event_type') != 'partial_liability_revalued'
+            or payload.get('reservation_id') != rid
+            or payload != stored.get('payload')):
+        raise FinancialError('financial_partial_revaluation_invalid')
+    if (record.get('cleanup_open') is not False or record.get('lifecycle_terminal') is not True
+            or record.get('provider_cleanup') != {provider: True for provider in record['plan']['providers']}
+            or rid in state.get('cleanup_open', ()) or rid in state.get('cleanup_blocked', ())):
+        raise FinancialError('financial_partial_revaluation_invalid')
+    approval_source = payload.get('approval_source')
+    if not isinstance(approval_source, Mapping):
+        raise FinancialError('financial_partial_revaluation_invalid')
+    validated = validate_partial_revaluation_sources(record, scope_id=scope_id,
+        approval_reference=approval_source,
+        expected_ledger_sha256=payload.get('expected_ledger_sha256', ''),
+        allow_batch=True)
+    expected_event_id = 'partial-liability-revaluation:' + rid + ':' + hashlib.sha256(
+        validated['approval']['idempotency_key'].encode()).hexdigest()[:16]
+    if (event_id != expected_event_id
+            or payload.get('approval_source') != validated['approval_source']
+            or payload.get('human_authority_source') != validated['direct_human_authority_source']
+            or payload.get('evidence_source') != validated['evidence_source']
+            or payload.get('reservation_identity_sha256') != partial_revaluation_identity_sha256(record)
+            or payload.get('removed_by_bucket') != {key: str(value) for key, value in
+                sorted(validated['removed_by_bucket'].items())}
+            or payload.get('residual_providers_eur') != {key: str(value) for key, value in
+                sorted(validated['residual_providers_eur'].items())}
+            or payload.get('residual_reserved_cost_usd') != str(validated['residual_reserved_cost_usd'])
+            or payload.get('residual_gross_eur') != str(validated['residual_gross_eur'])
+            or payload.get('funding_disposition') != validated['funding_disposition']
+            or amount(payload.get('prior_released_usd')) != validated['prior_released_usd']
+            or amount(payload.get('incurred_usd_at_application')) != validated['incurred_usd_at_application']
+            or {key: amount(value) for key, value in payload.get('prior_released_by_bucket', {}).items()}
+                != validated['prior_released_by_bucket']):
+        raise FinancialError('financial_partial_revaluation_invalid')
+    preexisting_ids = payload.get('preexisting_event_ids')
+    if (not isinstance(preexisting_ids, list) or len(set(preexisting_ids)) != len(preexisting_ids)
+            or any(not isinstance(item, str) or not item for item in preexisting_ids)
+            or not set(preexisting_ids) <= set(state.get('events', {}))):
+        raise FinancialError('financial_partial_revaluation_invalid')
+    later_released_by_bucket: dict[str, Decimal] = {}
+    later_released_usd = Decimal(0)
+    for later_id, later_event in state.get('events', {}).items():
+        if later_id in preexisting_ids:
+            continue
+        later_payload = later_event.get('payload') if isinstance(later_event, Mapping) else None
+        if (not isinstance(later_payload, Mapping) or later_payload.get('reservation_id') != rid
+                or not isinstance(later_payload.get('released_funding_by_bucket'), Mapping)):
+            continue
+        release_map = later_payload['released_funding_by_bucket']
+        release_total = sum((amount(value) for value in release_map.values()), Decimal(0))
+        if release_total <= 0:
+            continue
+        if (later_event.get('digest') != hashlib.sha256(json.dumps(later_payload, sort_keys=True).encode()).hexdigest()
+                or later_payload.get('provider') not in record['plan']['providers']
+                or later_payload.get('actual') is not True or later_payload.get('billing_final') is not True
+                or later_payload.get('incurred_usd') is None
+                or not later_payload.get('release_evidence_id')
+                or not later_payload.get('release_source_path')
+                or later_payload.get('cleanup_verified_absent') is not True
+                or later_payload.get('billable_resources_present') is not False):
+            raise FinancialError('financial_partial_revaluation_invalid')
+        try:
+            Source(path=later_payload.get('source_path', ''),
+                sha256=later_payload.get('source_sha256', '')).read()
+        except (FinancialError, ValueError, OSError):
+            raise FinancialError('financial_partial_revaluation_invalid') from None
+        for bucket, value in release_map.items():
+            later_released_by_bucket[bucket] = later_released_by_bucket.get(bucket, Decimal(0)) + amount(value)
+        later_released_usd += release_total
+    expected_released_by_bucket = dict(validated['prior_released_by_bucket'])
+    for bucket, value in validated['removed_by_bucket'].items():
+        expected_released_by_bucket[bucket] = expected_released_by_bucket.get(bucket, Decimal(0)) + value
+    for bucket, value in later_released_by_bucket.items():
+        expected_released_by_bucket[bucket] = expected_released_by_bucket.get(bucket, Decimal(0)) + value
+    expected_released_by_bucket = {key: value for key, value in expected_released_by_bucket.items() if value}
+    if ({key: amount(value) for key, value in record.get('released_by_bucket', {}).items()}
+            != expected_released_by_bucket
+            or amount(record.get('released_usd', '0')) != validated['prior_released_usd']
+                + sum(validated['removed_by_bucket'].values(), Decimal(0)) + later_released_usd):
+        raise FinancialError('financial_partial_revaluation_invalid')
+    return validated
+
+
+def record_exposure_eur(record: Mapping[str, Any], financial: Mapping[str, Any], *, rate: Decimal,
+                        settlement_actuals: Mapping[str, Decimal] | None = None,
+                        partial_revaluation: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Return gross and per-provider liability for one already-validated ledger row."""
+    reserved_usd = amount(record['reserved_cost_usd'])
+    incurred_usd = amount(record.get('incurred_usd', 0))
+    retained_margin = max(amount(financial['gross_eur'])
+        - liability(reserved_usd * amount(financial['rate'])), Decimal(0))
+    conservative = max(amount(financial['gross_eur']),
+        liability(max(reserved_usd, incurred_usd) * rate) + retained_margin)
+    provider_amounts: dict[str, Decimal] = {}
+    for provider in record['plan']['providers']:
+        reserved = sum((amount(component['amount_usd']) for component in
+            record['plan']['cost_envelopes'][provider]['components'].values()), Decimal(0))
+        reserved = reserved.quantize(Decimal('.0001'), rounding=ROUND_CEILING)
+        margin = max(amount(financial['providers_eur'][provider])
+            - liability(reserved * amount(financial['rate'])), Decimal(0))
+        if settlement_actuals is None and partial_revaluation is None:
+            billing = record.get('provider_billing', {}).get(provider, {})
+            dollars = max(reserved, amount(billing.get('actual_usd') or 0),
+                amount(billing.get('estimate_usd') or 0))
+            provider_amounts[provider] = max(amount(financial['providers_eur'][provider]),
+                liability(dollars * rate) + margin)
+        elif settlement_actuals is None:
+            billing = record.get('provider_billing', {}).get(provider, {})
+            dollars = max(amount(partial_revaluation['residual_usd_by_provider'][provider]),
+                amount(billing.get('actual_usd') or 0),
+                amount(billing.get('estimate_usd') or 0))
+            provider_amounts[provider] = max(
+                amount(partial_revaluation['residual_providers_eur'][provider]),
+                liability(dollars * rate) + margin)
+        else:
+            provider_amounts[provider] = liability(amount(settlement_actuals[provider]) * rate) + margin
+    if settlement_actuals is not None or partial_revaluation is not None:
+        gross = sum(provider_amounts.values(), Decimal(0))
+    else:
+        gross = conservative
+    return {'gross_eur': gross, 'providers_eur': provider_amounts,
+        'settled': settlement_actuals is not None,
+        'partially_revalued': settlement_actuals is None and partial_revaluation is not None}
+
+
+def derive_record_exposures_eur(state: Mapping[str, Any], *, scope_id: str,
+                                rate: Decimal) -> list[dict[str, Any]]:
+    """Read-only validated per-record exposure projection shared by admission and card drafts."""
+    records = list(state.get('reservations', {}).values())
+    if any(not isinstance(record.get('financial'), dict) for record in records):
+        raise FinancialError('financial_legacy_liability_unconverted')
+    for record in records:
+        validate_stored_commitment(record, scope_id=scope_id)
+    effective_rate = max([amount(rate)] + [amount(r['financial']['rate']) for r in records])
+    rows = []
+    for record in records:
+        financial = record['financial']
+        if record.get('financial_terminal_state') == 'cancelled_unused':
+            continue
+        partial = _verified_partial_liability_revaluation(record, state, scope_id=scope_id)
+        settlement = _verified_settlement_amounts(record, state)
+        exposure = record_exposure_eur(record, financial, rate=effective_rate,
+            settlement_actuals=settlement, partial_revaluation=partial)
+        rows.append({'reservation_id': record.get('reservation_id'),
+            'batch_id': financial['batch_id'], 'stage_id': financial['stage_id'],
+            'financial': financial, **exposure})
+    return rows
+
+
 def check_shared_finances(state: dict, snapshot: dict, *, remaining_usd: Decimal) -> None:
     """Called under the SAME exclusive ledger lock as the USD reservation."""
     records = list(state['reservations'].values())
-    if any(not isinstance(r.get('financial'), dict) for r in records):
-        raise FinancialError('financial_legacy_liability_unconverted')
-    for record in records:
-        validate_stored_commitment(record, scope_id=state['scope_id'])
+    exposures = derive_record_exposures_eur(state, scope_id=state['scope_id'], rate=amount(snapshot['rate']))
     all_prior = [r['financial'] for r in records]
     _validate_o2_batch_identity(all_prior, snapshot)
     if snapshot.get('continuation_authorization') is not None:
         _validate_o3_continuation_history(state, snapshot)
-    prior_records = [r for r in records if r.get('financial_terminal_state') != 'cancelled_unused']
-    prior = [r['financial'] for r in prior_records]
-    records = [r for r in records if r.get('financial_terminal_state') != 'cancelled_unused']
     caps = Caps.model_validate(snapshot['caps'])
-    # Never release original maxima or allow later FX changes to discount old exposure.
+    # Preserve unresolved maxima and apply the highest reviewed FX rate to old exposure.
     rate = max([amount(snapshot['rate'])] + [amount(f['rate']) for f in all_prior])
-    gross = [max(amount(f['gross_eur']),
-        liability(max(amount(r['reserved_cost_usd']), amount(r.get('incurred_usd', 0))) * rate)
-        + max(amount(f['gross_eur']) - liability(amount(r['reserved_cost_usd']) * amount(f['rate'])), Decimal(0)))
-             for r, f in zip(records, prior)]
+    gross = [exposure['gross_eur'] for exposure in exposures]
     external = max([amount(snapshot['external_gross_eur'])] + [amount(f['external_gross_eur']) for f in all_prior])
     cash_external = max([amount(snapshot['external_cash_eur'])] + [amount(f['external_cash_eur']) for f in all_prior])
     future = liability(remaining_usd * rate)
@@ -2441,23 +2997,14 @@ def check_shared_finances(state: dict, snapshot: dict, *, remaining_usd: Decimal
     if cash > ceiling(caps.personal_cash_eur):
         raise FinancialError('financial_cash_ceiling_exceeded')
     for label, cap in [('batch_id', caps.batch_eur), ('stage_id', caps.stage_eur)]:
-        used = sum((g for f, g in zip(prior, gross) if f[label] == snapshot[label]), Decimal(0))
+        used = sum((exposure['gross_eur'] for exposure in exposures
+                    if exposure[label] == snapshot[label]), Decimal(0))
         if used + amount(snapshot['gross_eur']) > ceiling(cap):
             raise FinancialError('financial_' + label + '_ceiling_exceeded')
     for provider, value in snapshot['providers_eur'].items():
         used = Decimal(0)
-        for r, f in zip(records, prior):
-            if provider not in f['providers_eur']:
-                continue
-            reserved = sum((amount(c['amount_usd']) for c in
-                r['plan']['cost_envelopes'][provider]['components'].values()), Decimal(0))
-            reserved = reserved.quantize(Decimal('.0001'), rounding=ROUND_CEILING)
-            billing = r.get('provider_billing', {}).get(provider, {})
-            dollars = max(reserved, amount(billing.get('actual_usd') or 0), amount(billing.get('estimate_usd') or 0))
-            # Preserve the original fixed-fee/rounding margin while revaluing all
-            # unsettled USD exposure at the highest reviewed conservative rate.
-            margin = max(amount(f['providers_eur'][provider]) - liability(reserved * amount(f['rate'])), Decimal(0))
-            used += max(amount(f['providers_eur'][provider]), liability(dollars * rate) + margin)
+        for exposure in exposures:
+            used += amount(exposure['providers_eur'].get(provider, 0))
         if used + amount(value) > ceiling(caps.providers_eur[provider]):
             raise FinancialError('financial_provider_ceiling_exceeded')
 
@@ -2557,6 +3104,15 @@ def validate_stored_commitment(record: dict, *, scope_id: str) -> None:
         except (FinancialError, ValueError, TypeError, KeyError):
             raise FinancialError('financial_ledger_invalid') from None
     Caps.model_validate(f['caps'])
+    partial = record.get('partial_liability_revaluation')
+    if partial is not None:
+        if (not isinstance(partial, Mapping) or not isinstance(partial.get('event_id'), str)
+                or not isinstance(partial.get('payload'), Mapping)
+                or partial['payload'].get('event_type') != 'partial_liability_revalued'
+                or partial['payload'].get('reservation_id') != record.get('reservation_id')
+                or partial['payload'].get('reservation_identity_sha256') != partial_revaluation_identity_sha256(record)
+                or record.get('financial_terminal_state') == 'cancelled_unused'):
+            raise FinancialError('financial_ledger_invalid')
     if (f['scope_id'] != scope_id or set(f['providers_eur']) != set(record['plan']['providers'])
             or amount(f['rate']) <= 0 or amount(f['cash_eur']) != amount(f['gross_eur'])
             or sum((amount(v) for v in f['providers_eur'].values()), Decimal(0)) != amount(f['gross_eur'])
