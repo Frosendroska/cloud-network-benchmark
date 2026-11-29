@@ -314,6 +314,10 @@ _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER: Mapping[str, Any] | None = {'
 # pins remain disabled until Root binds the genuine source and closed history.
 _CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256: str | None = '22b73c39ff13d35314306502b5d0ba282cc8ac30fded06e4c6421b801d963271'
 _CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_LEDGER: Mapping[str, Any] | None = {'revision': 1044, 'sha256': 'f73c62f59fa7c468ccb93074ef477ad4cfd12029ee782b5f069dc7ca88bc325e'}
+# A fourth-generation candidate may follow the consumed NEXT successor. Keep
+# both bindings unset until Root supplies its genuine source and closed ledger.
+_CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256: str | None = '895c5244bc0d25a5696d0684fbcb5a8f4593e889699eea3a99cfbb5a4a36b408'
+_CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER: Mapping[str, Any] | None = {'revision': 1071, 'sha256': 'c1684be69c680cb090139272d9fccaec6ad59eac2b6cb550229e92127529891b'}
 _CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256 = 'ce032ba8f2a6967d1f38c8eef39355454a48c6bb0459fe16a150f0ff1c5a35b2'
 _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256 = 'ae762a8c5db01f76e797e1dd0fa0834d8026510a97ad2ad836c77a06b59a2ff2'
 _CURRENT_LEDGER_NEXT_INSTRUCTION_PATH = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
@@ -346,6 +350,19 @@ def validate_continuation_working_allocation_source(
         ref: Source, *, total_ceiling_amendment: Source,
         prior_budget_amendment: Source, prior_ceiling_amendment: Source) -> Source:
     """Validate a separate standing Source without replaying O32's consumed top-up."""
+    if (isinstance(ref, Source)
+            and _CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256 is not None
+            and ref.sha256 == _CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256):
+        return _validate_continuation_successor_working_allocation_source(ref,
+            total_ceiling_amendment=total_ceiling_amendment,
+            prior_budget_amendment=prior_budget_amendment,
+            prior_ceiling_amendment=prior_ceiling_amendment,
+            expected_baseline=_CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER,
+            expected_prior_source=_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256,
+            expected_instruction_sha256=_CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256,
+            expected_instruction_path=_CURRENT_LEDGER_NEXT_INSTRUCTION_PATH,
+            expected_raw_line_sha256=_CURRENT_LEDGER_NEXT_RAW_LINE_SHA256,
+            expected_kind='genuine-human-standing-S1-S3-successor-working-allocation')
     if (isinstance(ref, Source)
             and _CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256 is not None
             and ref.sha256 == _CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256):
@@ -627,12 +644,15 @@ def validate_continuation_working_allocation_baseline(ref: Source, *, state: Map
     if candidate_kind in (
             'genuine-human-standing-S1-S3-successor-working-allocation',
             'genuine-human-standing-S1-S3-next-successor-working-allocation'):
-        next_generation = (ref.sha256 ==
-            _CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256)
-        pinned_sha = (_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256
-            if next_generation else _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256)
-        pinned_baseline = (_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_LEDGER
-            if next_generation else _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER)
+        if ref.sha256 == _CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256:
+            pinned_sha = _CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_SHA256
+            pinned_baseline = _CONTINUATION_FOURTH_SUCCESSOR_WORKING_ALLOCATION_LEDGER
+        elif ref.sha256 == _CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256:
+            pinned_sha = _CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256
+            pinned_baseline = _CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_LEDGER
+        else:
+            pinned_sha = _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256
+            pinned_baseline = _CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER
         baseline = payload.get('current_closed_ledger')
         intent = payload.get('predecessor_intent')
         if (pinned_sha is None
