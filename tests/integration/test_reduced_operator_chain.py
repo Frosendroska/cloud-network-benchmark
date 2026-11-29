@@ -1255,8 +1255,12 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             if hashlib.sha256(source_bytes).hexdigest() != expected_source["sha256"]:
                 raise AssertionError(f"retained O30 {source_name} source is unavailable or changed")
             retained_source_payloads[source_name] = json.loads(source_bytes)
-            card[source_name] = {**expected_source,
-                **retained_source_payloads[source_name]}
+            typed_model = (financial_controls.FxQuote if source_name == "fx"
+                else financial_controls.CheckedSource)
+            typed_fields = set(typed_model.model_fields)
+            card[source_name] = {key: value for key, value in {
+                **expected_source, **retained_source_payloads[source_name]}.items()
+                if key in typed_fields}
         if (not retained_source_payloads["fx"].get("conservative_eur_per_unit")
                 or retained_source_payloads["fx"].get("currency") != "USD"
                 or retained_source_payloads["fx"].get("budget_currency") != "EUR"):
