@@ -415,12 +415,47 @@ def _validate_continuation_successor_working_allocation_source(
     message = payload.get('source_message')
     if not isinstance(instruction, Mapping) or not isinstance(closeout, Mapping):
         raise FinancialError('financial_amendment_invalid')
+    try:
+        original_closeout_ref = Source.model_validate(closeout.get('original_closeout'))
+        original_closeout = original_closeout_ref.json()
+        journal_ref = Source.model_validate(closeout.get('original_journal'))
+        original_journal = journal_ref.json()
+        absence_ref = Source.model_validate(closeout.get('independent_absence'))
+        absence_report = absence_ref.json()
+        snapshot_ref = Source.model_validate(closeout.get('ledger_snapshot'))
+    except Exception:
+        raise FinancialError('financial_amendment_invalid') from None
     instruction_message = instruction.get('source_message')
-    if (isinstance(intent, Mapping) and isinstance(intent.get('authority_sha256'), str)
-            and isinstance(intent.get('stage_id'), str)):
-        if (closeout.get('authority_sha256') != intent['authority_sha256']
-                or closeout.get('stage_id') != intent['stage_id']):
-            raise FinancialError('financial_amendment_invalid')
+    absence_meta = original_closeout.get('independent_absence')
+    absence_rows = absence_report.get('rows')
+    absence_count = absence_meta.get('checks') if isinstance(absence_meta, Mapping) else None
+    absence_rows_pass = (isinstance(absence_rows, list)
+        and isinstance(absence_count, int) and not isinstance(absence_count, bool)
+        and len(absence_rows) == absence_count and absence_count > 0
+        and all(isinstance(row, Mapping)
+            and {'index', 'argv', 'exit_code', 'seconds', 'result', 'passed',
+                'parse_error', 'stderr'} <= set(row)
+            and isinstance(row.get('index'), int) and not isinstance(row.get('index'), bool)
+            and isinstance(row.get('argv'), list) and bool(row['argv'])
+            and all(isinstance(arg, str) for arg in row['argv'])
+            and isinstance(row.get('exit_code'), int) and not isinstance(row.get('exit_code'), bool)
+            and row['exit_code'] == 0
+            and isinstance(row.get('seconds'), (int, float)) and not isinstance(row.get('seconds'), bool)
+            and row['seconds'] >= 0
+            and (row.get('result') == [] or row.get('result') is False)
+            and row.get('passed') is True
+            and row.get('parse_error') in ('', None)
+            and row.get('stderr') in ('', None)
+            for row in absence_rows))
+    absence_mutations_clear = (absence_report.get('resource_mutations') == []
+        or absence_report.get('no_resource_mutations') is True)
+    if (not isinstance(original_closeout, Mapping) or not isinstance(original_journal, Mapping)
+            or not isinstance(absence_report, Mapping)):
+        raise FinancialError('financial_amendment_invalid')
+    original_entries = original_closeout.get('entries')
+    journal_entries = original_journal.get('entries')
+    if not isinstance(original_entries, Mapping) or not isinstance(journal_entries, Mapping):
+        raise FinancialError('financial_amendment_invalid')
     try:
         validate_continuation_working_allocation_source(prior_ref,
             total_ceiling_amendment=total_ceiling_amendment,
@@ -470,9 +505,55 @@ def _validate_continuation_successor_working_allocation_source(
                 != _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256
             or prior_ref.sha256 != _CONTINUATION_WORKING_ALLOCATION_SHA256
             or closeout.get('kind') != 'standing-S1-S3-predecessor-closeout'
-            or closeout.get('lifecycle_terminal_and_cleanup_closed') is not True
-            or closeout.get('verified_pair_success') is not False):
+            or original_closeout.get('kind') is None
+            or not str(original_closeout.get('kind')).endswith('-terminal-failed-cleanup-closed')
+            or not isinstance(original_closeout.get('source_revision'), str)
+            or not re.fullmatch(r'[0-9a-f]{40,64}', original_closeout['source_revision'])
+            or not isinstance(original_closeout.get('source_tree'), str)
+            or not re.fullmatch(r'[0-9a-f]{40,64}', original_closeout['source_tree'])
+            or original_closeout.get('stage_id') != intent.get('stage_id')
+            or not isinstance(original_closeout.get('journal_sha256'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}', original_closeout['journal_sha256'])
+            or journal_ref.sha256 != original_closeout['journal_sha256']
+            or set(journal_entries) != set(original_entries)
+            or original_closeout.get('native_acceptance_valid') is not False
+            or len(original_entries) != 2
+            or not isinstance(original_closeout.get('independent_absence'), Mapping)
+            or not isinstance(original_closeout.get('ledger'), Mapping)
+            or original_closeout['ledger'].get('revision') != baseline.get('revision')
+            or original_closeout['ledger'].get('sha256') != baseline.get('sha256')
+            or original_closeout['ledger'].get('cleanup_open') != []
+            or original_closeout['ledger'].get('cleanup_blocked') != []
+            or original_closeout['ledger'].get('snapshot') != snapshot_ref.path
+            or original_closeout['ledger'].get('sha256') != snapshot_ref.sha256
+            or closeout.get('independent_absence') != absence_ref.model_dump(mode='json')
+            or closeout.get('original_journal') != journal_ref.model_dump(mode='json')
+            or closeout.get('ledger_snapshot') != snapshot_ref.model_dump(mode='json')
+            or not isinstance(absence_meta, Mapping)
+            or not isinstance(absence_meta.get('path'), str)
+            or not isinstance(absence_meta.get('sha256'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}', absence_meta['sha256'])
+            or absence_ref.path != absence_meta['path']
+            or absence_ref.sha256 != absence_meta['sha256']
+            or absence_meta.get('status') != 'PASS'
+            or absence_report.get('status') != 'PASS'
+            or not absence_mutations_clear or not absence_rows_pass):
         raise FinancialError('financial_amendment_invalid')
+    for entry in original_entries.values():
+        if (not isinstance(entry, Mapping) or entry.get('state') != 'failed'
+                or entry.get('cleanup_open') is not False
+                or not isinstance(entry.get('provider_results'), Mapping)
+                or set(entry['provider_results']) != {'aws', 'azure', 'gcp'}):
+            raise FinancialError('financial_amendment_invalid')
+        for provider_report in entry['provider_results'].values():
+            if (not isinstance(provider_report, Mapping)
+                    or provider_report.get('cleanup_state') != 'succeeded'):
+                raise FinancialError('financial_amendment_invalid')
+    for entry in journal_entries.values():
+        if (not isinstance(entry, Mapping) or entry.get('state') != 'failed'
+                or not isinstance(entry.get('result'), Mapping)
+                or entry['result'].get('cleanup_open') is not False):
+            raise FinancialError('financial_amendment_invalid')
     return ref
 
 

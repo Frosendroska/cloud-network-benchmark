@@ -204,15 +204,50 @@ def _successor_working_allocation_fixture(tmp_path, monkeypatch):
         lambda *args, **kwargs: args[0])
     prior_ref = _source(tmp_path / "SYNTHETIC-prior-standing.json", prior_payload)
     monkeypatch.setattr(fc, "_CONTINUATION_WORKING_ALLOCATION_SHA256", prior_ref.sha256)
-    successor_baseline = {"revision": prior_baseline["revision"] + 1, "sha256": "e" * 64}
+    successor_revision = prior_baseline["revision"] + 1
+    snapshot = _source(tmp_path / "SYNTHETIC-successor-ledger.json", {
+        "schema_version": 1, "scope_id": "thesis-primary", "revision": successor_revision,
+        "cleanup_open": [], "cleanup_blocked": []})
+    successor_baseline = {"revision": successor_revision, "sha256": snapshot.sha256}
     monkeypatch.setattr(fc, "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER", successor_baseline)
     intent = {"source_sha256": prior_ref.sha256, "stage_id": "TEMP-O33-STAGE",
         "authority_sha256": "c" * 64, "cost_source_sha256": "d" * 64,
         "reservation_ids": ["TEMP-P0", "TEMP-P1"]}
+    entry_ids = ["TEMP-O33-S1", "TEMP-O33-S3"]
+    absence_rows = [{"index": i, "argv": ["synthetic-absence-check", str(i)],
+        "exit_code": 0, "seconds": 0.01, "result": ([] if i < 5 else False),
+        "passed": True, "parse_error": None, "stderr": ""} for i in range(6)]
+    absence = _source(tmp_path / "SYNTHETIC-independent-absence.json", {
+        "status": "PASS", "no_resource_mutations": True, "rows": absence_rows})
+    entries = {}
+    journal_entries = {}
+    for entry_id in entry_ids:
+        entries[entry_id] = {"state": "failed", "cleanup_open": False,
+            "provider_results": {p: {"cleanup_state": "succeeded"}
+                for p in ("aws", "azure", "gcp")}}
+        journal_entries[entry_id] = {"state": "failed", "result": {"cleanup_open": False}}
+    journal = _source(tmp_path / "SYNTHETIC-original-journal.json", {"entries": journal_entries})
+    original_closeout = _source(tmp_path / "SYNTHETIC-original-terminal-closeout.json", {
+        "kind": "O33-terminal-failed-cleanup-closed", "source_revision": "a" * 40,
+        "source_tree": "b" * 40, "stage_id": intent["stage_id"],
+        "journal_sha256": journal.sha256, "entries": entries,
+        "independent_absence": {**absence.model_dump(mode="json"), "status": "PASS", "checks": 6},
+        "ledger": {"revision": successor_baseline["revision"],
+            "sha256": successor_baseline["sha256"],
+            "snapshot": snapshot.path,
+            "cleanup_open": [], "cleanup_blocked": []},
+        "native_acceptance_valid": False})
+    # The closeout retains the original report's numeric check count and hash.
+    original_payload = original_closeout.json()
+    original_payload["independent_absence"] = {
+        "path": absence.path, "sha256": absence.sha256, "status": "PASS", "checks": 6}
+    original_closeout = _source(tmp_path / "SYNTHETIC-original-terminal-closeout.json", original_payload)
     closeout = _source(tmp_path / "SYNTHETIC-predecessor-closeout.json", {
-        "kind": "standing-S1-S3-predecessor-closeout", "stage_id": intent["stage_id"],
-        "authority_sha256": intent["authority_sha256"],
-        "lifecycle_terminal_and_cleanup_closed": True, "verified_pair_success": False})
+        "kind": "standing-S1-S3-predecessor-closeout",
+        "original_closeout": original_closeout.model_dump(mode="json"),
+        "original_journal": journal.model_dump(mode="json"),
+        "independent_absence": absence.model_dump(mode="json"),
+        "ledger_snapshot": snapshot.model_dump(mode="json")})
     instruction_ref = prior_payload["current_instruction_source"]
     payload = {
         **_payload(),
@@ -253,7 +288,7 @@ def test_successor_source_is_separately_pinned_and_binds_latest_closed_predecess
 
 
 @pytest.mark.parametrize("change", ["baseline", "cleanup", "blocked", "predecessor_success",
-    "history", "cost_lineage", "reservation_ids"])
+    "provider_cleanup", "history", "cost_lineage", "reservation_ids", "report_tamper"])
 def test_successor_baseline_fails_closed_on_stale_or_ineligible_predecessor(
         tmp_path, monkeypatch, change):
     ref, state, baseline = _successor_working_allocation_fixture(tmp_path, monkeypatch)
@@ -264,15 +299,35 @@ def test_successor_baseline_fails_closed_on_stale_or_ineligible_predecessor(
     elif change == "blocked":
         state["budget_blocked"] = ["TEMP-P1"]
     elif change == "predecessor_success":
-        # The source itself is immutable and source-pinned; a success outcome
-        # is rejected before the baseline transaction can be admitted.
         payload = ref.json()
-        payload["predecessor_closeout"] = _source(tmp_path / "SYNTHETIC-success-closeout.json", {
-            "kind": "standing-S1-S3-predecessor-closeout", "stage_id": "TEMP-O33-STAGE",
-            "authority_sha256": "c" * 64,
-            "lifecycle_terminal_and_cleanup_closed": True, "verified_pair_success": True
-        }).model_dump(mode="json")
+        closeout_ref = fc.Source.model_validate(payload["predecessor_closeout"])
+        closeout = closeout_ref.json()
+        report_ref = fc.Source.model_validate(closeout["original_closeout"])
+        report = report_ref.json()
+        report["entries"][next(iter(report["entries"]))]["state"] = "complete"
+        report["native_acceptance_valid"] = True
+        closeout["original_closeout"] = _source(
+            tmp_path / "SYNTHETIC-success-original-closeout.json", report).model_dump(mode="json")
+        payload["predecessor_closeout"] = _source(
+            tmp_path / "SYNTHETIC-success-closeout.json", closeout).model_dump(mode="json")
         ref = _source(tmp_path / "SYNTHETIC-successor-success.json", payload)
+        monkeypatch.setattr(fc, "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", ref.sha256)
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(ref, **_chain())
+        return
+    elif change == "provider_cleanup":
+        payload = ref.json()
+        closeout_ref = fc.Source.model_validate(payload["predecessor_closeout"])
+        closeout = closeout_ref.json()
+        report_ref = fc.Source.model_validate(closeout["original_closeout"])
+        report = report_ref.json()
+        first_entry = next(iter(report["entries"].values()))
+        first_entry["provider_results"]["azure"]["cleanup_state"] = "unknown"
+        closeout["original_closeout"] = _source(
+            tmp_path / "SYNTHETIC-open-provider-cleanup.json", report).model_dump(mode="json")
+        payload["predecessor_closeout"] = _source(
+            tmp_path / "SYNTHETIC-open-provider-closeout.json", closeout).model_dump(mode="json")
+        ref = _source(tmp_path / "SYNTHETIC-open-provider-successor.json", payload)
         monkeypatch.setattr(fc, "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", ref.sha256)
         with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
             fc.validate_continuation_working_allocation_source(ref, **_chain())
@@ -286,6 +341,16 @@ def test_successor_baseline_fails_closed_on_stale_or_ineligible_predecessor(
         payload["predecessor_intent"]["reservation_ids"] = ["TEMP-P0", "TEMP-FOREIGN"]
         ref = _source(tmp_path / "SYNTHETIC-successor-foreign-rows.json", payload)
         monkeypatch.setattr(fc, "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", ref.sha256)
+    elif change == "report_tamper":
+        payload = ref.json()
+        closeout_ref = fc.Source.model_validate(payload["predecessor_closeout"])
+        closeout = closeout_ref.json()
+        report_ref = fc.Source.model_validate(closeout["original_closeout"])
+        report_path = Path(report_ref.path)
+        report_path.write_bytes(report_path.read_bytes() + b" ")
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(ref, **_chain())
+        return
     with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
         fc.validate_continuation_working_allocation_baseline(ref, state=state,
             raw_sha256=baseline["sha256"], scope_id="thesis-primary")
@@ -295,6 +360,32 @@ def test_successor_source_production_pin_remains_unset(tmp_path):
     ref = _source(tmp_path / "SYNTHETIC-unpinned-successor.json", {
         "kind": "genuine-human-standing-S1-S3-successor-working-allocation"})
     assert fc._CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256 is None
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_working_allocation_source(ref, **_chain())
+
+
+@pytest.mark.parametrize("bad_result", [0, None, "resource-present"])
+def test_successor_source_rejects_nonempty_or_ambiguous_absence_rows(
+        tmp_path, monkeypatch, bad_result):
+    ref, _state, _baseline = _successor_working_allocation_fixture(tmp_path, monkeypatch)
+    payload = ref.json()
+    closeout_ref = fc.Source.model_validate(payload["predecessor_closeout"])
+    closeout = closeout_ref.json()
+    original_ref = fc.Source.model_validate(closeout["original_closeout"])
+    original = original_ref.json()
+    absence_ref = fc.Source.model_validate(closeout["independent_absence"])
+    absence = absence_ref.json()
+    absence["rows"][0]["result"] = bad_result
+    new_absence = _source(tmp_path / "SYNTHETIC-invalid-absence.json", absence)
+    original["independent_absence"]["path"] = new_absence.path
+    original["independent_absence"]["sha256"] = new_absence.sha256
+    new_original = _source(tmp_path / "SYNTHETIC-closeout-with-invalid-absence.json", original)
+    closeout["original_closeout"] = new_original.model_dump(mode="json")
+    closeout["independent_absence"] = new_absence.model_dump(mode="json")
+    payload["predecessor_closeout"] = _source(
+        tmp_path / "SYNTHETIC-invalid-absence-closeout.json", closeout).model_dump(mode="json")
+    ref = _source(tmp_path / "SYNTHETIC-invalid-absence-successor.json", payload)
+    monkeypatch.setattr(fc, "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", ref.sha256)
     with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
         fc.validate_continuation_working_allocation_source(ref, **_chain())
 
