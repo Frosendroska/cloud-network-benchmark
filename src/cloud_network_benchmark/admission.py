@@ -33,7 +33,8 @@ from .scheduling import assess_provider_skew, inspect_schedule, load_schedule
 from .financial_controls import (FinancialError, legacy_usd_budget_exceeded,
     validate_paid_financial_plan, check_shared_finances, revalidate_financial_record,
     validate_stored_commitment, transfer_terms, _begin_ledger_source_validation_scope,
-    _end_ledger_source_validation_scope)
+    _end_ledger_source_validation_scope, validate_partial_revaluation_sources,
+    partial_revaluation_identity_sha256, Source)
 from .validation_profiles import PROFILE_SPECS, validate_profile_allowance
 
 
@@ -2048,6 +2049,228 @@ class BudgetLedger:
         fd = self._lock()
         try: return self._read()
         finally: _release_ledger_lock(fd)
+
+    def apply_partial_liability_revaluation(self, *, reservation_id: str,
+            approval_reference: Mapping[str, Any], expected_ledger_sha256: str) -> Mapping[str, Any]:
+        """Apply one explicitly approved residual to a cleanup-closed, no-VM row.
+
+        This records a conservative unresolved-bill liability. It is not invoice
+        settlement, cancellation, or an automatic release. The approval source
+        must bind the exact pre-transaction ledger bytes and row identity.
+        """
+        expected_ledger_sha256 = _hash(expected_ledger_sha256, "expected ledger sha256")
+        fd = self._lock()
+        try:
+            state = self._read()
+            rec = state["reservations"].get(reservation_id)
+            if rec is None:
+                raise ValueError("reservation is absent")
+            try:
+                approval = Source.model_validate(approval_reference).json()
+            except Exception:
+                raise ValueError("partial revaluation approval source is invalid") from None
+            idem = approval.get("idempotency_key")
+            event_id = "partial-liability-revaluation:" + reservation_id + ":" + hashlib.sha256(
+                str(idem).encode()).hexdigest()[:16]
+            existing = state["events"].get(event_id)
+            if existing is not None:
+                payload = existing.get("payload", {})
+                if (payload.get("event_type") == "partial_liability_revalued"
+                        and payload.get("approval_source") == dict(approval_reference)):
+                    return payload
+                raise ValueError("partial revaluation idempotency conflict")
+            actual_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+            if actual_sha != expected_ledger_sha256:
+                raise ValueError("ledger snapshot changed; refresh approval against current ledger")
+            providers = set(rec.get("plan", {}).get("providers", ()))
+            billing = rec.get("provider_billing", {})
+            if (providers != {"aws", "azure", "gcp"}
+                    or rec.get("financial_terminal_state") or rec.get("financial_cancellation")
+                    or rec.get("partial_liability_revaluation")
+                    or rec.get("cleanup_open") is not False or rec.get("lifecycle_terminal") is not True
+                    or rec.get("provider_cleanup") != {provider: True for provider in providers}
+                    or reservation_id in state.get("cleanup_open", ())
+                    or reservation_id in state.get("cleanup_blocked", ())
+                    or reservation_id in state.get("budget_blocked", ())
+                    or rec.get("creation_claims") or rec.get("expiry_fingerprint")
+                    or rec.get("expiry_registered")
+                    or set(billing) != providers or any(row.get("final") for row in billing.values())):
+                raise ValueError("partial revaluation requires closed cleanup, no creation/expiry, and unresolved billing")
+            if not isinstance(rec.get("financial"), Mapping):
+                raise ValueError("partial revaluation requires a stored financial commitment")
+            validated = validate_partial_revaluation_sources(rec, scope_id=self.scope_id,
+                approval_reference=approval_reference, expected_ledger_sha256=expected_ledger_sha256)
+            approved_now = self.utc_now()
+            if (approved_now.tzinfo is None or approved_now.utcoffset() is None
+                    or approved_now.astimezone(timezone.utc) < validated["valid_from_utc"]
+                    or approved_now.astimezone(timezone.utc) > validated["valid_until_utc"]):
+                raise ValueError("partial revaluation approval is outside its validity window")
+            removed = validated["removed_by_bucket"]
+            if not removed or sum(removed.values(), Decimal(0)) <= 0:
+                raise ValueError("partial revaluation has no positive funded reduction")
+            for bucket, value in removed.items():
+                allocated = _decimal(rec.get("funding_moves", {}).get(bucket, "0"))
+                prior = _decimal(rec.get("released_by_bucket", {}).get(bucket, "0"))
+                if value > allocated - prior:
+                    raise ValueError("partial revaluation exceeds available bucket allocation")
+                if bucket not in state["funding_remaining"]:
+                    raise ValueError("partial revaluation funding bucket is absent")
+            total = sum(removed.values(), Decimal(0))
+            if validated["funding_disposition"] == "return_to_remaining":
+                for bucket, value in removed.items():
+                    state["funding_remaining"][bucket] = str(_decimal(
+                        state["funding_remaining"][bucket]) + value)
+            released_by_bucket = {bucket: str(value) for bucket, value in
+                rec.get("released_by_bucket", {}).items()}
+            for bucket, value in removed.items():
+                released_by_bucket[bucket] = str(_decimal(released_by_bucket.get(bucket, "0")) + value)
+            rec["released_by_bucket"] = released_by_bucket
+            rec["released_usd"] = str(_decimal(rec.get("released_usd", "0")) + total)
+            payload = {
+                "event_type": "partial_liability_revalued",
+                "reservation_id": reservation_id,
+                "expected_ledger_sha256": expected_ledger_sha256,
+                "reservation_identity_sha256": partial_revaluation_identity_sha256(rec),
+                "approval_source": validated["approval_source"],
+                "evidence_source": validated["evidence_source"],
+                "removed_by_bucket": {key: str(value) for key, value in sorted(removed.items())},
+                "residual_providers_eur": {key: str(value) for key, value in sorted(
+                    validated["residual_providers_eur"].items())},
+                "residual_reserved_cost_usd": str(validated["residual_reserved_cost_usd"]),
+                "residual_gross_eur": str(validated["residual_gross_eur"]),
+                "funding_disposition": validated["funding_disposition"],
+                "prior_released_usd": format(validated["prior_released_usd"].normalize(), "f"),
+                "prior_released_by_bucket": {key: format(value.normalize(), "f") for key, value in sorted(
+                    validated["prior_released_by_bucket"].items())},
+                "net_funding_remaining_delta_usd": str(total if validated["funding_disposition"]
+                    == "return_to_remaining" else Decimal(0)),
+            }
+            digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            state["events"][event_id] = {"digest": digest, "payload": payload}
+            rec["partial_liability_revaluation"] = {"event_id": event_id, "payload": payload}
+            self._write(state)
+            return payload
+        finally:
+            _release_ledger_lock(fd)
+
+    def apply_partial_liability_revaluations(self, *, approval_reference: Mapping[str, Any],
+            expected_ledger_sha256: str) -> Mapping[str, Mapping[str, Any]]:
+        """Atomically apply one independently pinned decision across its rows.
+
+        Every row is checked against the same pre-transaction ledger hash and
+        its own immutable identity. Either all residuals and bucket movements
+        are written together or none are. This avoids fabricating a chain of
+        approvals for intermediate ledger revisions.
+        """
+        expected_ledger_sha256 = _hash(expected_ledger_sha256, "expected ledger sha256")
+        fd = self._lock()
+        try:
+            state = self._read()
+            try:
+                source = Source.model_validate(approval_reference)
+                document = source.json()
+            except Exception:
+                raise ValueError("partial revaluation batch authority source is invalid") from None
+            entries = document.get("entries")
+            if (document.get("kind") != "explicit-human-partial-liability-revaluation-batch"
+                    or document.get("scope_id") != self.scope_id or not isinstance(entries, Mapping)
+                    or not entries or any(not isinstance(rid, str) for rid in entries)):
+                raise ValueError("partial revaluation requires a nonempty exact batch authority")
+            if document.get("expected_ledger_sha256") != expected_ledger_sha256:
+                raise ValueError("batch authority does not bind the expected ledger snapshot")
+            event_ids = {rid: "partial-liability-revaluation:" + rid + ":" + hashlib.sha256(
+                (str(document.get("idempotency_key", "")) + ":" + rid).encode()).hexdigest()[:16]
+                for rid in entries}
+            existing = {rid: state["events"].get(event_id) for rid, event_id in event_ids.items()}
+            if all(existing.values()):
+                result = {}
+                for rid, event in existing.items():
+                    payload = event.get("payload", {})
+                    if (payload.get("event_type") != "partial_liability_revalued"
+                            or payload.get("approval_source") != dict(approval_reference)):
+                        raise ValueError("partial revaluation batch idempotency conflict")
+                    result[rid] = payload
+                return result
+            if any(existing.values()):
+                raise ValueError("partial revaluation batch is incomplete; operator reconciliation required")
+            actual_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+            if actual_sha != expected_ledger_sha256:
+                raise ValueError("ledger snapshot changed; refresh the single batch decision")
+            validated_rows = {}
+            for rid in entries:
+                rec = state["reservations"].get(rid)
+                if rec is None:
+                    raise ValueError("batch row is absent from the pinned ledger")
+                providers = set(rec.get("plan", {}).get("providers", ()))
+                billing = rec.get("provider_billing", {})
+                if (providers != {"aws", "azure", "gcp"}
+                        or rec.get("financial_terminal_state") or rec.get("financial_cancellation")
+                        or rec.get("partial_liability_revaluation")
+                        or rec.get("cleanup_open") is not False or rec.get("lifecycle_terminal") is not True
+                        or rec.get("provider_cleanup") != {provider: True for provider in providers}
+                        or rid in state.get("cleanup_open", ()) or rid in state.get("cleanup_blocked", ())
+                        or rid in state.get("budget_blocked", ()) or rec.get("creation_claims")
+                        or rec.get("expiry_fingerprint") or rec.get("expiry_registered")
+                        or set(billing) != providers or any(row.get("final") for row in billing.values())
+                        or not isinstance(rec.get("financial"), Mapping)):
+                    raise ValueError("batch rows require closed cleanup, no creation/expiry, and unresolved billing")
+                validated = validate_partial_revaluation_sources(rec, scope_id=self.scope_id,
+                    approval_reference=approval_reference,
+                    expected_ledger_sha256=expected_ledger_sha256, allow_batch=True)
+                now = self.utc_now()
+                if (now.tzinfo is None or now.utcoffset() is None
+                        or now.astimezone(timezone.utc) < validated["valid_from_utc"]
+                        or now.astimezone(timezone.utc) > validated["valid_until_utc"]):
+                    raise ValueError("partial revaluation batch decision is outside its validity window")
+                for bucket, value in validated["removed_by_bucket"].items():
+                    allocated = _decimal(rec.get("funding_moves", {}).get(bucket, "0"))
+                    prior = _decimal(rec.get("released_by_bucket", {}).get(bucket, "0"))
+                    if value > allocated - prior or bucket not in state["funding_remaining"]:
+                        raise ValueError("batch partial revaluation exceeds funded bucket allocation")
+                validated_rows[rid] = (rec, validated)
+
+            result = {}
+            for rid, (rec, validated) in validated_rows.items():
+                removed = validated["removed_by_bucket"]
+                total = sum(removed.values(), Decimal(0))
+                if validated["funding_disposition"] == "return_to_remaining":
+                    for bucket, value in removed.items():
+                        state["funding_remaining"][bucket] = str(_decimal(
+                            state["funding_remaining"][bucket]) + value)
+                released_by_bucket = {bucket: str(value) for bucket, value in
+                    rec.get("released_by_bucket", {}).items()}
+                for bucket, value in removed.items():
+                    released_by_bucket[bucket] = str(_decimal(released_by_bucket.get(bucket, "0")) + value)
+                rec["released_by_bucket"] = released_by_bucket
+                rec["released_usd"] = str(_decimal(rec.get("released_usd", "0")) + total)
+                payload = {
+                    "event_type": "partial_liability_revalued", "reservation_id": rid,
+                    "expected_ledger_sha256": expected_ledger_sha256,
+                    "reservation_identity_sha256": partial_revaluation_identity_sha256(rec),
+                    "approval_source": validated["approval_source"],
+                    "evidence_source": validated["evidence_source"],
+                    "removed_by_bucket": {key: str(value) for key, value in sorted(removed.items())},
+                    "residual_providers_eur": {key: str(value) for key, value in sorted(
+                        validated["residual_providers_eur"].items())},
+                    "residual_reserved_cost_usd": str(validated["residual_reserved_cost_usd"]),
+                    "residual_gross_eur": str(validated["residual_gross_eur"]),
+                    "funding_disposition": validated["funding_disposition"],
+                    "prior_released_usd": format(validated["prior_released_usd"].normalize(), "f"),
+                    "prior_released_by_bucket": {key: format(value.normalize(), "f") for key, value in sorted(
+                        validated["prior_released_by_bucket"].items())},
+                    "net_funding_remaining_delta_usd": str(total if validated["funding_disposition"]
+                        == "return_to_remaining" else Decimal(0)),
+                    "batch_idempotency_key": str(document["idempotency_key"]),
+                }
+                event_id = event_ids[rid]
+                digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+                state["events"][event_id] = {"digest": digest, "payload": payload}
+                rec["partial_liability_revaluation"] = {"event_id": event_id, "payload": payload}
+                result[rid] = payload
+            self._write(state)
+            return result
+        finally:
+            _release_ledger_lock(fd)
 
     def _acquire_campaign_locks(self, proof: UnlaunchedCancellationEvidence,
                                 recovery: Mapping[str, Any], owner: Mapping[str, Any]) -> list[int]:
