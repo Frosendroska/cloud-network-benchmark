@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from io import StringIO
 
 import pytest
 
@@ -30,6 +31,19 @@ ROOT = Path(__file__).parents[2]
 def ledger(path):
     return BudgetLedger(path, scope_id="offline-scope", utc_now=lambda: datetime(2026, 10, 22, tzinfo=timezone.utc),
         monotonic_now=lambda: 1.0, controller_session_id="session-1")
+
+
+def test_ledger_write_preserves_canonical_json_bytes(tmp_path):
+    book = ledger(tmp_path / "ledger.json")
+    state = {"revision": 0, "nested": {"z": [1, True, None], "a": "synthetic π"}}
+    expected_state = {**state, "revision": 1}
+    expected = StringIO()
+    json.dump(expected_state, expected, sort_keys=True, separators=(",", ":"))
+
+    book._write(state)
+
+    assert state["revision"] == 1
+    assert book.path.read_bytes() == expected.getvalue().encode("utf-8")
 
 
 def _inspect_ledger_in_child(path, started, acquired):
