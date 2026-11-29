@@ -19,6 +19,7 @@ import threading
 import time
 import traceback
 import itertools
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from pathlib import Path
@@ -2215,8 +2216,220 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
 
     router = ReducedCommandRouter(remote_root=tmp_path / "native-guest-fixtures",
         repository_root=repository_root, clock=lifecycle_clock)
+    azure_diagnostic_path = tmp_path / "azure-create-diagnostic.json"
+    azure_diagnostic_lock = threading.Lock()
+    azure_diagnostic = {"schema_version": 1, "events": []}
+    azure_action_types = {"subscription_preflight", "provider_registration_preflight",
+        "expiry_prerequisites", "pair_apply", "pair_output", "image_preflight",
+        "image_version_preflight", "vm_image_observation", "host_key_identity"}
+    diagnostic_source_files = {"src/cloud_network_benchmark/azure_provider.py",
+        "src/cloud_network_benchmark/terraform_plan.py",
+        "src/cloud_network_benchmark/orchestration.py",
+        "tests/support/reduced_plan_protocol.py",
+        "tests/support/reduced_command_router.py",
+        "tests/integration/test_azure_provider_flow.py"}
+
+    def safe_exception(exc):
+        name = type(exc).__name__
+        exception_type = name if name.isascii() and name.isidentifier() else "OtherException"
+        frames = []
+        for frame in traceback.extract_tb(exc.__traceback__):
+            try:
+                source_name = Path(frame.filename).resolve().relative_to(
+                    Path(repository_root).resolve()).as_posix()
+            except ValueError:
+                continue
+            if source_name in diagnostic_source_files:
+                frames.append({"source": source_name, "line": int(frame.lineno)})
+        return exception_type, frames[-4:]
+
+    def record_azure_event(event):
+        # Rebuild from a fixed schema so no caller can persist paths, command
+        # arguments, IDs, payloads, or exception text by accident.
+        allowed = {"boundary", "operation", "status", "outcome", "exit_code",
+            "exception_type", "frames", "duration_ms", "clock_offset_start_seconds",
+            "clock_offset_end_seconds", "result_start_delta_ms", "result_finish_delta_ms",
+            "result_duration_seconds", "stdout_is_json", "stderr_nonempty",
+            "provider_root_bound", "source_root_bound", "variables_file_bound",
+            "binding_succeeded", "plan_response_created", "show_matches_plan",
+            "typed_deployment", "provider_identity_matches", "provider_failure_count",
+            "provider_failure_categories", "expiry_registered", "semantic_category"}
+        row = {key: event[key] for key in allowed if key in event}
+        with azure_diagnostic_lock:
+            azure_diagnostic["events"].append(row)
+            azure_diagnostic_path.write_text(json.dumps(azure_diagnostic,
+                sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+
     router.install_hook_observers(monkeypatch, lifecycle_adapters)
-    router.install_plan_protocol(ReducedPlanProtocol(repository_root))
+    plan_protocol = ReducedPlanProtocol(repository_root)
+    original_binding = plan_protocol._binding
+
+    def observe_plan_binding(request_value, *, require_variables=True):
+        if not request_value.action_id.startswith("azure-"):
+            return original_binding(request_value, require_variables=require_variables)
+        argv = list(request_value.argv)
+        cwd = Path(request_value.cwd).resolve(strict=False)
+        roots = tuple(Path(root).resolve(strict=False)
+            for root in plan_protocol.runtime_roots.get("azure", ()))
+        chdir = next((Path(token.split("=", 1)[1]).resolve(strict=False)
+            for token in argv if token.startswith("-chdir=")), None)
+        var_file = next((Path(token.split("=", 1)[1]).resolve(strict=False)
+            for token in argv if token.startswith("-var-file=")), None)
+        provider_root_bound = cwd in roots
+        source_root_bound = (chdir in {Path(repository_root).resolve() / "terraform/azure/pair",
+            Path(repository_root).resolve() / "terraform/azure/expiry"})
+        variables_file_bound = (not require_variables or (var_file is not None
+            and var_file.is_file() and not var_file.is_symlink()
+            and var_file.is_relative_to(cwd)))
+        operation = ("terraform_plan" if "plan" in argv else
+            "terraform_show" if "show" in argv else "terraform_other")
+        started = time.perf_counter()
+        offset_start = float(lifecycle_clock._offset())
+        try:
+            result_value = original_binding(request_value,
+                require_variables=require_variables)
+        except BaseException as exc:
+            exception_type, frames = safe_exception(exc)
+            record_azure_event({"boundary": "saved_plan_binding", "operation": operation,
+                "status": "raised", "exception_type": exception_type, "frames": frames,
+                "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                "clock_offset_start_seconds": round(offset_start, 3),
+                "clock_offset_end_seconds": round(float(lifecycle_clock._offset()), 3),
+                "provider_root_bound": bool(provider_root_bound),
+                "source_root_bound": bool(source_root_bound),
+                "variables_file_bound": bool(variables_file_bound),
+                "binding_succeeded": False})
+            raise
+        record_azure_event({"boundary": "saved_plan_binding", "operation": operation,
+            "status": "returned", "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+            "clock_offset_start_seconds": round(offset_start, 3),
+            "clock_offset_end_seconds": round(float(lifecycle_clock._offset()), 3),
+            "provider_root_bound": bool(provider_root_bound),
+            "source_root_bound": bool(source_root_bound),
+            "variables_file_bound": bool(variables_file_bound), "binding_succeeded": True})
+        return result_value
+
+    monkeypatch.setattr(plan_protocol, "_binding", observe_plan_binding)
+    router.install_plan_protocol(plan_protocol)
+
+    original_router_run = router.run
+
+    def observed_router_run(request_value, *, origin_runner=None):
+        if not request_value.action_id.startswith("azure-"):
+            return original_router_run(request_value, origin_runner=origin_runner)
+        argv = list(request_value.argv)
+        command_type = request_value.action_type
+        if command_type not in azure_action_types:
+            return original_router_run(request_value, origin_runner=origin_runner)
+        if command_type == "pair_apply":
+            operation = ("terraform_plan" if "plan" in argv else
+                "terraform_show" if "show" in argv else
+                "terraform_apply" if "apply" in argv else "terraform_other")
+        else:
+            operation = command_type
+        try:
+            provider_root_bound = (router._provider_for_request(request_value,
+                origin_runner=origin_runner) == "azure"
+                and router._leaf_for_request(request_value, "azure",
+                    origin_runner=origin_runner) is not None)
+        except BaseException:
+            provider_root_bound = False
+        clock_start = lifecycle_clock.utc_now()
+        offset_start = float(lifecycle_clock._offset())
+        started = time.perf_counter()
+        try:
+            result_value = original_router_run(request_value, origin_runner=origin_runner)
+        except BaseException as exc:
+            exception_type, frames = safe_exception(exc)
+            record_azure_event({"boundary": "azure_command", "operation": operation,
+                "status": "raised", "exception_type": exception_type, "frames": frames,
+                "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                "clock_offset_start_seconds": round(offset_start, 3),
+                "clock_offset_end_seconds": round(float(lifecycle_clock._offset()), 3),
+                "provider_root_bound": bool(provider_root_bound),
+                "plan_response_created": False if operation == "terraform_plan" else None,
+                "show_matches_plan": False if operation == "terraform_show" else None})
+            raise
+        clock_finish = lifecycle_clock.utc_now()
+        try:
+            json.loads(result_value.stdout)
+            stdout_is_json = True
+        except (TypeError, ValueError):
+            stdout_is_json = False
+        outcome = getattr(result_value.outcome, "value", result_value.outcome)
+        record_azure_event({"boundary": "azure_command", "operation": operation,
+            "status": "returned", "outcome": outcome if outcome in {"succeeded", "failed"} else "other",
+            "exit_code": result_value.exit_code,
+            "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+            "clock_offset_start_seconds": round(offset_start, 3),
+            "clock_offset_end_seconds": round(float(lifecycle_clock._offset()), 3),
+            "result_start_delta_ms": round((result_value.started_at - clock_start).total_seconds() * 1000, 3),
+            "result_finish_delta_ms": round((result_value.finished_at - clock_finish).total_seconds() * 1000, 3),
+            "result_duration_seconds": round(float(result_value.duration_seconds), 6),
+            "stdout_is_json": stdout_is_json,
+            "stderr_nonempty": bool(result_value.stderr),
+            "provider_root_bound": bool(provider_root_bound),
+            "plan_response_created": True if operation == "terraform_plan" else None,
+            "show_matches_plan": True if operation == "terraform_show" else None})
+        return result_value
+
+    monkeypatch.setattr(router, "run", observed_router_run)
+
+    observed_azure_hooks = lifecycle_adapters.azure_hooks
+
+    def observe_azure_create_outcome(*args, **kwargs):
+        hooks = observed_azure_hooks(*args, **kwargs)
+        original_create = hooks.create
+
+        def create_with_diagnostic():
+            started = time.perf_counter()
+            offset_start = float(lifecycle_clock._offset())
+            try:
+                value = original_create()
+            except BaseException as exc:
+                exception_type, frames = safe_exception(exc)
+                record_azure_event({"boundary": "azure_provider_create", "operation": "provider_create",
+                    "status": "raised", "semantic_category": "exception",
+                    "exception_type": exception_type, "frames": frames,
+                    "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                    "clock_offset_start_seconds": round(offset_start, 3),
+                    "clock_offset_end_seconds": round(float(lifecycle_clock._offset()), 3)})
+                raise
+            from cloud_network_benchmark.contracts.deployment import ProviderDeploymentOutput
+            deployment = getattr(value, "deployment", None)
+            typed = isinstance(deployment, ProviderDeploymentOutput)
+            provider_match = (typed and getattr(deployment.provider, "value", deployment.provider) == "azure")
+            failures = getattr(value, "failures", ())
+            failure_categories = []
+            for failure in failures if isinstance(failures, (list, tuple)) else ():
+                category = getattr(failure, "category", None)
+                if isinstance(category, str) and category.isascii() and len(category) <= 64 \
+                        and category.replace("_", "").isalnum():
+                    failure_categories.append(category)
+                else:
+                    failure_categories.append("other")
+            expiry = getattr(value, "expiry", None)
+            expiry_registered = (getattr(expiry, "state", None) == "registered"
+                and getattr(getattr(expiry, "provider", None), "value",
+                    getattr(expiry, "provider", None)) == "azure")
+            semantic_category = ("missing_typed_deployment" if not typed else
+                "provider_identity_mismatch" if not provider_match else
+                "provider_reported_failures" if failures else
+                "expiry_not_registered" if not expiry_registered else "success")
+            record_azure_event({"boundary": "azure_provider_create", "operation": "provider_create",
+                "status": "returned", "semantic_category": semantic_category,
+                "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                "clock_offset_start_seconds": round(offset_start, 3),
+                "clock_offset_end_seconds": round(float(lifecycle_clock._offset()), 3),
+                "typed_deployment": bool(typed), "provider_identity_matches": bool(provider_match),
+                "provider_failure_count": len(failures) if isinstance(failures, (list, tuple)) else -1,
+                "provider_failure_categories": failure_categories,
+                "expiry_registered": bool(expiry_registered)})
+            return value
+
+        return replace(hooks, create=create_with_diagnostic)
+
+    monkeypatch.setattr(lifecycle_adapters, "azure_hooks", observe_azure_create_outcome)
     router.install_command_boundary(monkeypatch)
     fake_gcs = FakeGCS()
     original_runtime_loader = lifecycle_cli.load_runtime_config
