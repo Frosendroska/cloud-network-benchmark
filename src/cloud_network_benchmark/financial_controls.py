@@ -2377,7 +2377,7 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
         authority_ref = Source.model_validate(first['authority'])
         if authority_ref.sha256 != authority_sha:
             raise FinancialError('financial_continuation_history_invalid')
-        raw = authority_ref.json()
+        raw = authority_ref._json_for_validation()
         card = FinancialAuthorization.model_validate(raw)
         for _, row_record in rows:
             validate_o32_financial_snapshot_binding(row_record['financial'], card)
@@ -2549,7 +2549,8 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
                 raise FinancialError('financial_continuation_history_invalid')
             all_runs.update(runs)
             if predecessor:
-                _validate_o3_predecessor_terminal(state, reservation_id, record)
+                _validate_o3_predecessor_terminal(state, reservation_id, record,
+                    predecessor_cleanup_events)
         expected_campaigns = {entry['campaign_id'] for entry in card.entries}
         if ((seen_campaigns != expected_campaigns) if predecessor
                 else not seen_campaigns <= expected_campaigns):
@@ -2564,6 +2565,16 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
     if not _O3_EPOCH_ANCHORS <= groups.keys():
         raise FinancialError('financial_continuation_history_invalid')
     epoch_groups = _o3_epoch_group_keys(groups, candidate_key)
+    predecessor_rows = [
+        (reservation_id, record)
+        for key, rows in groups.items()
+        if key != candidate_key and key in epoch_groups
+        for reservation_id, record in rows]
+    predecessor_providers = {
+        reservation_id: set(record.get('plan', {}).get('providers', []))
+        for reservation_id, record in predecessor_rows}
+    predecessor_cleanup_events = _o3_predecessor_cleanup_event_index(
+        state.get('events'), predecessor_providers)
     for key, rows in groups.items():
         if key == candidate_key or key not in epoch_groups:
             continue
@@ -2614,8 +2625,46 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
                                   if candidate_exposure_source is not None else None)
 
 
+def _o3_predecessor_cleanup_event_index(
+        events: Any, reservation_providers: Mapping[str, set[str]]) -> set[tuple[str, str]]:
+    """Source-verify predecessor cleanup evidence once in this history validation call."""
+    if not isinstance(events, Mapping):
+        raise FinancialError('financial_continuation_predecessor_open')
+    verified: set[tuple[str, str]] = set()
+    for event in events.values():
+        payload = event.get('payload') if isinstance(event, Mapping) else None
+        if not isinstance(payload, Mapping):
+            continue
+        reservation_id = payload.get('reservation_id')
+        provider = payload.get('provider')
+        if (not isinstance(reservation_id, str) or not isinstance(provider, str)
+                or reservation_id not in reservation_providers
+                or provider not in reservation_providers[reservation_id]):
+            continue
+        expected_digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        if event.get('digest') != expected_digest:
+            continue
+        try:
+            Source(path=payload.get('source_path', ''),
+                sha256=payload.get('source_sha256', '')).read()
+        except (FinancialError, ValueError, OSError):
+            continue
+        absent_ids = payload.get('absent_resource_ids')
+        if (payload.get('cleanup_verified_absent') is True
+                and payload.get('billable_resources_present') is False
+                and isinstance(payload.get('absence_evidence_id'), str)
+                and payload.get('absence_evidence_id').strip()
+                and isinstance(absent_ids, list) and absent_ids
+                and all(isinstance(item, str) and item.strip() for item in absent_ids)
+                and len(set(absent_ids)) == len(absent_ids)):
+            verified.add((reservation_id, provider))
+    return verified
+
+
 def _validate_o3_predecessor_terminal(state: Mapping[str, Any], reservation_id: str,
-                                      record: Mapping[str, Any]) -> None:
+                                      record: Mapping[str, Any],
+                                      cleanup_event_index: set[tuple[str, str]]) -> None:
     providers = set(record.get('plan', {}).get('providers', []))
     bills = record.get('provider_billing')
     if (record.get('cleanup_open') is not False or record.get('lifecycle_terminal') is not True
@@ -2632,28 +2681,7 @@ def _validate_o3_predecessor_terminal(state: Mapping[str, Any], reservation_id: 
     if not isinstance(events, Mapping):
         raise FinancialError('financial_continuation_predecessor_open')
     for provider in providers:
-        cleanup_bound = False
-        for event_id, event in events.items():
-            payload = event.get('payload') if isinstance(event, Mapping) else None
-            if not isinstance(payload, Mapping) or payload.get('reservation_id') != reservation_id or payload.get('provider') != provider:
-                continue
-            expected_digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-            if event.get('digest') != expected_digest:
-                continue
-            try:
-                Source(path=payload.get('source_path', ''), sha256=payload.get('source_sha256', '')).read()
-            except (FinancialError, ValueError, OSError):
-                continue
-            if (payload.get('cleanup_verified_absent') is True
-                    and payload.get('billable_resources_present') is False
-                    and isinstance(payload.get('absence_evidence_id'), str)
-                    and payload.get('absence_evidence_id').strip()
-                    and isinstance(payload.get('absent_resource_ids'), list)
-                    and payload.get('absent_resource_ids')
-                    and all(isinstance(item, str) and item.strip()
-                            for item in payload.get('absent_resource_ids', []))
-                    and len(set(payload.get('absent_resource_ids', []))) == len(payload.get('absent_resource_ids', []))):
-                cleanup_bound = True
+        cleanup_bound = (reservation_id, provider) in cleanup_event_index
         # Unknown final invoices remain represented by the original retained
         # commitment and estimate/actual high-water in check_shared_finances.
         # A missing actual bill is not reinterpreted as zero or as a release.
@@ -2672,6 +2700,12 @@ def _verified_settlement_amounts(record: Mapping[str, Any], state: Mapping[str, 
             or reservation_id in state.get('cleanup_open', ())
             or reservation_id in state.get('cleanup_blocked', ())
             or reservation_id in state.get('budget_blocked', ())):
+        return None
+    # A settlement is impossible unless every provider's bill is final. Avoid
+    # scanning unrelated historical events when the current liability stays
+    # conservative; no event can convert an unknown invoice into a release.
+    if any(not isinstance(bills.get(provider), Mapping)
+            or bills[provider].get('final') is not True for provider in providers):
         return None
     events = state.get('events')
     if not isinstance(events, Mapping):
