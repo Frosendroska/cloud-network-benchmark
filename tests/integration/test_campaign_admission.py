@@ -2557,6 +2557,10 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
     assert generated_config['admission']['lifetime_cap_seconds'] == PROFILE_SPECS[
         CALIBRATION_PROFILE]['cap_seconds']
     cost_input = load_cost_inputs(Path(stage['cost_input_path']))
+    source_checked_at = datetime.fromisoformat(
+        source_quote['checked_at'].replace('Z', '+00:00'))
+    assert accepted['prices_checked_on'] == source_checked_at.date().isoformat()
+    assert cost_input.prices_checked_on == accepted['prices_checked_on']
     assert {key: Decimal(value) for key, value in cost_input.payload['funding'].items()
         if key in funding_buckets} == native_funding_totals
     assert (cost_input.payload['funding']['total_limit'],
@@ -2579,7 +2583,8 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
     valid_until = (now + timedelta(hours=8)).isoformat()
     official_urls = source_quote.get('official_urls') or ['https://example.invalid/SYNTHETIC-NONAUTHORIZING']
     price = {'path':entry['cost_inputs_path'],'sha256':binding['cost_sha256'],
-        'official_urls':official_urls,'checked_at':now.isoformat(),'valid_until':valid_until}
+        'official_urls':official_urls,'checked_at':source_quote['checked_at'],
+        'valid_until':valid_until}
     fx_data = {'checked_at':now.isoformat(),'valid_until':valid_until,
         'official_urls':['https://example.invalid/SYNTHETIC-NONAUTHORIZING'],
         'currency':'USD','budget_currency':'EUR','conservative_eur_per_unit':'1'}
@@ -2744,11 +2749,17 @@ def test_cal_s1_shared_protected_tail_with_synthetic_closed_snapshot(
     settings['ledger']['scope_id'] = 'SYNTHETIC-CLOSED-SCOPE'
     settings['pricing']['source'] = str(tmp_path / 'SYNTHETIC-price-source.json')
     price_path = Path(settings['pricing']['source'])
-    price_path.write_text(json.dumps({'official_urls':['https://example.invalid/SYNTHETIC']}))
+    synthetic_now = datetime.now(timezone.utc).replace(microsecond=0)
+    synthetic_checked_at = (synthetic_now.replace(hour=23, minute=59, second=59, microsecond=999999)
+        - timedelta(days=1)).isoformat()
+    synthetic_valid_until = (synthetic_now + timedelta(hours=8)).isoformat()
+    price_path.write_text(json.dumps({'official_urls':['https://example.invalid/SYNTHETIC'],
+        'checked_at':synthetic_checked_at,'valid_until':synthetic_valid_until}))
     settings['pricing']['id'] = 'SYNTHETIC-CAL-COST-INPUT'
     settings['pricing']['funding'].update(primary='100', replacements='0', tax='20',
         uncertainty='25')
-    settings['pricing']['checked_on'] = datetime.now(timezone.utc).date().isoformat()
+    settings['pricing']['checked_on'] = datetime.fromisoformat(synthetic_checked_at).date().isoformat()
+    assert settings['pricing']['checked_on'] != synthetic_now.date().isoformat()
     o16_path, o9_path = tmp_path/'SYNTHETIC-O16.json', tmp_path/'SYNTHETIC-O9.json'
     o16_path.write_text('{"synthetic_only":true}')
     o9_path.write_text('{"synthetic_only":true}')
