@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from cloud_network_benchmark import financial_controls as fc
+from cloud_network_benchmark import admission
 
 
 O32_PATH = Path(os.environ.get('CNB_O32_TOTAL_CEILING_SOURCE_PATH',
@@ -74,6 +75,29 @@ def test_o32_funding_limit_applies_to_positive_bucket_deltas_only():
     with pytest.raises(fc.FinancialError, match='financial_funding_limit_exceeded'):
         fc.validate_o32_incremental_funding({
             'primary': '11.6266', 'uncertainty': '3.4790', 'optional': '0.0001'})
+
+
+def test_o32_reconciliation_source_bundle_is_exact_and_non_card(tmp_path, monkeypatch):
+    if not O32_PATH.is_file():
+        pytest.skip('protected O32 input is available only in the reviewed local/native workspace')
+    budget, ceiling = _parents()
+    monkeypatch.setattr(fc, 'validate_o9_budget_amendment_source', lambda ref: ref)
+    monkeypatch.setattr(fc, 'validate_o16_ceiling_amendment_source', lambda ref, *, prior_budget_amendment: ref)
+    bundle = {
+        'total_ceiling_amendment': {'path': str(O32_PATH),
+            'sha256': fc._O32_TOTAL_CEILING_AMENDMENT_SHA256},
+        'prior_budget_amendment': budget.model_dump(mode='json'),
+        'prior_ceiling_amendment': ceiling.model_dump(mode='json'),
+    }
+    source, refs = admission._validated_o32_amendment_sources(bundle)
+    assert source.sha256 == fc._O32_TOTAL_CEILING_AMENDMENT_SHA256
+    assert set(refs) == set(bundle)
+    with pytest.raises(ValueError, match='exactly the O9, O16 and O32 Sources'):
+        admission._validated_o32_amendment_sources({**bundle, 'paid_authorization': {}})
+    bad = {**bundle, 'total_ceiling_amendment': {**bundle['total_ceiling_amendment'],
+        'sha256': '0' * 64}}
+    with pytest.raises(fc.FinancialError, match='financial_amendment_invalid'):
+        admission._validated_o32_amendment_sources(bad)
 
 
 def test_o32_second_parent_snapshot_cannot_drop_source(monkeypatch):

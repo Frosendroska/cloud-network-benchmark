@@ -49,6 +49,20 @@ def _decimal(value: Any, name: str = "money") -> Decimal:
     return result
 
 
+def _validated_o32_amendment_sources(bundle: Mapping[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """Validate the non-dispatch O32 source chain used for a locked top-up check."""
+    from .financial_controls import Source, validate_o32_total_ceiling_amendment_source
+    expected_keys = {"total_ceiling_amendment", "prior_budget_amendment", "prior_ceiling_amendment"}
+    if not isinstance(bundle, Mapping) or set(bundle) != expected_keys:
+        raise ValueError("O32 source bundle must contain exactly the O9, O16 and O32 Sources")
+    refs = {key: Source.model_validate(value) for key, value in bundle.items()}
+    validated = validate_o32_total_ceiling_amendment_source(
+        refs["total_ceiling_amendment"],
+        prior_budget_amendment=refs["prior_budget_amendment"],
+        prior_ceiling_amendment=refs["prior_ceiling_amendment"])
+    return validated, refs
+
+
 class _FifoLedgerLockGate:
     """Order same-process waiters while flock remains the actual cross-process lock."""
 
@@ -2492,7 +2506,7 @@ class BudgetLedger:
             _release_ledger_lock(fd)
 
     def reconcile_cost_source(self, inputs: CostInputs, review_evidence: Mapping[str, Any], *,
-                              o32_financial_authorization: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+                              o32_financial_amendment: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
         """Switch dated cost inputs only with a durable, source-linked human review record.
 
         O32 may bound only the positive incremental funding delta derived while
@@ -2507,38 +2521,25 @@ class BudgetLedger:
             raise ValueError("source_mismatch: cost source review does not cover this payload and scope")
         fd = self._lock()
         try:
-            o32_card = None
-            o32_authority_source = None
-            if o32_financial_authorization is not None:
-                from .financial_controls import (FinancialAuthorization, Source,
-                    _validate_o2_amendment,
-                    validate_o32_total_ceiling_amendment_source)
+            o32_source = None
+            o32_source_refs = None
+            if o32_financial_amendment is not None:
                 try:
-                    o32_authority_source = Source.model_validate(o32_financial_authorization)
-                    o32_card = FinancialAuthorization.model_validate(o32_authority_source.json())
-                    if (o32_card.continuation_total_ceiling_amendment is None
-                            or o32_card.continuation_budget_amendment is None
-                            or o32_card.continuation_ceiling_amendment is None):
-                        raise ValueError("O32 financial authority is incomplete")
-                    now = _utc(self.utc_now())
-                    _validate_o2_amendment(o32_card, now=now,
-                        end=now, existing_authorization=True)
-                    validate_o32_total_ceiling_amendment_source(
-                        o32_card.continuation_total_ceiling_amendment,
-                        prior_budget_amendment=o32_card.continuation_budget_amendment,
-                        prior_ceiling_amendment=o32_card.continuation_ceiling_amendment)
+                    o32_source, o32_source_refs = _validated_o32_amendment_sources(
+                        o32_financial_amendment)
                 except Exception as exc:
-                    raise ValueError("financial_amendment_invalid: O32 source-bound card required") from exc
+                    raise ValueError("financial_amendment_invalid: exact O32 source bundle required") from exc
             state = self._read()
             current = state.get("active_cost_source")
             if current and current.get("sha256") == inputs.payload_sha256:
                 return state
             raw_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
-            if o32_card is not None:
-                o32_payload = o32_card.continuation_total_ceiling_amendment.json()
+            if o32_source is not None:
+                o32_payload = o32_source.json()
                 expected_ledger = o32_payload.get("current_closed_ledger", {})
                 if (state.get("revision") != expected_ledger.get("revision")
-                        or raw_sha != expected_ledger.get("sha256")):
+                        or raw_sha != expected_ledger.get("sha256")
+                        or state.get("scope_id") != "thesis-primary"):
                     raise ValueError("ledger snapshot changed; refresh O32 funding reconciliation")
             new_funding = inputs.payload.get("funding", {})
             consumed: dict[str, Decimal] = {}
@@ -2552,26 +2553,30 @@ class BudgetLedger:
                 target = _decimal(new_funding.get(bucket, "0"))
                 old_total = consumed.get(bucket, Decimal("0")) + _decimal(
                     state.get("funding_remaining", {}).get(bucket, "0"))
-                if o32_card is not None:
-                    incremental_funding[bucket] = max(target - old_total, Decimal("0"))
+                incremental_funding[bucket] = max(target - old_total, Decimal("0"))
                 remaining = target - consumed.get(bucket, Decimal("0"))
                 if remaining < 0:
                     raise ValueError("budget_exhausted: revised source is below preserved commitments")
                 if remaining > 0 or bucket in new_funding:
                     updated[bucket] = str(remaining)
-            if o32_card is not None:
+            if o32_source is not None:
                 from .financial_controls import validate_o32_incremental_funding
                 try:
                     validate_o32_incremental_funding(incremental_funding)
                 except FinancialError as exc:
                     raise ValueError("financial_funding_limit_exceeded: O32 " + exc.reason) from None
+            elif (raw_sha == "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21"
+                    and any(value > 0 for value in incremental_funding.values())):
+                raise ValueError("financial_amendment_invalid: O32 source required for positive funding on closed1007")
             state["funding_remaining"] = updated
             source_record = {"path": inputs.source_path, "sha256": inputs.payload_sha256,
                 "source_sha256": inputs.source_sha256}
             history_record = {**source_record, "review_evidence_id": review_evidence["evidence_id"]}
-            if o32_authority_source is not None:
-                source_record["o32_financial_authorization"] = o32_authority_source.model_dump()
-                history_record["o32_financial_authorization"] = o32_authority_source.model_dump()
+            if o32_source_refs is not None:
+                source_record["o32_financial_amendment"] = {
+                    key: value.model_dump() for key, value in o32_source_refs.items()}
+                history_record["o32_financial_amendment"] = {
+                    key: value.model_dump() for key, value in o32_source_refs.items()}
             state["active_cost_source"] = source_record
             state["source_history"].append(history_record)
             self._write(state)
