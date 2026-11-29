@@ -1984,12 +1984,37 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     ledger_lock_guard = threading.Lock()
     ledger_lock_waits = {}
     ledger_lock_holds = {}
+    ledger_lock_thread_cpu = {}
+    ledger_lock_source_caches = {}
+    ledger_lock_callers = {}
+    ledger_release_context = {}
     # Test-only attribution: identify which real provider-stage callback owns a
     # ledger lock wait, and retain its untouched returned outcome for diagnosis.
     ledger_operation_context = threading.local()
     retrieve_stage_observations = []
     import fcntl as real_fcntl
     original_ledger_flock = real_fcntl.flock
+    import traceback
+
+    def public_ledger_api_frame():
+        public_methods = {"inspect", "check_stage_fit", "debit_result_transfer",
+            "claim_creation", "reconcile", "reserve", "initialize"}
+        for frame in reversed(traceback.extract_stack(limit=32)):
+            if (frame.filename.endswith("/cloud_network_benchmark/admission.py")
+                    and frame.name in public_methods):
+                return {"file": "admission.py", "function": frame.name,
+                    "line": frame.lineno}
+        return None
+
+    def source_cache_metrics():
+        from cloud_network_benchmark.financial_controls import _SOURCE_VALIDATION_CACHE
+        cache = _SOURCE_VALIDATION_CACHE.get()
+        if cache is None:
+            return None
+        return {"source_count": len(cache["bytes"]), "source_bytes": cache["bytes_total"],
+            "parsed_json_count": len(cache["json"]),
+            "stored_commitment_rows": len(cache["stored_commitments"]),
+            "uncached_source_reads": cache["uncached_source_read_count"]}
 
     def observed_ledger_flock(fd, operation):
         try:
@@ -2002,9 +2027,11 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         thread_id = threading.get_ident()
         key = (fd, thread_id)
         if operation & real_fcntl.LOCK_EX:
+            caller = public_ledger_api_frame()
             now_real = time.perf_counter()
             with ledger_lock_guard:
                 started = ledger_lock_waits.setdefault(key, now_real)
+                ledger_lock_callers[key] = caller
             try:
                 result = original_ledger_flock(fd, operation)
             except BlockingIOError:
@@ -2016,29 +2043,40 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                             "thread": threading.current_thread().name, "thread_id": thread_id,
                             "real_perf_seconds": now_real,
                             "wait_seconds": elapsed,
+                            "public_api": caller,
                             "provider_stage": getattr(ledger_operation_context, "value", None)})
                 raise
             now_real = time.perf_counter()
             with ledger_lock_guard:
                 ledger_lock_waits.pop(key, None)
                 ledger_lock_holds[key] = now_real
+                ledger_lock_thread_cpu[key] = time.thread_time()
                 if now_real - started >= 0.01:
                     ledger_lock_events.append({"event": "acquired", "thread": threading.current_thread().name,
                         "thread_id": thread_id, "real_perf_seconds": now_real,
                         "wait_seconds": now_real - started,
+                        "public_api": caller,
                         "provider_stage": getattr(ledger_operation_context, "value", None)})
             return result
         if operation & real_fcntl.LOCK_UN:
             now_real = time.perf_counter()
             with ledger_lock_guard:
                 held_from = ledger_lock_holds.pop(key, None)
+                thread_cpu_from = ledger_lock_thread_cpu.pop(key, None)
+                caller = ledger_lock_callers.pop(key, None)
             result = original_ledger_flock(fd, operation)
             if held_from is not None:
                 released_at = time.perf_counter()
+                released_thread_cpu = time.thread_time()
+                context = ledger_release_context.pop(key, {})
                 with ledger_lock_guard:
                     ledger_lock_events.append({"event": "released", "thread": threading.current_thread().name,
                         "thread_id": thread_id, "real_perf_seconds": released_at,
                         "held_seconds": released_at - held_from,
+                        "held_thread_cpu_seconds": (released_thread_cpu - thread_cpu_from
+                            if thread_cpu_from is not None else None),
+                        "public_api": caller,
+                        "source_cache": context.get("source_cache"),
                         "provider_stage": getattr(ledger_operation_context, "value", None)})
                 # Synthetic command/archive boundaries complete immediately.
                 # Yield beyond the production lock's 10 ms poll interval after
@@ -2047,8 +2085,47 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             return result
         return original_ledger_flock(fd, operation)
 
+    original_begin_ledger_source_scope = admission_module._begin_ledger_source_validation_scope
+
+    def observed_begin_ledger_source_scope():
+        token = original_begin_ledger_source_scope()
+        thread_id = threading.get_ident()
+        with ledger_lock_guard:
+            matching = [key for key in ledger_lock_holds if key[1] == thread_id]
+            if len(matching) == 1:
+                from cloud_network_benchmark.financial_controls import _SOURCE_VALIDATION_CACHE
+                ledger_lock_source_caches[matching[0]] = _SOURCE_VALIDATION_CACHE.get()
+        return token
+
+    original_release_ledger_lock = admission_module._release_ledger_lock
+
+    def observed_release_ledger_lock(fd):
+        try:
+            info = os.fstat(fd)
+            is_target = (info.st_dev, info.st_ino) == (ledger_lock_stat.st_dev,
+                ledger_lock_stat.st_ino)
+        except OSError:
+            is_target = False
+        if is_target:
+            key = (fd, threading.get_ident())
+            with ledger_lock_guard:
+                cache = ledger_lock_source_caches.pop(key, None)
+            if cache is None:
+                cache_metrics = source_cache_metrics()
+            else:
+                cache_metrics = {"source_count": len(cache["bytes"]),
+                    "source_bytes": cache["bytes_total"],
+                    "parsed_json_count": len(cache["json"]),
+                    "stored_commitment_rows": len(cache["stored_commitments"]),
+                    "uncached_source_reads": cache["uncached_source_read_count"]}
+            ledger_release_context[key] = {"source_cache": cache_metrics}
+        return original_release_ledger_lock(fd)
+
     monkeypatch.setattr(admission_module, "fcntl", SimpleNamespace(flock=observed_ledger_flock,
         LOCK_EX=real_fcntl.LOCK_EX, LOCK_NB=real_fcntl.LOCK_NB, LOCK_UN=real_fcntl.LOCK_UN))
+    monkeypatch.setattr(admission_module, "_begin_ledger_source_validation_scope",
+        observed_begin_ledger_source_scope)
+    monkeypatch.setattr(admission_module, "_release_ledger_lock", observed_release_ledger_lock)
 
     original_remote_stage_builder = lifecycle_remote.build_provider_remote_stages
     def observe_retrieve_stage(provider, action):
@@ -2573,14 +2650,22 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                                 acquired = time.perf_counter()
                                 from cloud_network_benchmark.financial_controls import (
                                     _SOURCE_VALIDATION_CACHE)
+                                import traceback
+                                public_frames = [frame for frame in traceback.extract_stack(limit=24)
+                                    if frame.filename.endswith("/cloud_network_benchmark/admission.py")
+                                    and frame.name in {"check_stage_fit", "debit_result_transfer"}]
+                                caller = ({"file": "admission.py", "function": public_frames[-1].name,
+                                    "line": public_frames[-1].lineno} if public_frames else None)
                                 active_lock_acquisition["value"] = {
                                     "operation": active_lock_operation["label"],
                                     "thread_id": threading.get_ident(),
                                     "acquired_at": acquired,
-                                    "source_cache": _SOURCE_VALIDATION_CACHE.get()}
+                                    "source_cache": _SOURCE_VALIDATION_CACHE.get(),
+                                    "public_caller": caller}
                                 lock_events.append({"operation": active_lock_operation["label"],
                                     "wait_seconds": acquired - started,
-                                    "hold_seconds": None, "result": "acquired"})
+                                    "hold_seconds": None, "result": "acquired",
+                                    "public_caller": caller})
                                 return fd
                             except BaseException as exc:
                                 lock_events.append({"operation": active_lock_operation["label"],
