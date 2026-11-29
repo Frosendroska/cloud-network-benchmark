@@ -516,11 +516,6 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                     "sha256": native_history_sha256}:
                 raise AssertionError("corrected standing Source does not bind the supplied exact ledger snapshot")
             standing_external_payload = source_payload
-            # This supplied post-correction baseline is eligible for the
-            # existing O9/O16 lineage gates because its hash-bound standing
-            # Source links it to the exact immutable snapshot. Keep the
-            # historical allowlists untouched for every other mode.
-            o9_native_history = o16_native_history = True
         if v2_pair_reuse_temp and native_history_sha256 != "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7":
             raise AssertionError("v2 pair reuse TEMP proof requires the exact O26-corrected closed991 snapshot")
         if (native_history_sha256 ==
@@ -562,14 +557,16 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7",
             "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21",
             "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"}
+        if standing_corrected_temp:
+            # The corrected Source has already matched this exact snapshot's
+            # revision and digest above; preserve old allowlists otherwise.
+            o9_native_history = o16_native_history = True
         if o9_mode and not (o9_native_history or o16_native_history):
             raise AssertionError("O9 sources are qualified only against immutable closed-702, closed-801, or closed-810 history")
         if (o32_current_history_temp or standing_first_allocation_temp) and (
                 not o9_mode or not o16_native_history):
             if not standing_corrected_temp:
                 raise AssertionError("current-history funding qualification requires the exact O9 and O16 source chain")
-        if standing_corrected_temp:
-            o9_native_history = o16_native_history = True
         if (not standing_corrected_temp and native_history_sha256 not in {
                 "607c3419063ed7ffca718b59b6aa7217c84e49e0103aad9f4ecb83947bef168c",
                 "497e552e6eab32822cffcf4ad857616d3693b04492a45c87d3e50160d6b5513e",
