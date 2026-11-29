@@ -1347,6 +1347,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     # Resolve the actual six parent/provider bindings through the same runtime,
     # manifest, config and cost loaders used by financial preflight.
     bindings = []
+    lifecycle_clock_base = now
     for entry in stage["entries"]:
         assert set(entry["run_ids"]) == {"aws", "azure", "gcp"}
         assert len(set(entry["run_ids"].values())) == 3
@@ -1354,6 +1355,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             selected_providers=set(entry["run_ids"]), allow_missing_approval_evidence=True)
         parent, children = load_initialized_campaign(Path(entry["parent_manifest_path"]),
             repository_root=repository_root, config_path=Path(entry["config_path"]))
+        lifecycle_clock_base = max(lifecycle_clock_base, parent.updated_at,
+            *(child.updated_at for child in children.values()))
         campaign, _ = resolve_campaign(Path(entry["config_path"]), repository_root)
         costs = load_cost_inputs(Path(entry["cost_inputs_path"]))
         admission, plan = build_admission_request(campaign=campaign, parent=parent,
@@ -2121,12 +2124,16 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
 
     # The two provider fixtures share one bounded high-water clock based on
     # the current instant. Provider/module-local clock adapters stay local.
-    bounded_now = now
+    # Preparation can create the second parent's initialized manifests after
+    # the test's rounded wall-clock anchor. Start the lifecycle fixture at the
+    # latest real initialization timestamp, then let its shared elapsed offset
+    # advance every lifecycle event from that same point.
+    bounded_now = lifecycle_clock_base
     monkeypatch.setattr(lifecycle_fixture, "NOW", bounded_now)
     monkeypatch.setattr(aws_fixture, "NOW", bounded_now)
     lifecycle_clock = lifecycle_fixture.Clock()
     real_monotonic = time.monotonic
-    lifecycle_clock.utc_now = lambda: now + timedelta(seconds=lifecycle_clock._offset())
+    lifecycle_clock.utc_now = lambda: bounded_now + timedelta(seconds=lifecycle_clock._offset())
     lifecycle_clock.monotonic = lambda: real_monotonic() + lifecycle_clock._offset()
     original_clock_sleep = lifecycle_clock.sleep
 
