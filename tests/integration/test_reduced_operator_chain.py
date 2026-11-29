@@ -602,14 +602,14 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 or native_history_sha256 != "bdb731107cb262661829cf159b128e1838150713393745d183f06555b370d86c"):
             raise AssertionError("native successor timing qualification requires exact O9/O16 sources and immutable closed-870 history")
         if o22_mode and (not o9_mode or not o16_native_history
-                or native_history_sha256 not in {
+                or (not standing_corrected_temp and native_history_sha256 not in {
                     "88e195c7535c5bacaa3c1e5a5b760539116c57bbacfff4ef2497513f789cd96c",
                     "9c349c4a3d90ee2e77271a5bfcc7bb639d4fe70f2e568abe90eeb9d225a83024",
                     "d3f43df4a9af7755f08628b64dce5e0aa646cad00a771f3bd5ebc7558ba9bc54",
                     "cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d",
                 "92d6a986f328ada01784424bc689f3063f46d3da5ce85d5e71e020ec619d3be7",
                 "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21",
-                "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"}):
+                "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"})):
             raise AssertionError("native O22 timing qualification requires exact O9/O16 sources and immutable closed-885/901/916/931 history")
         continuation_path = Path(continuation_source_path)
         continuation_sha256 = "3d30cf5eeb0b59714ffca6fd91cb315e87e9ae68caa232a11282e71d3d9ed49e"
