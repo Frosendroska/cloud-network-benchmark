@@ -360,6 +360,46 @@ def test_successor_source_is_separately_pinned_and_binds_latest_closed_predecess
         raw_sha256=baseline["sha256"], scope_id="thesis-primary")
 
 
+def test_successor_validator_readonly_source_views_preserve_public_copy_and_scope_hashes(
+        tmp_path, monkeypatch):
+    ref, _state, _baseline = _successor_working_allocation_fixture(tmp_path, monkeypatch)
+    original_bytes = Path(ref.path).read_bytes()
+    expected = json.loads(original_bytes)
+
+    token = fc._begin_ledger_source_validation_scope()
+    try:
+        cached_view = ref._json_for_validation()
+        deepcopy_calls = []
+        original_deepcopy = fc.deepcopy
+        def counted_deepcopy(value):
+            deepcopy_calls.append(None)
+            return original_deepcopy(value)
+        monkeypatch.setattr(fc, "deepcopy", counted_deepcopy)
+        assert fc.validate_continuation_working_allocation_source(ref, **_chain()) == ref
+        assert deepcopy_calls == []
+        assert ref._json_for_validation() is cached_view
+        assert cached_view == expected
+
+        public_copy = ref.json()
+        assert len(deepcopy_calls) == 1
+        public_copy["predecessor_intent"]["stage_id"] = "caller-mutation"
+        assert cached_view == expected
+        assert fc.validate_continuation_working_allocation_source(ref, **_chain()) == ref
+        assert len(deepcopy_calls) == 1
+        assert cached_view == expected
+        assert Path(ref.path).read_bytes() == original_bytes
+    finally:
+        fc._end_ledger_source_validation_scope(token)
+
+    Path(ref.path).write_bytes(original_bytes + b" ")
+    token = fc._begin_ledger_source_validation_scope()
+    try:
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(ref, **_chain())
+    finally:
+        fc._end_ledger_source_validation_scope(token)
+
+
 @pytest.mark.parametrize("change", ["baseline", "cleanup", "blocked", "predecessor_success",
     "provider_cleanup", "history", "cost_lineage", "reservation_ids", "report_tamper"])
 def test_successor_baseline_fails_closed_on_stale_or_ineligible_predecessor(

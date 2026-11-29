@@ -396,7 +396,7 @@ def validate_continuation_working_allocation_source(
     validate_o32_total_ceiling_amendment_source(
         total_ceiling_amendment, prior_budget_amendment=prior_budget_amendment,
         prior_ceiling_amendment=prior_ceiling_amendment)
-    payload = ref.json()
+    payload = ref._json_for_validation()
     expected_funding = {
         'primary': '11.6284', 'uncertainty': '3.4885', 'tax': '0',
         'replacements': '0', 'optional': '0', 'total': '15.1169'}
@@ -427,9 +427,9 @@ def validate_continuation_working_allocation_source(
         try:
             instruction_ref = Source.model_validate(payload.get('current_instruction_source'))
             receipt_source = Source.model_validate(correction_ref)
-            receipt = receipt_source.json()
+            receipt = receipt_source._json_for_validation()
             baseline = payload.get('current_closed_ledger')
-            instruction = instruction_ref.json()
+            instruction = instruction_ref._json_for_validation()
         except Exception:
             raise FinancialError('financial_amendment_invalid') from None
         receipt_events = receipt.get('events')
@@ -474,12 +474,12 @@ def _validate_continuation_successor_working_allocation_source(
         total_ceiling_amendment, prior_budget_amendment=prior_budget_amendment,
         prior_ceiling_amendment=prior_ceiling_amendment)
     try:
-        payload = ref.json()
+        payload = ref._json_for_validation()
         instruction_ref = Source.model_validate(payload.get('current_instruction_source'))
         prior_ref = Source.model_validate(payload.get('prior_working_allocation_source'))
         closeout_ref = Source.model_validate(payload.get('predecessor_closeout'))
-        instruction = instruction_ref.json()
-        closeout = closeout_ref.json()
+        instruction = instruction_ref._json_for_validation()
+        closeout = closeout_ref._json_for_validation()
     except Exception:
         raise FinancialError('financial_amendment_invalid') from None
     baseline = payload.get('current_closed_ledger')
@@ -489,11 +489,11 @@ def _validate_continuation_successor_working_allocation_source(
         raise FinancialError('financial_amendment_invalid')
     try:
         original_closeout_ref = Source.model_validate(closeout.get('original_closeout'))
-        original_closeout = original_closeout_ref.json()
+        original_closeout = original_closeout_ref._json_for_validation()
         journal_ref = Source.model_validate(closeout.get('original_journal'))
-        original_journal = journal_ref.json()
+        original_journal = journal_ref._json_for_validation()
         absence_ref = Source.model_validate(closeout.get('independent_absence'))
-        absence_report = absence_ref.json()
+        absence_report = absence_ref._json_for_validation()
         snapshot_ref = Source.model_validate(closeout.get('ledger_snapshot'))
     except Exception:
         raise FinancialError('financial_amendment_invalid') from None
@@ -639,7 +639,7 @@ def _validate_continuation_successor_working_allocation_source(
 def validate_continuation_working_allocation_baseline(ref: Source, *, state: Mapping[str, Any],
         raw_sha256: str, scope_id: str) -> None:
     """Bind a post-correction allocation to its exact closed ledger and verified events."""
-    payload = ref.json()
+    payload = ref._json_for_validation()
     candidate_kind = payload.get('kind')
     if candidate_kind in (
             'genuine-human-standing-S1-S3-successor-working-allocation',
@@ -697,7 +697,7 @@ def validate_continuation_working_allocation_baseline(ref: Source, *, state: Map
                 or raw_sha256 != baseline.get('sha256') or scope_id != 'thesis-primary'):
             raise FinancialError('financial_amendment_invalid')
         return
-    receipt = Source.model_validate(receipt_ref).json()
+    receipt = Source.model_validate(receipt_ref)._json_for_validation()
     baseline = payload.get('current_closed_ledger')
     if (scope_id != 'thesis-primary' or state.get('scope_id') != scope_id
             or state.get('revision') != baseline.get('revision')
@@ -3401,7 +3401,7 @@ def validate_stored_commitment(record: dict, *, scope_id: str) -> None:
             validate_o9_resume_source(resume_ref)
             validate_o9_budget_amendment_source(budget_ref)
             stored_card = (FinancialAuthorization.model_validate(
-                Source.model_validate(f['authority']).json())
+                Source.model_validate(f['authority'])._json_for_validation())
                 if timing_ref.sha256 != _O9_TIMING_PROPOSAL_SHA256 else None)
             validate_continuation_timing_proposal_source(timing_ref,
                 budget_amendment=budget_ref, resume_source=resume_ref,
@@ -3426,7 +3426,7 @@ def validate_stored_commitment(record: dict, *, scope_id: str) -> None:
     if total_ceiling_amendment is not None:
         try:
             stored_card = FinancialAuthorization.model_validate(
-                Source.model_validate(f['authority']).json())
+                Source.model_validate(f['authority'])._json_for_validation())
             if (stored_card.continuation_total_ceiling_amendment
                     != Source.model_validate(total_ceiling_amendment)
                     or stored_card.continuation_budget_amendment is None
@@ -3441,7 +3441,8 @@ def validate_stored_commitment(record: dict, *, scope_id: str) -> None:
     if (f.get('continuation_total_ceiling_amendment') is not None
             or f.get('continuation_working_allocation_amendment') is not None):
         try:
-            stored_card = FinancialAuthorization.model_validate(Source.model_validate(f['authority']).json())
+            stored_card = FinancialAuthorization.model_validate(
+                Source.model_validate(f['authority'])._json_for_validation())
             working_allocation_amendment = f.get('continuation_working_allocation_amendment')
             source_ref = (Source.model_validate(working_allocation_amendment)
                 if working_allocation_amendment is not None else None)
