@@ -2624,6 +2624,68 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                             selected_providers=set(entry["run_ids"]))
                         runtime_allowances[reservation_id] = _remaining_f11_allowance(
                             runtime["allowance"], "retrieval")
+                    if os.environ.get("CNB_ARCHIVE_DEBIT_PROFILE_ONLY") == "1":
+                        import cProfile
+                        import pstats
+
+                        def profile_public_ledger_call(label, callback):
+                            profiler = cProfile.Profile(timer=time.thread_time)
+                            thread_started = time.thread_time()
+                            wall_started = time.perf_counter()
+                            profiler.enable()
+                            try:
+                                result = callback()
+                            finally:
+                                profiler.disable()
+                            stats = pstats.Stats(profiler)
+                            top = []
+                            for (filename, line, function), values in stats.stats.items():
+                                if ("/cloud_network_benchmark/" not in filename
+                                        or function.startswith("_") or function.startswith("<")):
+                                    continue
+                                top.append({"file": Path(filename).name, "line": line,
+                                    "function": function, "calls": values[0],
+                                    "self_cpu_seconds": values[2],
+                                    "cumulative_cpu_seconds": values[3]})
+                            top.sort(key=lambda item: item["cumulative_cpu_seconds"], reverse=True)
+                            return result, {"operation": label,
+                                "wall_seconds": time.perf_counter() - wall_started,
+                                "thread_cpu_seconds": time.thread_time() - thread_started,
+                                "top_functions": top[:18]}
+
+                        profile_reservation = component_reservations[0]
+                        profile_fit_result, profile_fit_profile = profile_public_ledger_call(
+                            "check_stage_fit", lambda: component_ledger.check_stage_fit(
+                                profile_reservation, stage="retrieval",
+                                remaining=runtime_allowances[profile_reservation]))
+                        profile_debit_result, profile_debit_profile = profile_public_ledger_call(
+                            "debit_result_transfer", lambda: component_ledger.debit_result_transfer(
+                                profile_reservation, provider="aws",
+                                attempt_id=f"profile-{profile_reservation}-aws-part",
+                                maximum_payload_bytes=1))
+                        if not profile_fit_result.eligible or profile_debit_result is not True:
+                            raise AssertionError("serial profile ledger operations did not pass")
+                        after_profile = component_ledger._read()
+                        if any(after_profile["reservations"].get(key)
+                                != before_activation["reservations"].get(key)
+                                for key in original_reservations):
+                            raise AssertionError("serial profile changed a pre-existing reservation row")
+                        if (after_profile["funding_remaining"] != before_component["funding_remaining"]
+                                or after_profile["source_history"][:len(before_component["source_history"])]
+                                    != before_component["source_history"]
+                                or after_profile.get("history", [])[:len(before_component.get("history", []))]
+                                    != before_component.get("history", [])):
+                            raise AssertionError("serial profile changed funding or retained source history")
+                        if native_history and Path(native_history_source).read_bytes() != native_history_bytes:
+                            raise AssertionError("serial profile changed the pinned native snapshot bytes")
+                        print("ARCHIVE_DEBIT_PROFILE_COMPONENT=" + json.dumps({
+                            "scope": "component_only_serial_TEMP_ledger_profile_no_provider_or_cleanup",
+                            "fit": profile_fit_result.eligible,
+                            "debit": profile_debit_result,
+                            "profiles": [profile_fit_profile, profile_debit_profile]},
+                            sort_keys=True))
+                        print("SERIAL_PROFILE_COMPONENT_ONLY_COMPLETE")
+                        return {"component_only": True, "profile_only": True}
                     clock_now = lifecycle_clock.utc_now()
                     monotonic_base = lifecycle_clock.monotonic()
                     wall_base = time.monotonic()
