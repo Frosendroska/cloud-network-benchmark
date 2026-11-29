@@ -2,11 +2,13 @@
 import hashlib
 import json
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import cloud_network_benchmark.admission as admission
 from cloud_network_benchmark import financial_controls as fc
 from cloud_network_benchmark.admission import (BudgetLedger, _funding_remaining_after_pair,
     _release_ledger_lock, load_cost_inputs)
@@ -223,6 +225,53 @@ def test_actual_fractional_pair_recipe_is_not_rounded_up_or_cross_bucket_netted(
         _funding_remaining_after_pair(
             {"primary": "15.116829346482885022857144"},
             {"primary": primary, "uncertainty": uncertainty})
+
+
+def test_standing_reconciliation_history_records_pre_withdrawal_balance(tmp_path, monkeypatch):
+    original = load_cost_inputs(Path(__file__).parents[1] / "fixtures/f11/cost-inputs.json")
+    ledger = BudgetLedger(tmp_path / "standing-withdrawal-history.json",
+        scope_id="thesis-primary", utc_now=lambda: datetime(2026, 11, 29, tzinfo=timezone.utc),
+        monotonic_now=lambda: 1.0, controller_session_id="standing-withdrawal-temp")
+    ledger.initialize(original)
+    fd = ledger._lock()
+    try:
+        state = ledger._read()
+        state["funding_remaining"] = {"primary": "15", "replacements": "0",
+            "tax": "0", "uncertainty": "0", "optional": "0"}
+        ledger._write(state)
+    finally:
+        _release_ledger_lock(fd)
+
+    changed = json.loads(json.dumps(original.payload))
+    changed["funding"].update(primary="11", replacements="0", tax="0",
+        uncertainty="3.4", optional="0")
+    cost_path = tmp_path / "standing-withdrawal-costs.json"
+    cost_path.write_text(json.dumps(changed, sort_keys=True), encoding="utf-8")
+    updated_costs = load_cost_inputs(cost_path)
+    source = _source(tmp_path / "SYNTHETIC-standing-source.json", _payload())
+    pair_snapshot = {"authority": {"sha256": "a" * 64}, "stage_id": "TEMP-STAGE"}
+    monkeypatch.setattr(admission, "_validated_continuation_working_allocation",
+        lambda *args, **kwargs: (source, SimpleNamespace(), pair_snapshot))
+    monkeypatch.setattr(fc, "validate_continuation_working_allocation_baseline",
+        lambda *args, **kwargs: None)
+    monkeypatch.setattr(admission, "_validate_cost_envelopes",
+        lambda *_args: (Decimal("14.4"),
+            {"primary": Decimal("11"), "uncertainty": Decimal("3.4")}, {}))
+    monkeypatch.setattr(fc, "check_shared_finances", lambda *_args, **_kwargs: None)
+    review = {"evidence_id": "SYNTHETIC-REVIEW", "source_path": "synthetic/review.json",
+        "source_sha256": "b" * 64, "reviewed_payload_sha256": updated_costs.payload_sha256,
+        "scope_id": "thesis-primary", "status": "reviewed"}
+
+    reconciled = ledger.reconcile_cost_source(updated_costs, review,
+        continuation_working_allocation_amendment=source.model_dump(mode="json"),
+        financial_plans=[(SimpleNamespace(), SimpleNamespace())])
+    record = reconciled["source_history"][-1]["continuation_working_allocation"]
+    assert record["funding_before_usd"] == {"primary": "15", "replacements": "0",
+        "tax": "0", "uncertainty": "0", "optional": "0"}
+    assert record["funding_after_reconciliation_usd"] == {"primary": "11",
+        "replacements": "0", "tax": "0", "uncertainty": "3.4", "optional": "0"}
+    assert record["unused_funding_withdrawn_usd"] == {"primary": "4",
+        "replacements": "0", "tax": "0", "uncertainty": "0", "optional": "0"}
 
 
 def test_o32_descended_positive_topup_without_standing_source_is_atomic_rejection(

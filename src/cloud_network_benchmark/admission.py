@@ -2971,6 +2971,10 @@ class BudgetLedger:
                         and isinstance(row.get("o32_financial_amendment"), Mapping)
                         for row in state.get("source_history", []))):
                 raise ValueError("financial_amendment_invalid: O32-descended funding requires a standing Source")
+            if working_source is not None:
+                funding_buckets = ("primary", "replacements", "tax", "uncertainty", "optional")
+                funding_before = {key: _decimal(state.get("funding_remaining", {}).get(key, "0"))
+                    for key in funding_buckets}
             state["funding_remaining"] = updated
             source_record = {"path": inputs.source_path, "sha256": inputs.payload_sha256,
                 "source_sha256": inputs.source_sha256}
@@ -2981,9 +2985,6 @@ class BudgetLedger:
                 history_record["o32_financial_amendment"] = {
                     key: value.model_dump() for key, value in o32_source_refs.items()}
             if working_source is not None:
-                funding_buckets = ("primary", "replacements", "tax", "uncertainty", "optional")
-                funding_before = {key: _decimal(state.get("funding_remaining", {}).get(key, "0"))
-                    for key in funding_buckets}
                 funding_after = {key: _decimal(updated.get(key, "0")) for key in funding_buckets}
                 standing_record = {"source_sha256": working_source.sha256,
                     "intent": {"authority_sha256": authority_sha, "stage_id": stage_id},
