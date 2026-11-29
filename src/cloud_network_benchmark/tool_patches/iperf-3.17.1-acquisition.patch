@@ -147,3 +147,226 @@
 +}
 +
 +#endif
+--- a/src/iperf.h
++++ b/src/iperf.h
+@@ -124,6 +124,8 @@
+     atomic_iperf_size_t bytes_received_this_interval;
+     atomic_iperf_size_t bytes_sent_this_interval;
+     atomic_iperf_size_t bytes_sent_omit;
++    iperf_size_t bytes_received_interval_base;
++    iperf_size_t bytes_received_omit;
+     long stream_prev_total_retrans;
+     long stream_retrans;
+     long stream_max_rtt;
+@@ -183,6 +185,8 @@
+ 
+     pthread_t thr;
+     int       done;
++    int       thread_joined;
++    int       socket_closed;
+ 
+     /* configurable members */
+     int       local_port;
+--- a/src/iperf_api.c
++++ b/src/iperf_api.c
+@@ -2466,7 +2466,9 @@
+ 		    r = -1;
+ 		} else {
+ 		    cJSON_AddItemToArray(j_streams, j_stream);
+-		    bytes_transferred = sp->sender ? (sp->result->bytes_sent - sp->result->bytes_sent_omit) : sp->result->bytes_received;
++		    bytes_transferred = sp->sender ? (sp->result->bytes_sent - sp->result->bytes_sent_omit) :
++			(test->role == 's' && test->protocol->id == Ptcp ?
++			 sp->result->bytes_received - sp->result->bytes_received_omit : sp->result->bytes_received);
+ 		    retransmits = (sp->sender && test->sender_has_retransmits) ? sp->result->stream_retrans : -1;
+ 		    cJSON_AddNumberToObject(j_stream, "id", sp->id);
+ 		    cJSON_AddNumberToObject(j_stream, "bytes", bytes_transferred);
+@@ -3321,6 +3323,16 @@
+ /* Reset all of a test's stats back to zero.  Called when the omitting
+ ** period is over.
+ */
++static iperf_size_t
++iperf_receiver_bytes_snapshot(struct iperf_stream_result *rp)
++{
++#ifdef HAVE_STDATOMIC_H
++    return atomic_load_explicit(&rp->bytes_received, memory_order_relaxed);
++#else
++    return rp->bytes_received;
++#endif
++}
++
+ void
+ iperf_reset_stats(struct iperf_test *test)
+ {
+@@ -3338,7 +3350,13 @@
+ 	sp->jitter = 0;
+ 	rp = sp->result;
+         rp->bytes_sent_omit = rp->bytes_sent;
+-        rp->bytes_received = 0;
++        if (test->role == 's' && !sp->sender && test->protocol->id == Ptcp) {
++            rp->bytes_received_omit = iperf_receiver_bytes_snapshot(rp);
++            rp->bytes_received_interval_base = rp->bytes_received_omit;
++        } else {
++            rp->bytes_received = 0;
++            rp->bytes_received_omit = 0;
++        }
+         rp->bytes_sent_this_interval = rp->bytes_received_this_interval = 0;
+ 	if (test->sender_has_retransmits == 1) {
+ 	    struct iperf_interval_results ir; /* temporary results structure */
+@@ -3367,14 +3385,23 @@
+     struct iperf_interval_results *irp, temp;
+     struct iperf_time temp_time;
+     iperf_size_t total_interval_bytes_transferred = 0;
++    iperf_size_t received_snapshot, received_interval_bytes;
+ 
+     temp.omitted = test->omitting;
+     SLIST_FOREACH(sp, &test->streams, streams) {
+         rp = sp->result;
+-	temp.bytes_transferred = sp->sender ? rp->bytes_sent_this_interval : rp->bytes_received_this_interval;
++	if (test->role == 's' && !sp->sender && test->protocol->id == Ptcp) {
++	    received_snapshot = iperf_receiver_bytes_snapshot(rp);
++	    received_interval_bytes = received_snapshot - rp->bytes_received_interval_base;
++	    rp->bytes_received_interval_base = received_snapshot;
++	    temp.bytes_transferred = received_interval_bytes;
++	    total_interval_bytes_transferred += rp->bytes_sent_this_interval + received_interval_bytes;
++	} else {
++	    temp.bytes_transferred = sp->sender ? rp->bytes_sent_this_interval : rp->bytes_received_this_interval;
++	    total_interval_bytes_transferred += rp->bytes_sent_this_interval + rp->bytes_received_this_interval;
++	}
+ 
+         // Total bytes transferred this interval
+-	total_interval_bytes_transferred += rp->bytes_sent_this_interval + rp->bytes_received_this_interval;
+ 
+ 	irp = TAILQ_LAST(&rp->interval_results, irlisthead);
+         /* result->end_time contains timestamp of previous interval */
+@@ -3439,7 +3466,9 @@
+ 	    temp.cnt_error = sp->cnt_error;
+ 	}
+         add_to_interval_list(rp, &temp);
+-        rp->bytes_sent_this_interval = rp->bytes_received_this_interval = 0;
++        rp->bytes_sent_this_interval = 0;
++        if (!(test->role == 's' && !sp->sender && test->protocol->id == Ptcp))
++            rp->bytes_received_this_interval = 0;
+     }
+ 
+     /* Verify that total server's throughput is not above specified limit */
+@@ -3833,7 +3862,8 @@
+                 }
+ 
+                 bytes_sent = sp->result->bytes_sent - sp->result->bytes_sent_omit;
+-                bytes_received = sp->result->bytes_received;
++                bytes_received = (test->role == 's' && test->protocol->id == Ptcp) ?
++                    sp->result->bytes_received - sp->result->bytes_received_omit : sp->result->bytes_received;
+                 total_sent += bytes_sent;
+                 total_received += bytes_received;
+ 
+--- a/src/iperf_server_api.c
++++ b/src/iperf_server_api.c
+@@ -64,6 +64,8 @@
+ #endif /* TCP_CA_NAME_MAX */
+ #endif /* HAVE_TCP_CONGESTION */
+ 
++static int stop_server_workers(struct iperf_test *test);
++
+ void *
+ iperf_server_worker_run(void *s) {
+     struct iperf_stream *sp = (struct iperf_stream *) s;
+@@ -232,12 +234,18 @@
+             break;
+         case TEST_END:
+ 	    test->done = 1;
++            /* Sample only after the last receiver worker can update its byte counter. */
++            if (stop_server_workers(test) < 0) {
++                i_errno = IEPTHREADJOIN;
++                return -1;
++            }
+             cpu_util(test->cpu_util);
+             test->stats_callback(test);
+             SLIST_FOREACH(sp, &test->streams, streams) {
+                 FD_CLR(sp->socket, &test->read_set);
+                 FD_CLR(sp->socket, &test->write_set);
+                 close(sp->socket);
++                sp->socket_closed = 1;
+             }
+             test->reporter_callback(test);
+ 	    if (iperf_set_send_state(test, EXCHANGE_RESULTS) != 0)
+@@ -408,33 +416,47 @@
+     return 0;
+ }
+ 
+-static void
+-cleanup_server(struct iperf_test *test)
++static int
++stop_server_workers(struct iperf_test *test)
+ {
+     struct iperf_stream *sp;
+-
+-    /* Cancel outstanding threads */
+     int i_errno_save = i_errno;
++    int failed = 0;
++
+     SLIST_FOREACH(sp, &test->streams, streams) {
+         int rc;
++        if (sp->thread_joined)
++            continue;
+         sp->done = 1;
+         rc = pthread_cancel(sp->thr);
+         if (rc != 0 && rc != ESRCH) {
+             i_errno = IEPTHREADCANCEL;
+             errno = rc;
+-            iperf_err(test, "cleanup_server in pthread_cancel - %s", iperf_strerror(i_errno));
++            iperf_err(test, "stop_server_workers in pthread_cancel - %s", iperf_strerror(i_errno));
+         }
+         rc = pthread_join(sp->thr, NULL);
+-        if (rc != 0 && rc != ESRCH) {
++        if (rc == 0) {
++            sp->thread_joined = 1;
++        } else {
++            failed = 1;
+             i_errno = IEPTHREADJOIN;
+             errno = rc;
+-            iperf_err(test, "cleanup_server in pthread_join - %s", iperf_strerror(i_errno));
++            iperf_err(test, "stop_server_workers in pthread_join - %s", iperf_strerror(i_errno));
+         }
+         if (test->debug_level >= DEBUG_LEVEL_INFO) {
+             iperf_printf(test, "Thread FD %d stopped\n", sp->socket);
+         }
+     }
+     i_errno = i_errno_save;
++    return failed ? -1 : 0;
++}
++
++static void
++cleanup_server(struct iperf_test *test)
++{
++
++    /* A completed test already stopped workers before its final stats sample. */
++    (void) stop_server_workers(test);
+ 
+     if (test->debug_level >= DEBUG_LEVEL_INFO) {
+         iperf_printf(test, "All threads stopped\n");
+@@ -442,10 +464,11 @@
+ 
+     /* Close open streams */
+     SLIST_FOREACH(sp, &test->streams, streams) {
+-	if (sp->socket > -1) {
++	if (sp->socket > -1 && !sp->socket_closed) {
+             FD_CLR(sp->socket, &test->read_set);
+             FD_CLR(sp->socket, &test->write_set);
+             close(sp->socket);
++            sp->socket_closed = 1;
+             sp->socket = -1;
+ 	}
+     }
+--- a/src/iperf_tcp.c
++++ b/src/iperf_tcp.c
+@@ -65,7 +65,9 @@
+     /* Only count bytes received while we're in the correct state. */
+     if (sp->test->state == TEST_RUNNING) {
+ 	sp->result->bytes_received += r;
+-	sp->result->bytes_received_this_interval += r;
++	/* Server TCP receiver intervals are derived from this single counter. */
++	if (!(sp->test->role == 's' && !sp->sender && sp->test->protocol->id == Ptcp))
++	    sp->result->bytes_received_this_interval += r;
+     }
+     else {
+ 	if (sp->test->debug)

@@ -19,7 +19,7 @@ import threading
 import time
 import traceback
 import itertools
-from dataclasses import replace
+from dataclasses import replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from pathlib import Path
@@ -2252,6 +2252,7 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             "result_duration_seconds", "stdout_is_json", "stderr_nonempty",
             "provider_root_bound", "source_root_bound", "variables_file_bound",
             "binding_succeeded", "plan_response_created", "show_matches_plan",
+            "typed_hooks", "hook_provider_matches",
             "typed_deployment", "provider_identity_matches", "provider_failure_count",
             "provider_failure_categories", "expiry_registered", "semantic_category"}
         row = {key: event[key] for key in allowed if key in event}
@@ -2378,7 +2379,29 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     observed_azure_hooks = lifecycle_adapters.azure_hooks
 
     def observe_azure_create_outcome(*args, **kwargs):
-        hooks = observed_azure_hooks(*args, **kwargs)
+        factory_started = time.perf_counter()
+        factory_offset = float(lifecycle_clock._offset())
+        try:
+            hooks = observed_azure_hooks(*args, **kwargs)
+        except BaseException as exc:
+            exception_type, frames = safe_exception(exc)
+            record_azure_event({"boundary": "azure_hook_factory", "operation": "hook_factory",
+                "status": "raised", "exception_type": exception_type, "frames": frames,
+                "duration_ms": round((time.perf_counter() - factory_started) * 1000, 3),
+                "clock_offset_start_seconds": round(factory_offset, 3),
+                "clock_offset_end_seconds": round(float(lifecycle_clock._offset()), 3),
+                "typed_hooks": False, "hook_provider_matches": False})
+            raise
+        from cloud_network_benchmark.orchestration import ProviderHooks
+        typed_hooks = isinstance(hooks, ProviderHooks)
+        provider_match = typed_hooks and hooks.provider == "azure"
+        record_azure_event({"boundary": "azure_hook_factory", "operation": "hook_factory",
+            "status": "returned", "duration_ms": round((time.perf_counter() - factory_started) * 1000, 3),
+            "clock_offset_start_seconds": round(factory_offset, 3),
+            "clock_offset_end_seconds": round(float(lifecycle_clock._offset()), 3),
+            "typed_hooks": bool(typed_hooks), "hook_provider_matches": bool(provider_match)})
+        if not provider_match:
+            return hooks
         original_create = hooks.create
 
         def create_with_diagnostic():
@@ -2427,7 +2450,18 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
                 "expiry_registered": bool(expiry_registered)})
             return value
 
-        return replace(hooks, create=create_with_diagnostic)
+        try:
+            wrapped_hooks = dataclass_replace(hooks, create=create_with_diagnostic)
+        except BaseException as exc:
+            exception_type, frames = safe_exception(exc)
+            record_azure_event({"boundary": "azure_hook_replacement", "operation": "replace_create",
+                "status": "raised", "exception_type": exception_type, "frames": frames,
+                "typed_hooks": bool(typed_hooks), "hook_provider_matches": bool(provider_match)})
+            raise
+        record_azure_event({"boundary": "azure_hook_replacement", "operation": "replace_create",
+            "status": "returned", "typed_hooks": bool(typed_hooks),
+            "hook_provider_matches": bool(provider_match)})
+        return wrapped_hooks
 
     monkeypatch.setattr(lifecycle_adapters, "azure_hooks", observe_azure_create_outcome)
     router.install_command_boundary(monkeypatch)

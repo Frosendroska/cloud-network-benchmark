@@ -28,7 +28,7 @@ TARGET_OS = "ubuntu-24.04"
 TARGET_ARCH = "x86_64"
 OPERATIONAL_BUILD_HEADS = {
     "sockperf": "b52be5252fa081d62b7ef4bd102873908360a200",
-    "iperf3": "31cb271998fc01c7449318d8fc49d67bdd452d90",
+    "iperf3": "edd0d853381d561ae68e21fd4e7f891e8e148720",
 }
 
 
@@ -86,7 +86,7 @@ class BuildReceipt(StrictModel):
                 "sockperf-3.10-enabled-v1"),
             "iperf3": ("https://codeload.github.com/esnet/iperf/tar.gz/2acfcfe94e928e74542c9f107e02aa6dd4748a79",
                 "2acfcfe94e928e74542c9f107e02aa6dd4748a79",
-                "4ba28124ead0a6aa6c82f07aea47584bef9825623f5a79700c68cd23ccf4588a",
+                "9b0e22a3cf7daf80f0b30e7b06fde3d7fa3f226535384585634a28204c31ca45",
                 "iperf-3.17.1-stats-v1"),
         }
         if self.tool not in expected or self.origin != "controller-prebuilt":
