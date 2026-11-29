@@ -14,6 +14,7 @@ import subprocess
 import copy
 import io
 import os
+import sys
 import threading
 import time
 import traceback
@@ -55,14 +56,87 @@ def _install_cli_output_routers(monkeypatch):
 class _ActualCliPopenBoundary:
     """Adapt known Python process starts to concurrent actual CLI threads."""
 
-    def __init__(self, stdout_router, stderr_router, *, run_clock, original_popen):
+    def __init__(self, stdout_router, stderr_router, *, run_clock, original_popen,
+            guest_execution_root):
         self.stdout_router = stdout_router
         self.stderr_router = stderr_router
         self.run_clock = run_clock
         self.original_popen = original_popen
+        self.guest_execution_root = Path(guest_execution_root).resolve()
         self.processes = []
+        self.guest_archive_commands = []
         self.lock = threading.Lock()
         self._pids = itertools.count(2_000_000_000)
+
+    def _validate_guest_archive(self, command, *, cwd, stdout, stderr, kwargs):
+        if (Path(command[0]).resolve() != Path(sys.executable).resolve()
+                or command[1:4] != ["-S", "-m", "cloud_network_benchmark.guest_archive"]
+                or len(command) != 16):
+            raise AssertionError("guest archive subprocess command is outside its exact CLI shape")
+        environment = kwargs.get("env")
+        if (stdout != subprocess.PIPE or stderr != subprocess.PIPE
+                or kwargs.get("stdin") is not None or kwargs.get("shell", False)
+                or kwargs.get("executable") is not None
+                or not isinstance(environment, dict)
+                or set(environment) != {"PATH", "PYTHONPATH"}
+                or environment["PATH"] != os.environ.get("PATH", "")):
+            raise AssertionError("guest archive subprocess environment or pipes are not isolated")
+        def confined(value, label, *, exists):
+            path = Path(value)
+            if not path.is_absolute() or path.as_posix() != value or ".." in path.parts:
+                raise AssertionError(f"guest archive {label} path is not normalized and absolute")
+            try:
+                relative = path.relative_to(self.guest_execution_root)
+            except ValueError as exc:
+                raise AssertionError(f"guest archive {label} escaped the bounded synthetic root") from exc
+            current = self.guest_execution_root
+            for part in relative.parts:
+                current /= part
+                if current.is_symlink():
+                    raise AssertionError(f"guest archive {label} path traverses a symlink")
+            if exists and not current.exists():
+                raise AssertionError(f"guest archive {label} path is absent")
+            return current
+
+        helper_root = confined(environment["PYTHONPATH"], "helper", exists=True)
+        if (cwd is None or Path(cwd).resolve(strict=True) != helper_root.parent.resolve(strict=True)
+                or not Path(cwd).resolve(strict=True).is_relative_to(self.guest_execution_root)):
+            raise AssertionError("guest archive helper cwd escaped the bounded synthetic root")
+        arguments = command[4:]
+        flags = ("--source", "--destination", "--maximum-part-bytes",
+            "--maximum-archive-bytes", "--minimum-free-bytes", "--inventory")
+        if len(arguments) != 12 or any(arguments[index * 2] != flag
+                for index, flag in enumerate(flags)):
+            raise AssertionError("guest archive CLI arguments differ from the bounded command shape")
+        options = {arguments[index]: arguments[index + 1]
+            for index in range(0, len(arguments), 2)}
+        source = confined(options["--source"], "source", exists=True)
+        destination = confined(options["--destination"], "destination", exists=False)
+        inventory = confined(options["--inventory"], "inventory", exists=True)
+        if (inventory != helper_root / "closed-inventory.json"
+                or not source.is_dir() or destination.exists() or not destination.parent.is_dir()
+                or not inventory.is_file() or inventory.stat().st_size > 1_048_576):
+            raise AssertionError("guest archive source, destination or inventory is not bounded synthetic input")
+        try:
+            part_limit = int(options["--maximum-part-bytes"])
+            archive_limit = int(options["--maximum-archive-bytes"])
+            free_limit = int(options["--minimum-free-bytes"])
+        except ValueError as exc:
+            raise AssertionError("guest archive byte limits must be integers") from exc
+        if not 1 <= part_limit <= (1 << 32) - 1 or not 1 <= archive_limit <= (1 << 30) \
+                or not 0 <= free_limit <= (1 << 30):
+            raise AssertionError("guest archive byte limits exceed the synthetic bounds")
+        package = helper_root / "cloud_network_benchmark"
+        source_package = Path(__file__).resolve().parents[2] / "src" / "cloud_network_benchmark"
+        if package.is_symlink() or not package.is_dir():
+            raise AssertionError("guest archive staged package is absent or unsafe")
+        for name in ("closed_archive.py", "guest_archive.py"):
+            staged, checked_in = package / name, source_package / name
+            if (staged.is_symlink() or checked_in.is_symlink() or not staged.is_file()
+                    or not checked_in.is_file() or staged.stat().st_size > 1_048_576
+                    or staged.read_bytes() != checked_in.read_bytes()):
+                raise AssertionError("guest archive staged helper differs from the checkout source")
+        self.guest_archive_commands.append(tuple(command))
 
     def __call__(self, command, *, cwd=None, stdout=None, stderr=None, **kwargs):
         command = list(command)
@@ -74,6 +148,10 @@ class _ActualCliPopenBoundary:
             executable = Path(command[0]).name if command else ""
             if executable in {"aws", "az", "gcloud", "terraform", "ssh", "scp"}:
                 raise AssertionError(f"unexpected provider command escaped CommandRunner: {command!r}")
+            return self.original_popen(command, cwd=cwd, stdout=stdout, stderr=stderr, **kwargs)
+        if module == "cloud_network_benchmark.guest_archive":
+            self._validate_guest_archive(command, cwd=cwd, stdout=stdout,
+                stderr=stderr, kwargs=kwargs)
             return self.original_popen(command, cwd=cwd, stdout=stdout, stderr=stderr, **kwargs)
         if module not in {"cloud_network_benchmark", "cloud_network_benchmark.campaign_supervisor"}:
             raise AssertionError(f"unexpected Python subprocess module: {module!r}")
@@ -170,6 +248,52 @@ def _join_process(process, timeout):
     if process.thread.is_alive():
         raise TimeoutError("offline CLI adapter child did not stop within its bounded join")
     return process.returncode
+
+
+def test_actual_cli_boundary_runs_only_bounded_staged_guest_archive(tmp_path, monkeypatch):
+    root = tmp_path / "guest-execution"
+    helper_root = root / "helpers" / "vm_a"
+    package = helper_root / "cloud_network_benchmark"
+    source = root / "work" / "vm_a"
+    archive = root / "archives" / "vm_a"
+    for path in (package, source / "measurements", archive.parent):
+        path.mkdir(parents=True, exist_ok=True)
+    native = source / "measurements" / "native.csv"
+    native.write_bytes(b"synthetic native bytes\n")
+    import hashlib
+    import sys as system_module
+    inventory = [{"path": "measurements/native.csv", "size_bytes": native.stat().st_size,
+        "sha256": hashlib.sha256(native.read_bytes()).hexdigest()}]
+    inventory_path = helper_root / "closed-inventory.json"
+    inventory_path.write_text(json.dumps(inventory), encoding="utf-8")
+    source_package = Path(__file__).resolve().parents[2] / "src" / "cloud_network_benchmark"
+    for name in ("closed_archive.py", "guest_archive.py"):
+        shutil.copyfile(source_package / name, package / name)
+    stdout_router = _ThreadRoutedTextIO(io.StringIO())
+    stderr_router = _ThreadRoutedTextIO(io.StringIO())
+    original_popen = subprocess.Popen
+    boundary = _ActualCliPopenBoundary(stdout_router, stderr_router, run_clock=None,
+        original_popen=original_popen, guest_execution_root=root)
+    monkeypatch.setattr(subprocess, "Popen", boundary)
+    command = [system_module.executable, "-S", "-m", "cloud_network_benchmark.guest_archive",
+        "--source", str(source), "--destination", str(archive),
+        "--maximum-part-bytes", "4096", "--maximum-archive-bytes", "2097152",
+        "--minimum-free-bytes", "0", "--inventory", str(inventory_path)]
+    environment = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(helper_root)}
+    completed = subprocess.run(command, cwd=helper_root.parent, env=environment,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=False)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads((archive / "manifest.json").read_text())["files"] == inventory
+    assert len(boundary.guest_archive_commands) == 1
+
+    escaped = list(command)
+    escaped[escaped.index("--source") + 1] = str(tmp_path / "outside-source")
+    with pytest.raises(AssertionError, match="escaped the bounded synthetic root"):
+        boundary(escaped, cwd=helper_root.parent, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=environment, stdin=None, shell=False)
+    with pytest.raises(AssertionError, match="unexpected provider command escaped"):
+        boundary(["terraform", "version"], cwd=helper_root.parent,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
 class _OriginalPlanReviewBoundary:
@@ -2112,7 +2236,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     settings_path.write_text(yaml.safe_dump(settings, sort_keys=False), encoding="utf-8")
     routers = _install_cli_output_routers(monkeypatch)
     cli_boundary = _ActualCliPopenBoundary(*routers, run_clock=lifecycle_clock,
-        original_popen=subprocess.Popen)
+        original_popen=subprocess.Popen,
+        guest_execution_root=tmp_path / "native-guest-fixtures")
     monkeypatch.setattr(subprocess, "Popen", cli_boundary)
     actual_private_roots = Path(stage["state_root"]) / stage["stage_id"]
     reviewer = _OriginalPlanReviewBoundary(private_root=actual_private_roots,
@@ -2136,6 +2261,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     join_error = None
     try:
         cli_boundary.join_all(timeout=150.0)
+        if len(cli_boundary.guest_archive_commands) != 12:
+            raise AssertionError("joined operator chain guest archive CLI count differs from six two-VM children: "
+                f"{len(cli_boundary.guest_archive_commands)}")
     except BaseException as exc:
         join_error = exc
     reviewer_join_error = None
