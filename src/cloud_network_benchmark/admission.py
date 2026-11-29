@@ -2491,8 +2491,14 @@ class BudgetLedger:
         finally:
             _release_ledger_lock(fd)
 
-    def reconcile_cost_source(self, inputs: CostInputs, review_evidence: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Switch dated cost inputs only with a durable, source-linked human review record."""
+    def reconcile_cost_source(self, inputs: CostInputs, review_evidence: Mapping[str, Any], *,
+                              o32_financial_authorization: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+        """Switch dated cost inputs only with a durable, source-linked human review record.
+
+        O32 may bound only the positive incremental funding delta derived while
+        this ledger is locked. The source's full declared funding totals include
+        preserved historical allocations and are never treated as new money.
+        """
         inputs = _validated_cost_inputs(inputs)
         self._validate_gate_evidence(review_evidence)
         if (review_evidence.get("reviewed_payload_sha256") != inputs.payload_sha256
@@ -2501,10 +2507,39 @@ class BudgetLedger:
             raise ValueError("source_mismatch: cost source review does not cover this payload and scope")
         fd = self._lock()
         try:
+            o32_card = None
+            o32_authority_source = None
+            if o32_financial_authorization is not None:
+                from .financial_controls import (FinancialAuthorization, Source,
+                    _validate_o2_amendment,
+                    validate_o32_total_ceiling_amendment_source)
+                try:
+                    o32_authority_source = Source.model_validate(o32_financial_authorization)
+                    o32_card = FinancialAuthorization.model_validate(o32_authority_source.json())
+                    if (o32_card.continuation_total_ceiling_amendment is None
+                            or o32_card.continuation_budget_amendment is None
+                            or o32_card.continuation_ceiling_amendment is None):
+                        raise ValueError("O32 financial authority is incomplete")
+                    now = _utc(self.utc_now())
+                    _validate_o2_amendment(o32_card, now=now,
+                        end=now, existing_authorization=True)
+                    validate_o32_total_ceiling_amendment_source(
+                        o32_card.continuation_total_ceiling_amendment,
+                        prior_budget_amendment=o32_card.continuation_budget_amendment,
+                        prior_ceiling_amendment=o32_card.continuation_ceiling_amendment)
+                except Exception as exc:
+                    raise ValueError("financial_amendment_invalid: O32 source-bound card required") from exc
             state = self._read()
             current = state.get("active_cost_source")
             if current and current.get("sha256") == inputs.payload_sha256:
                 return state
+            raw_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+            if o32_card is not None:
+                o32_payload = o32_card.continuation_total_ceiling_amendment.json()
+                expected_ledger = o32_payload.get("current_closed_ledger", {})
+                if (state.get("revision") != expected_ledger.get("revision")
+                        or raw_sha != expected_ledger.get("sha256")):
+                    raise ValueError("ledger snapshot changed; refresh O32 funding reconciliation")
             new_funding = inputs.payload.get("funding", {})
             consumed: dict[str, Decimal] = {}
             for rec in state["reservations"].values():
@@ -2512,16 +2547,33 @@ class BudgetLedger:
                     released = _decimal(rec.get("released_by_bucket", {}).get(bucket, "0"))
                     consumed[bucket] = consumed.get(bucket, Decimal("0")) + max(_decimal(amount)-released, Decimal("0"))
             updated = {}
+            incremental_funding: dict[str, Decimal] = {}
             for bucket in {"primary", "replacements", "tax", "uncertainty", "optional"}:
-                remaining = _decimal(new_funding.get(bucket, "0")) - consumed.get(bucket, Decimal("0"))
+                target = _decimal(new_funding.get(bucket, "0"))
+                old_total = consumed.get(bucket, Decimal("0")) + _decimal(
+                    state.get("funding_remaining", {}).get(bucket, "0"))
+                if o32_card is not None:
+                    incremental_funding[bucket] = max(target - old_total, Decimal("0"))
+                remaining = target - consumed.get(bucket, Decimal("0"))
                 if remaining < 0:
                     raise ValueError("budget_exhausted: revised source is below preserved commitments")
                 if remaining > 0 or bucket in new_funding:
                     updated[bucket] = str(remaining)
+            if o32_card is not None:
+                from .financial_controls import validate_o32_incremental_funding
+                try:
+                    validate_o32_incremental_funding(incremental_funding)
+                except FinancialError as exc:
+                    raise ValueError("financial_funding_limit_exceeded: O32 " + exc.reason) from None
             state["funding_remaining"] = updated
-            state["active_cost_source"] = {"path": inputs.source_path, "sha256": inputs.payload_sha256, "source_sha256": inputs.source_sha256}
-            state["source_history"].append({"path": inputs.source_path, "sha256": inputs.payload_sha256,
-                "source_sha256": inputs.source_sha256, "review_evidence_id": review_evidence["evidence_id"]})
+            source_record = {"path": inputs.source_path, "sha256": inputs.payload_sha256,
+                "source_sha256": inputs.source_sha256}
+            history_record = {**source_record, "review_evidence_id": review_evidence["evidence_id"]}
+            if o32_authority_source is not None:
+                source_record["o32_financial_authorization"] = o32_authority_source.model_dump()
+                history_record["o32_financial_authorization"] = o32_authority_source.model_dump()
+            state["active_cost_source"] = source_record
+            state["source_history"].append(history_record)
             self._write(state)
             return state
         finally: _release_ledger_lock(fd)
