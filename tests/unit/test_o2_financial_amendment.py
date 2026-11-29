@@ -984,6 +984,59 @@ def test_closed_anchor_digest_summary_is_bounded_and_never_bypasses_source_check
         fc._closed_ledger_anchor_summary.cache_clear()
 
 
+def test_closed_anchor_source_summary_reads_each_time_without_second_hash(tmp_path, monkeypatch):
+    fc._closed_ledger_anchor_summary.cache_clear()
+    path = tmp_path / "source-anchor.json"
+    raw = json.dumps({"revision": 4100, "cleanup_open": [],
+        "cleanup_blocked": []}, sort_keys=True).encode()
+    path.write_bytes(raw)
+    source = fc.Source(path=str(path), sha256=hashlib.sha256(raw).hexdigest())
+    read_calls = []
+    hash_calls = []
+    original_read = fc.Source.read
+    original_sha256 = fc.hashlib.sha256
+
+    def counted_read(self):
+        read_calls.append(self.sha256)
+        return original_read(self)
+
+    def counted_sha256(value=b""):
+        hash_calls.append(len(value))
+        return original_sha256(value)
+
+    monkeypatch.setattr(fc.Source, "read", counted_read)
+    monkeypatch.setattr(fc.hashlib, "sha256", counted_sha256)
+    try:
+        assert fc._closed_ledger_anchor_summary_for_source(source) == (4100, True, True)
+        assert fc._closed_ledger_anchor_summary_for_source(source) == (4100, True, True)
+        assert len(read_calls) == len(hash_calls) == 2
+        assert hash_calls == [len(raw), len(raw)]
+        assert fc._closed_ledger_anchor_summary.cache_info().hits == 1
+
+        changed_raw = json.dumps({"revision": 4101, "cleanup_open": [],
+            "cleanup_blocked": []}, sort_keys=True).encode()
+        path.write_bytes(changed_raw)
+        with pytest.raises(fc.FinancialError, match="financial_source_changed"):
+            fc._closed_ledger_anchor_summary_for_source(source)
+        assert len(read_calls) == len(hash_calls) == 3
+        assert fc._closed_ledger_anchor_summary.cache_info().hits == 1
+
+        changed_source = fc.Source(path=str(path),
+            sha256=original_sha256(changed_raw).hexdigest())
+        assert fc._closed_ledger_anchor_summary_for_source(changed_source) == (4101, True, True)
+        assert len(read_calls) == len(hash_calls) == 4
+
+        symlink_target = tmp_path / "source-anchor-target.json"
+        symlink_target.write_bytes(changed_raw)
+        path.unlink()
+        path.symlink_to(symlink_target)
+        with pytest.raises(fc.FinancialError, match="financial_source_missing"):
+            fc._closed_ledger_anchor_summary_for_source(changed_source)
+        assert len(read_calls) == 5 and len(hash_calls) == 4
+    finally:
+        fc._closed_ledger_anchor_summary.cache_clear()
+
+
 def test_closed_anchor_digest_summary_cache_is_cleared_after_fork(tmp_path):
     if not hasattr(os, "fork"):
         pytest.skip("fork-local cache reset is only available on POSIX")

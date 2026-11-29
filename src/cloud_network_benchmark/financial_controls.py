@@ -109,11 +109,10 @@ _ClosedLedgerAnchorSummaryCacheInfo = namedtuple(
     "ClosedLedgerAnchorSummaryCacheInfo", "hits misses maxsize currsize")
 
 
-def _closed_ledger_anchor_summary(raw: bytes) -> tuple[int, bool, bool]:
-    """Summarize hash-verified anchor bytes while retaining only a bounded digest key."""
+def _closed_ledger_anchor_summary_by_verified_digest(
+        raw: bytes, digest: bytes) -> tuple[int, bool, bool]:
     global _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_HITS
     global _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_MISSES
-    digest = hashlib.sha256(raw).digest()
     with _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_LOCK:
         cached = _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE.get(digest)
         if cached is not None:
@@ -136,6 +135,18 @@ def _closed_ledger_anchor_summary(raw: bytes) -> tuple[int, bool, bool]:
         while len(_CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE) > _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE_MAXSIZE:
             _CLOSED_LEDGER_ANCHOR_SUMMARY_CACHE.popitem(last=False)
     return summary
+
+
+def _closed_ledger_anchor_summary(raw: bytes) -> tuple[int, bool, bool]:
+    """Summarize bytes directly, hashing them before the bounded cache lookup."""
+    return _closed_ledger_anchor_summary_by_verified_digest(
+        raw, hashlib.sha256(raw).digest())
+
+
+def _closed_ledger_anchor_summary_for_source(ref: Source) -> tuple[int, bool, bool]:
+    """Read and verify a Source on every call, then key the summary by its verified digest."""
+    raw = ref.read()
+    return _closed_ledger_anchor_summary_by_verified_digest(raw, bytes.fromhex(ref.sha256))
 
 
 def _closed_ledger_anchor_summary_cache_clear() -> None:
@@ -1402,7 +1413,7 @@ def _validate_bounded_successor_timing_v2(
             raise ValueError('invalid closed ledger anchor')
         anchor_ref = Source(path=anchor['path'], sha256=anchor['sha256'])
         closed_ledger_revision, cleanup_open_empty, cleanup_blocked_empty = (
-            _closed_ledger_anchor_summary(anchor_ref.read()))
+            _closed_ledger_anchor_summary_for_source(anchor_ref))
         unlaunched_ref = Source.model_validate(payload['unlaunched_preparation_closeout'])
         unlaunched_payload = unlaunched_ref._json_for_validation()
         superseded_data = preparation['supersedes_unused_preparation_proposal']
