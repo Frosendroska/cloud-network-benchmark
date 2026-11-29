@@ -419,6 +419,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     o32_current_history_temp = os.environ.get("CNB_O32_CURRENT_HISTORY_TEMP_TEST") == "1"
     standing_first_allocation_temp = os.environ.get(
         "CNB_STANDING_FIRST_ALLOCATION_TEMP_TEST") == "1"
+    standing_continue_chain = os.environ.get(
+        "CNB_STANDING_FIRST_ALLOCATION_CONTINUE_CHAIN") == "1"
     o32_total_ceiling_source_path = os.environ.get("CNB_O32_TOTAL_CEILING_SOURCE_PATH")
     if sum((v2_pair_reuse_temp, o32_current_history_temp,
             standing_first_allocation_temp)) > 1:
@@ -429,6 +431,8 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         raise AssertionError("O32 current-history TEMP proof requires the exact native closed1007 ledger")
     if standing_first_allocation_temp and not native_history:
         raise AssertionError("standing first-allocation TEMP proof requires the exact native closed1016 ledger")
+    if standing_continue_chain and not standing_first_allocation_temp:
+        raise AssertionError("standing full-chain continuation requires standing first-allocation TEMP mode")
     native_history_bytes = None
     native_funding_base = None
     native_funding_totals = None
@@ -1455,14 +1459,16 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             raise AssertionError("exact standing funding replay was not byte-identical and idempotent")
         if original_snapshot_path.read_bytes() != standing_snapshot_source_bytes:
             raise AssertionError("TEMP standing funding transaction modified the original closed snapshot")
-        print("STANDING_FUNDING_ONLY_TEMP_RESULT=" + json.dumps({
-            "status": "passed_funding_only_temp",
+        print("STANDING_FUNDING_TEMP_RESULT=" + json.dumps({
+            "status": ("funding_only_passed_full_chain_not_run" if not standing_continue_chain
+                else "funding_and_idempotence_passed_full_chain_continuing"),
             "baseline_sha256": hashlib.sha256(standing_snapshot_source_bytes).hexdigest(),
             "synthetic_source_sha256": standing_source_ref["sha256"],
             "pre_revision": before_revision, "post_revision": after_state["revision"],
             "incremental_funding_usd": {key: str(value) for key, value in actual_delta.items()},
-            "replay_idempotent": True, "provider_calls": 0}, sort_keys=True))
-        return
+            "replay_idempotent": True, "live_provider_calls": 0}, sort_keys=True))
+        if not standing_continue_chain:
+            return
 
     if v2_pair_reuse_temp:
         # Exercise production DRAFT preparation output through the genuine
@@ -2053,10 +2059,11 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         raise AssertionError("production replay/reconciliation did not close both acceptance entries: "
             + json.dumps(final_journal, sort_keys=True, default=str))
 
-    if o32_current_history_temp:
+    if o32_current_history_temp or standing_first_allocation_temp:
         final_temp_state = temp_ledger._read()
-        if len(final_temp_state["reservations"]) != len(retained["reservations"]) + 2:
-            raise AssertionError("O32 current-history run did not preserve 1007 rows plus exactly two new parents")
+        expected_reservations = len(retained["reservations"]) + 2
+        if len(final_temp_state["reservations"]) != expected_reservations:
+            raise AssertionError("current-history run did not preserve its baseline rows plus exactly two new parents")
         for state_key in ("reservations", "events", "claims", "campaign_claims"):
             original_rows = retained.get(state_key, {})
             current_rows = final_temp_state.get(state_key, {})
@@ -2072,9 +2079,13 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         if any(final_temp_state["reservations"].get(rid) != retained["reservations"].get(rid)
                 for rid in original_pair_ids):
             raise AssertionError("O32 current-history run changed the earlier unused-pair cancellation rows")
-        if final_temp_state.get("active_cost_source", {}).get(
-                "o32_financial_amendment") != o32_amendment_bundle:
-            raise AssertionError("O32 active cost source does not retain the exact amendment bundle")
+        active_cost_source = final_temp_state.get("active_cost_source", {})
+        if o32_current_history_temp:
+            if active_cost_source.get("o32_financial_amendment") != o32_amendment_bundle:
+                raise AssertionError("O32 active cost source does not retain the exact amendment bundle")
+        elif active_cost_source.get("continuation_working_allocation", {}).get(
+                "source_sha256") != standing_source_ref["sha256"]:
+            raise AssertionError("standing active cost source does not retain the exact TEMP amendment")
         produced = [record for record in final_temp_state["reservations"].values()
             if record.get("financial", {}).get("stage_id") == stage["stage_id"]]
         if len(produced) != 2:
@@ -2235,8 +2246,9 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     cal_settings["pricing"].pop("continuation_budget_amendment", None)
     cal_settings["pricing"].pop("continuation_timing_proposal", None)
     cal_settings["pricing"].pop("continuation_total_ceiling_amendment", None)
+    cal_settings["pricing"].pop("continuation_working_allocation_amendment", None)
     cal_settings["pricing"]["funding"] = copy.deepcopy(synthetic_cal_funding)
-    if v2_pair_reuse_temp or o32_current_history_temp:
+    if v2_pair_reuse_temp or o32_current_history_temp or standing_first_allocation_temp:
         from cloud_network_benchmark.v2_precreation_pair import PAIR as V2_PAIR
         retained_cal_support = retained["reservations"][V2_PAIR[0]["reservation_id"]][
             "plan"]["cost_envelopes"]["aws"]["components"]["expiry_cleanup_support"]
