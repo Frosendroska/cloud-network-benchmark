@@ -705,6 +705,27 @@ def _parse_unit(value: ValidatorInput, unit: Any, records: dict[tuple[str, str |
     return sock, tcp
 
 
+def _listener_session_origins(
+        acquisition: dict[str, tuple[list[tuple[str, float, float]], list[str]]],
+        origins_by_unit: dict[str, dict[str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+    """Combine only per-unit origins backed by successful positive V1 windows."""
+    result: dict[str, dict[str, Any]] = {}
+    conflicts: set[str] = set()
+    for unit_id, origins in origins_by_unit.items():
+        windows, errors = acquisition.get(unit_id, ([], []))
+        if errors or not any(tool == "iperf3" and end > start for tool, start, end in windows):
+            continue
+        for cookie, origin in origins.items():
+            previous = result.get(cookie)
+            if previous is not None and previous != origin:
+                conflicts.add(cookie)
+            else:
+                result[cookie] = origin
+    for cookie in conflicts:
+        result.pop(cookie, None)
+    return result
+
+
 def _f02r_iperf_listener(command: CommandEvidence, argv: list[str]) -> bool:
     action = "f02r-vm_b-listener-iperf3"
     if (command.producer != "vm_b" or command.request.get("action_id") != action
@@ -957,11 +978,176 @@ def _receiver_session_for_unit(value: ValidatorInput, unit: Any, parsed: NativeP
                 else:
                     kept.append(interval)
         intervals = tuple(kept)
+    boundary_error_lines = _verified_listener_boundary_error_lines(
+        value, parsed, verified_origins)
+    if boundary_error_lines:
+        findings = []
+        for finding in parsed.findings:
+            match = re.fullmatch(r"line ([0-9]+): iperf3 error event", finding.message)
+            if finding.code == "native.iperf3.error" and match and int(match.group(1)) in boundary_error_lines:
+                findings.append(finding.model_copy(update={
+                    "severity": "info",
+                    "message": "verified out-of-session persistent-listener boundary event; native diagnostic retained",
+                }))
+            else:
+                findings.append(finding)
+        parsed = replace(parsed, findings=tuple(findings))
     return replace(parsed,
         receiver_intervals=intervals,
         receiver_totals=tuple(item for item in parsed.receiver_totals if item["session_id"] == selected),
         findings=(*(item for item in parsed.findings if item.code != "native.iperf3.multiple_sessions"), *additions), sessions=(selected,),
         session_details=tuple(item for item in parsed.session_details if item.get("session_id") == selected))
+
+
+def _verified_listener_boundary_error_lines(value: ValidatorInput, parsed: NativeParse,
+        verified_origins: dict[str, dict[str, Any]]) -> set[int]:
+    """Recognize only the two production listener boundary events around complete V1 sessions.
+
+    Generic parsing keeps all iperf3 errors fatal. This source-bound exception is
+    available only after acquisition replay has verified every receiver cookie,
+    its patched post-omit origin, and positive measured support.
+    """
+    if (not parsed.source or parsed.source.producer != "vm_b"
+            or not parsed.source.artifact_id.startswith("iperf3_server")
+            or not verified_origins):
+        return set()
+    records = [record for record in value.artifact_records
+        if record.artifact_id == parsed.source.artifact_id and record.path == parsed.source.path
+        and record.producer == "vm_b" and record.kind == "iperf3-server-jsonl"
+        and record.closed and record.retrieval_state == "verified"]
+    if len(records) != 1:
+        return set()
+    record = records[0]
+    try:
+        record.verify_materialized_file(Path(value.child_result_root))
+        rows = []
+        from .native import _extract_totals, _json_load
+        with _artifact_path(value, record).open(encoding="utf-8") as stream:
+            for line_no, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                if not line.endswith("\n"):
+                    return set()
+                row = _json_load(line)
+                if not isinstance(row, dict):
+                    return set()
+                rows.append((line_no, row))
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return set()
+
+    expected_cookies = set(verified_origins)
+    if not expected_cookies:
+        return set()
+    expected_tcp_units = {unit.unit_id for unit in value.measurement_units
+        if unit.kind in {"phase", "calibration_trial"}
+        and str(getattr(unit.phase, "value", unit.phase)) != "idle_latency"}
+    client_tcp_units = {command.unit_id for command in value.commands
+        if command.producer == "vm_a" and command.unit_id is not None
+        and isinstance(command.request.get("argv"), list)
+        and command.request["argv"] and "iperf3" in str(command.request["argv"][0]).lower()
+        and _option(command.request["argv"], "-c") is not None}
+    if len(expected_cookies) != len(expected_tcp_units) or client_tcp_units != expected_tcp_units:
+        return set()
+    starts: list[tuple[int, str, str]] = []
+    bound_ends: list[int] = []
+    unbound_ends: list[tuple[int, dict[str, Any]]] = []
+    errors: list[tuple[int, str, bool]] = []
+    active_cookie: str | None = None
+    for line_no, row in rows:
+        event = row.get("event")
+        data = row.get("data")
+        if event == "start":
+            if active_cookie is not None or not isinstance(data, dict):
+                return set()
+            start = data.get("start", data)
+            cookie = start.get("cookie") if isinstance(start, dict) else None
+            if not isinstance(cookie, str) or not cookie:
+                return set()
+            test = start.get("test_start", start) if isinstance(start, dict) else {}
+            if not isinstance(test, dict) or str(test.get("protocol", "")).upper() != "TCP":
+                return set()
+            try:
+                streams = int(test.get("num_streams"))
+            except (TypeError, ValueError):
+                return set()
+            if isinstance(test.get("num_streams"), bool) or streams < 1:
+                return set()
+            raw_stamp = start.get("timestamp")
+            if isinstance(raw_stamp, dict):
+                raw_stamp = raw_stamp.get("timesecs") or raw_stamp.get("time")
+            try:
+                session_stamp = float(raw_stamp)
+            except (TypeError, ValueError):
+                return set()
+            matching_units = []
+            for command in value.commands:
+                if (command.unit_id not in expected_tcp_units or command.producer != "vm_a"
+                        or not isinstance(command.request.get("argv"), list)
+                        or _option(command.request["argv"], "-c") is None
+                        or command.started_at.value is None):
+                    continue
+                unit_config = next((item for item in value.measurement_units
+                                    if item.unit_id == command.unit_id), None)
+                expected_streams = (unit_config.streams or 1) if unit_config else 1
+                if expected_streams == streams and abs(command.started_at.value.timestamp() - session_stamp) <= 2:
+                    matching_units.append(command.unit_id)
+            if len(matching_units) != 1:
+                return set()
+            origin = verified_origins.get(cookie)
+            if (origin is None or origin.get("stream_count") != streams
+                    or matching_units[0] in {unit_id for _, _, unit_id in starts}):
+                return set()
+            starts.append((line_no, cookie, matching_units[0]))
+            active_cookie = cookie
+        elif event == "end":
+            if not isinstance(data, dict):
+                return set()
+            if active_cookie is None:
+                unbound_ends.append((line_no, data))
+            else:
+                if not _extract_totals(data, parsed.source, line_no, str(len(starts))):
+                    return set()
+                bound_ends.append(line_no)
+                active_cookie = None
+        elif event == "error":
+            text = data if isinstance(data, str) else (
+                data.get("error") if isinstance(data, dict) else None)
+            if not isinstance(text, str):
+                return set()
+            errors.append((line_no, text, active_cookie is not None))
+        elif event in {"interval", "server_output", "server_output_json"}:
+            if active_cookie is None:
+                return set()
+            continue
+        else:
+            return set()
+
+    if (active_cookie is not None or len(starts) != len(expected_cookies)
+            or {cookie for _, cookie, _ in starts} != expected_cookies
+            or len({cookie for _, cookie, _ in starts}) != len(starts)
+            or len(bound_ends) != len(expected_cookies)
+            or len(unbound_ends) != 2 or len(errors) != 2):
+        return set()
+    if {unit_id for _, _, unit_id in starts} != expected_tcp_units:
+        return set()
+    first_start = starts[0][0]
+    last_bound_end = bound_ends[-1]
+    first_error, last_error = errors
+    if (first_error[1] != "error - unable to receive cookie at server: "
+            or first_error[2] or first_error[0] >= first_start
+            or last_error[1] != "interrupt - the server has terminated"
+            or last_error[2] or last_error[0] <= last_bound_end):
+        return set()
+    if (unbound_ends[0][0] <= first_error[0] or unbound_ends[0][0] >= first_start
+            or unbound_ends[1][0] <= last_error[0]):
+        return set()
+    for _, data in unbound_ends:
+        # The production listener emits empty control END objects before a
+        # session and after its final measured session. Require that exact
+        # shape so arbitrary unbound END payloads remain unexplained failures.
+        if data != {}:
+            return set()
+    return {first_error[0], last_error[0]}
 
 
 def _tcp_statistics(tcp: NativeParse | None) -> dict[str, Any]:
@@ -1135,7 +1321,7 @@ def _command_findings(value: ValidatorInput) -> list[ValidationFinding]:
             if any(len(_option_values(argv, flag)) != 1 for flag in ("-p", "--mps", "--reply-every", "-m", "-t")):
                 findings.append(_finding("command.duplicate_option", "error", "Sockperf resolved options must each occur once", unit=command.unit_id))
             unit = next((u for u in value.measurement_units if u.unit_id == command.unit_id), None)
-            expected_duration = unit.measured_seconds + (5 if unit and unit.phase == "idle_latency" else 10) if unit else None
+            expected_duration = unit.measured_seconds + 10 if unit else None
             if expected_duration is not None and _option(argv, "-t") != str(expected_duration) and unit.kind not in {"probe_chunk", "continuous_day"}:
                 findings.append(_finding("command.duration", "error", f"Sockperf duration must be {expected_duration} seconds including warm-up/coordination", unit=unit.unit_id))
             if unit and unit.kind == "probe_chunk":
@@ -1652,6 +1838,7 @@ def validate_bundle(value: ValidatorInput, *, evaluated_at: datetime) -> Validat
         acquisition[timing.unit_id] = (windows, errors)
         findings.extend(_finding("provenance.acquisition_source_invalid", "error", error,
                                  unit=timing.unit_id) for error in errors)
+    listener_origins = _listener_session_origins(acquisition, verified_origins_by_unit)
     if value.retrieval_failure is not None:
         findings.append(_finding("retrieval.failed", "warning", "artifact retrieval failure is recorded; bundle cannot be complete"))
     units_payload: list[dict[str, Any]] = []
@@ -1661,7 +1848,7 @@ def validate_bundle(value: ValidatorInput, *, evaluated_at: datetime) -> Validat
     for unit in value.measurement_units:
         unit_origins = verified_origins_by_unit.get(unit.unit_id, {})
         if unit_origins:
-            sock, tcp = _parse_unit(value, unit, records, unit_origins)
+            sock, tcp = _parse_unit(value, unit, records, listener_origins)
         else:
             sock, tcp = _parse_unit(value, unit, records)
         if value.mode in {ExperimentMode.ACCEPTANCE, ExperimentMode.SHORT_STUDY, ExperimentMode.CALIBRATION}:

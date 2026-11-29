@@ -21,10 +21,11 @@
  
      if (test->on_test_start)
          test->on_test_start(test);
-@@ -3340,6 +3346,7 @@
+@@ -3340,6 +3346,8 @@
  	}
  	rp->stream_retrans = 0;
  	rp->start_time = now;
++	rp->end_time = now;
 +	if (test->role == 's') cnb_acq_origin(test, sp, &rp->start_time, "post_omit");
      }
  }

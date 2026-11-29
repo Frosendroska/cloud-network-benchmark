@@ -26,7 +26,7 @@ COMMITS = {
         "https://codeload.github.com/Mellanox/sockperf/tar.gz/5ebd327da983225321818c0355db922515e026bd"),
     "iperf3": ("2acfcfe94e928e74542c9f107e02aa6dd4748a79",
         "tool_patches/iperf-3.17.1-acquisition.patch",
-        "11b96daadb4a1f17dc24376bb3d0d7feec330efeedc550b1979b1566e9b81661",
+        "4ba28124ead0a6aa6c82f07aea47584bef9825623f5a79700c68cd23ccf4588a",
         "d6b4d2c7b20157c5b7fbd2de66f22bd3428958b5f2e28899151b6e22745886fe",
         "https://codeload.github.com/esnet/iperf/tar.gz/2acfcfe94e928e74542c9f107e02aa6dd4748a79"),
 }
@@ -38,6 +38,13 @@ def source(tool: str) -> SourceBuild:
         archive_name="sockperf.tar.gz" if tool == "sockperf" else "iperf3.tar.gz",
         source_sha256=source_sha, upstream_commit=commit, observation_patch_path=patch,
         observation_patch_sha256=patch_sha)
+
+
+def test_iperf_pinned_patch_resets_both_native_interval_boundaries():
+    patch = Path(__file__).parents[2] / "src/cloud_network_benchmark/tool_patches/iperf-3.17.1-acquisition.patch"
+    text = patch.read_text(encoding="utf-8")
+    assert "rp->start_time = now;\n+\trp->end_time = now;" in text
+    assert "iperf-3.17.1-stats-v1" in text
 
 
 def _result(argv, stdout):
@@ -71,7 +78,8 @@ def evidence(tool: str, binary: bytes, temp: Path) -> dict:
                 "under-load": ("under-load", "-i", "-p", "--full-rtt", "--no-rdtsc", "--full-log")}.items()}
     return {"schema": "CNB_OFFLINE_OPERATIONAL_BUILD_EVIDENCE_V1", "origin": "controller-prebuilt",
         "not_framework_guest_receipt": True, "provider_calls": 0, "success": True,
-        "framework_head": "b52be5252fa081d62b7ef4bd102873908360a200", "driver_sha256": "a"*64,
+        "framework_head": ("b52be5252fa081d62b7ef4bd102873908360a200" if tool == "sockperf"
+            else "31cb271998fc01c7449318d8fc49d67bdd452d90"), "driver_sha256": "a"*64,
         "source": {"tool": tool, "source_url": url, "source_reference": src.source_reference,
             "archive_name": src.archive_name, "source_sha256": source_sha,
             "observation_patch_path": patch, "observation_patch_sha256": patch_sha,
@@ -101,14 +109,21 @@ def make_bundle(tmp_path):
 def test_imported_operational_evidence_builds_a_hash_bound_two_tool_bundle(tmp_path):
     sources, bundle_path, declared = make_bundle(tmp_path)
     assert declared["size_bytes"] < 64 * 1024 * 1024
-    assert validate_bundle(bundle_path, declared["sha256"], sources)["origin"] == "controller-prebuilt"
+    manifest = validate_bundle(bundle_path, declared["sha256"], sources)
+    assert manifest["origin"] == "controller-prebuilt"
+    receipts = manifest["tools"]
+    sockperf_evidence = json.loads(receipts["sockperf"]["operational_build_evidence_json"])
+    iperf_evidence = json.loads(receipts["iperf3"]["operational_build_evidence_json"])
+    assert sockperf_evidence["framework_head"] == "b52be5252fa081d62b7ef4bd102873908360a200"
+    assert iperf_evidence["framework_head"] == "31cb271998fc01c7449318d8fc49d67bdd452d90"
     config = BootstrapConfig(sources=sources, remote_root="/var/lib/cnb", workspace="/var/lib/cnb/work",
         results_workspace="/var/lib/cnb/results", install_prefix="/var/lib/cnb/install",
         prebuilt_bundle={"path": str(bundle_path), "sha256": declared["sha256"]})
     assert config.prebuilt_bundle.sha256 == declared["sha256"]
 
 
-@pytest.mark.parametrize("mutation", ["source", "patch", "compiler", "target", "command_order", "install_args"])
+@pytest.mark.parametrize("mutation", ["source", "patch", "compiler", "target", "command_order", "install_args",
+    "builder_head_old", "builder_head_fabricated"])
 def test_operational_evidence_tampering_fails_bundle_import(tmp_path, mutation):
     sources, binaries, evidence_paths = [source(t) for t in ("sockperf", "iperf3")], {}, {}
     for tool in ("sockperf", "iperf3"):
@@ -117,6 +132,8 @@ def test_operational_evidence_tampering_fails_bundle_import(tmp_path, mutation):
         if tool == "iperf3":
             if mutation == "source": data["archive_sha256"] = "f"*64
             elif mutation == "patch": data["patch_sha256"] = "f"*64
+            elif mutation == "builder_head_old": data["framework_head"] = "2b9c9d364b43d065faa94005eceba10f538a4a6b"
+            elif mutation == "builder_head_fabricated": data["framework_head"] = "f"*40
             elif mutation == "compiler": data["target_triples"]["c++"]["stdout"] = "aarch64-linux-gnu"
             elif mutation == "target": data["target_os_release"] = 'ID=ubuntu\nVERSION_ID="22.04"\n'
             elif mutation == "command_order": data["steps"][1], data["steps"][2] = data["steps"][2], data["steps"][1]

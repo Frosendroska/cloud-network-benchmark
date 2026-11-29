@@ -1187,26 +1187,26 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         standing_source_ref = {"path": str(standing_source_path),
             "sha256": standing_source_sha256}
         settings["pricing"]["continuation_working_allocation_amendment"] = standing_source_ref
-        if (standing_corrected_temp and standing_payload.get("kind") ==
-                "genuine-human-standing-S1-S3-successor-working-allocation"):
-            if standing_source_sha256 == getattr(financial_controls,
-                    "_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_SHA256", None):
-                assert getattr(financial_controls,
-                    "_CONTINUATION_NEXT_SUCCESSOR_WORKING_ALLOCATION_LEDGER", None) == \
-                    standing_payload.get("current_closed_ledger")
-                assert standing_payload.get("prior_working_allocation_source", {}).get("sha256") == \
-                    getattr(financial_controls,
-                        "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", None)
-                assert standing_payload.get("current_instruction_source", {}).get("sha256") == \
-                    financial_controls._CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256
-                assert standing_payload.get("source_message", {}).get("raw_line_sha256") == \
-                    financial_controls._CURRENT_LEDGER_NEXT_RAW_LINE_SHA256
-            else:
-                assert getattr(financial_controls,
-                    "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", None) == standing_source_sha256
-                assert getattr(financial_controls,
-                    "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER", None) == \
-                    standing_payload.get("current_closed_ledger")
+        if (standing_corrected_temp and standing_payload.get("kind") in (
+                "genuine-human-standing-S1-S3-successor-working-allocation",
+                "genuine-human-standing-S1-S3-next-successor-working-allocation")):
+            standing_source_model = financial_controls.Source.model_validate(standing_source_ref)
+            current_baseline = standing_payload.get("current_closed_ledger")
+            if (not isinstance(current_baseline, dict)
+                    or current_baseline.get("revision") != retained.get("revision")
+                    or current_baseline.get("sha256") != native_history_sha256):
+                raise AssertionError("standing Source differs from the exact supplied closed ledger")
+            total_ceiling_source = financial_controls.Source.model_validate(
+                settings["pricing"]["continuation_total_ceiling_amendment"])
+            prior_budget_source = financial_controls.Source.model_validate(
+                settings["pricing"]["continuation_budget_amendment"])
+            prior_ceiling_source = financial_controls.Source.model_validate(
+                settings["pricing"]["continuation_ceiling_amendment"])
+            validated_source = financial_controls.validate_continuation_working_allocation_source(
+                standing_source_model, total_ceiling_amendment=total_ceiling_source,
+                prior_budget_amendment=prior_budget_source,
+                prior_ceiling_amendment=prior_ceiling_source)
+            assert validated_source == standing_source_model
         else:
             monkeypatch.setattr(financial_controls,
                 "_CONTINUATION_WORKING_ALLOCATION_SHA256", standing_source_sha256)

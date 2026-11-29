@@ -213,7 +213,7 @@ def _build(tool: str, producer: VmRole, artifact_id: str):
     semantics = "sockperf-3.10-enabled-v1" if tool == "sockperf" else "iperf-3.17.1-stats-v1"
     commit = "5ebd327da983225321818c0355db922515e026bd" if tool == "sockperf" else "2acfcfe94e928e74542c9f107e02aa6dd4748a79"
     patch = ("bfee91183037577a0861c24c27dd9c644134a644ac2edead0ab460f4875ac5fc" if tool == "sockperf"
-             else "11b96daadb4a1f17dc24376bb3d0d7feec330efeedc550b1979b1566e9b81661")
+             else "4ba28124ead0a6aa6c82f07aea47584bef9825623f5a79700c68cd23ccf4588a")
     source_sha = ("a35a1daf310551b9f675af4fb7d95a6a10389fda4c7605d70a21554be0773f8e" if tool == "sockperf"
                   else "d6b4d2c7b20157c5b7fbd2de66f22bd3428958b5f2e28899151b6e22745886fe")
     commit_path = ("tool_patches/sockperf-3.10-acquisition.patch" if tool == "sockperf"
