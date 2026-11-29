@@ -2625,6 +2625,12 @@ class BudgetLedger:
             if working_source is not None:
                 working_source, working_card, working_pair_snapshot = _validated_continuation_working_allocation(
                     financial_plans, inputs, self.scope_id, self.utc_now())
+                from .financial_controls import validate_continuation_working_allocation_baseline
+                try:
+                    validate_continuation_working_allocation_baseline(working_source,
+                        state=state, raw_sha256=raw_sha, scope_id=self.scope_id)
+                except FinancialError:
+                    raise ValueError("ledger snapshot changed or correction receipt is invalid; refresh the standing-allocation Source") from None
             if current and current.get("sha256") == inputs.payload_sha256:
                 if working_source is not None:
                     authority_sha = working_pair_snapshot.get("authority", {}).get("sha256")
@@ -2689,11 +2695,9 @@ class BudgetLedger:
                         for row in working_history):
                     raise ValueError("financial_amendment_invalid: cost Source already used by another funding intent")
                 if not working_history:
-                    baseline = working_source.json().get("current_closed_ledger", {})
-                    if (state.get("revision") != baseline.get("revision")
-                            or raw_sha != baseline.get("sha256")
-                            or state.get("scope_id") != self.scope_id):
-                        raise ValueError("ledger snapshot changed; refresh the standing-allocation Source")
+                    # The exact baseline and any prior correction events were
+                    # verified above while the production ledger lock is held.
+                    pass
                 else:
                     raise ValueError("financial_amendment_invalid: only the first standing allocation is qualified")
                 # The production shared-finance calculation is the locked EUR1000

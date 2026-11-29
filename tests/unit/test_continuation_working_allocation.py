@@ -83,6 +83,110 @@ def test_synthetic_standing_source_requires_exact_scope_and_amounts(tmp_path, mo
     assert fc.validate_continuation_working_allocation_source(ref, **_chain()) == ref
 
 
+def _dynamic_payload(tmp_path):
+    instruction_path = tmp_path / "SYNTHETIC-current-instruction.json"
+    instruction_ref = _source(instruction_path, {
+        "kind": "genuine-human-current-ledger-correction-and-next-S1-S3",
+        "source_message": {"role": "user", "raw_line_sha256": "b" * 64}})
+    instruction_sha = instruction_ref.sha256
+    approval = _source(tmp_path / "SYNTHETIC-correction-approval.json", {
+        "idempotency_key": "TEMP-CORRECTION-BATCH"})
+    evidence = _source(tmp_path / "SYNTHETIC-correction-evidence.json", {
+        "fixture_scope": "SYNTHETIC_TEST_ONLY"})
+    pre = dict(fc._CONTINUATION_WORKING_ALLOCATION_LEDGER)
+    post = {"revision": pre["revision"] + 1, "sha256": "d" * 64}
+    event_id = "partial-liability-revaluation:reservation-temp:" + hashlib.sha256(
+        b"TEMP-CORRECTION-BATCH:reservation-temp").hexdigest()[:16]
+    event_payload = {
+        "event_type": "partial_liability_revalued",
+        "reservation_id": "reservation-temp",
+        "expected_ledger_sha256": pre["sha256"],
+        "approval_source": approval.model_dump(mode="json"),
+        "evidence_source": evidence.model_dump(mode="json"),
+        "removed_by_bucket": {"primary": "1.25"},
+        "prior_released_usd": "0", "prior_released_by_bucket": {},
+        "batch_idempotency_key": "TEMP-CORRECTION-BATCH",
+    }
+    event_digest = hashlib.sha256(json.dumps(event_payload, sort_keys=True).encode()).hexdigest()
+    receipt_path = tmp_path / "SYNTHETIC-correction-receipt.json"
+    receipt_ref = _source(receipt_path, {
+        "schema_version": 1,
+        "kind": "partial-liability-revaluation-correction-receipt",
+        "current_instruction_sha256": instruction_sha,
+        "scope_id": "thesis-primary",
+        "pre_correction_closed_ledger": pre,
+        "post_correction_closed_ledger": post,
+        "post_correction_funding_remaining": {"primary": "0", "uncertainty": "0"},
+        "events": [{"event_id": event_id, "digest": event_digest,
+            "reservation_id": "reservation-temp"}],
+    })
+    payload = _payload()
+    payload.update({
+        "current_instruction_source": {"path": str(instruction_path), "sha256": instruction_sha},
+        "correction_receipt": receipt_ref.model_dump(mode="json"),
+        "current_closed_ledger": post,
+        "source_message": {"role": "user",
+            "raw_line_sha256": "b" * 64},
+    })
+    state = {
+        "scope_id": "thesis-primary", "revision": post["revision"],
+        "cleanup_open": [], "cleanup_blocked": [], "budget_blocked": [],
+        "funding_remaining": {"primary": "0", "uncertainty": "0"},
+        "events": {event_id: {"digest": event_digest, "payload": event_payload}},
+        "reservations": {"reservation-temp": {
+            "partial_liability_revaluation": {"event_id": event_id, "payload": event_payload},
+            "cleanup_open": False, "lifecycle_terminal": True,
+            "creation_claims": [], "expiry_registered": False,
+            "released_usd": "1.25", "released_by_bucket": {"primary": "1.25"},
+            "provider_billing": {p: {"final": False} for p in ("aws", "azure", "gcp")},
+        }},
+    }
+    return payload, instruction_path, state, post
+
+
+def test_corrected_baseline_requires_pinned_instruction_and_receipt_event_chain(tmp_path, monkeypatch):
+    payload, instruction_path, state, post = _dynamic_payload(tmp_path)
+    monkeypatch.setattr(fc, "_CURRENT_LEDGER_NEXT_INSTRUCTION_PATH", str(instruction_path))
+    monkeypatch.setattr(fc, "_CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256",
+        payload["current_instruction_source"]["sha256"])
+    monkeypatch.setattr(fc, "_CURRENT_LEDGER_NEXT_RAW_LINE_SHA256", "b" * 64)
+    monkeypatch.setattr(fc, "_CONTINUATION_WORKING_ALLOCATION_SHA256", None)
+    monkeypatch.setattr(fc, "validate_o32_total_ceiling_amendment_source",
+        lambda *args, **kwargs: args[0])
+    ref = _source(tmp_path / "SYNTHETIC-standing-corrected.json", payload)
+    monkeypatch.setattr(fc, "_CONTINUATION_WORKING_ALLOCATION_SHA256", ref.sha256)
+    assert fc.validate_continuation_working_allocation_source(ref, **_chain()) == ref
+    fc.validate_continuation_working_allocation_baseline(ref, state=state,
+        raw_sha256=post["sha256"], scope_id="thesis-primary")
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_working_allocation_baseline(ref, state=state,
+            raw_sha256="e" * 64, scope_id="thesis-primary")
+    open_state = {**state, "cleanup_open": ["unexpected"]}
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_working_allocation_baseline(ref, state=open_state,
+            raw_sha256=post["sha256"], scope_id="thesis-primary")
+    wrong_free = json.loads(json.dumps(state))
+    wrong_free["funding_remaining"]["primary"] = "0.01"
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_working_allocation_baseline(ref, state=wrong_free,
+            raw_sha256=post["sha256"], scope_id="thesis-primary")
+    unknown_state = json.loads(json.dumps(state))
+    unknown_state["events"]["unknown-correction"] = {
+        "digest": "f" * 64, "payload": {"event_type": "partial_liability_revalued",
+            "expected_ledger_sha256": fc._CONTINUATION_WORKING_ALLOCATION_LEDGER["sha256"]}}
+    with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+        fc.validate_continuation_working_allocation_baseline(ref, state=unknown_state,
+            raw_sha256=post["sha256"], scope_id="thesis-primary")
+    receipt_path = Path(payload["correction_receipt"]["path"])
+    original_receipt = receipt_path.read_bytes()
+    try:
+        receipt_path.write_bytes(original_receipt + b" ")
+        with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
+            fc.validate_continuation_working_allocation_source(ref, **_chain())
+    finally:
+        receipt_path.write_bytes(original_receipt)
+
+
 @pytest.mark.parametrize("bucket, value", [
     ("primary", "11.6284001"), ("uncertainty", "3.4885001"),
     ("tax", "0.0001"), ("replacements", "0.0001"), ("optional", "0.0001"),

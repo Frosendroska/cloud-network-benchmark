@@ -280,6 +280,11 @@ _O32_NEXT_PAIR_FUNDING_USD = {
     'tax': Decimal('0'), 'replacements': Decimal('0'), 'total': Decimal('15.1056'),
 }
 _CONTINUATION_WORKING_ALLOCATION_SHA256: str | None = None
+_CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256 = 'ce032ba8f2a6967d1f38c8eef39355454a48c6bb0459fe16a150f0ff1c5a35b2'
+_CURRENT_LEDGER_NEXT_RAW_LINE_SHA256 = 'ae762a8c5db01f76e797e1dd0fa0834d8026510a97ad2ad836c77a06b59a2ff2'
+_CURRENT_LEDGER_NEXT_INSTRUCTION_PATH = ('/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
+    'fixed-batch-KoPvIO/protected-compact/current-ledger-correction-next-20261129/'
+    'genuine-human-current-ledger-next-01.json')
 _CONTINUATION_WORKING_ALLOCATION_LEDGER = {
     'revision': 1016,
     'sha256': '278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849',
@@ -319,6 +324,8 @@ def validate_continuation_working_allocation_source(
         'primary': '11.6284', 'uncertainty': '3.4885', 'tax': '0',
         'replacements': '0', 'optional': '0', 'total': '15.1169'}
     source_message = payload.get('source_message', {})
+    correction_ref = payload.get('correction_receipt')
+    dynamic_baseline = correction_ref is not None
     if (payload.get('schema_version') != 1
             or payload.get('kind') != 'genuine-human-standing-S1-S3-working-allocation'
             or payload.get('whole_thesis_and_cumulative_cash_ceiling_eur') != '1000'
@@ -332,13 +339,144 @@ def validate_continuation_working_allocation_source(
             or payload.get('DAY_or_WEEK_or_pilot_authority') is not False
             or payload.get('dispatch_by_this_record') is not False
             or payload.get('ledger_or_funding_mutation_by_this_record') is not False
-            or payload.get('current_closed_ledger') != _CONTINUATION_WORKING_ALLOCATION_LEDGER
+            or (not dynamic_baseline
+                and payload.get('current_closed_ledger') != _CONTINUATION_WORKING_ALLOCATION_LEDGER)
             or not isinstance(source_message, Mapping)
             or source_message.get('role') != 'user'
             or not isinstance(source_message.get('raw_line_sha256'), str)
             or not re.fullmatch(r'[0-9a-f]{64}', source_message['raw_line_sha256'])):
         raise FinancialError('financial_amendment_invalid')
+    if dynamic_baseline:
+        try:
+            instruction_ref = Source.model_validate(payload.get('current_instruction_source'))
+            receipt_source = Source.model_validate(correction_ref)
+            receipt = receipt_source.json()
+            baseline = payload.get('current_closed_ledger')
+            instruction = instruction_ref.json()
+        except Exception:
+            raise FinancialError('financial_amendment_invalid') from None
+        receipt_events = receipt.get('events')
+        predecessor = receipt.get('pre_correction_closed_ledger')
+        corrected = receipt.get('post_correction_closed_ledger')
+        if (instruction_ref.sha256 != _CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256
+                or instruction_ref.path != _CURRENT_LEDGER_NEXT_INSTRUCTION_PATH
+                or instruction.get('kind') != 'genuine-human-current-ledger-correction-and-next-S1-S3'
+                or not isinstance(instruction.get('source_message'), Mapping)
+                or instruction.get('source_message', {}).get('role') != 'user'
+                or instruction.get('source_message', {}).get('raw_line_sha256')
+                   != source_message.get('raw_line_sha256')
+                or source_message.get('raw_line_sha256') != _CURRENT_LEDGER_NEXT_RAW_LINE_SHA256
+                or receipt.get('schema_version') != 1
+                or receipt.get('kind') != 'partial-liability-revaluation-correction-receipt'
+                or receipt.get('current_instruction_sha256') != instruction_ref.sha256
+                or receipt.get('scope_id') != 'thesis-primary'
+                or predecessor != _CONTINUATION_WORKING_ALLOCATION_LEDGER
+                or not isinstance(corrected, Mapping)
+                or corrected != baseline
+                or isinstance(baseline, Mapping) and (
+                    isinstance(baseline.get('revision'), bool)
+                    or not isinstance(baseline.get('revision'), int)
+                    or not isinstance(baseline.get('sha256'), str)
+                    or not re.fullmatch(r'[0-9a-f]{64}', baseline['sha256']))
+                or not isinstance(receipt_events, list) or not receipt_events):
+            raise FinancialError('financial_amendment_invalid')
     return ref
+
+
+def validate_continuation_working_allocation_baseline(ref: Source, *, state: Mapping[str, Any],
+        raw_sha256: str, scope_id: str) -> None:
+    """Bind a post-correction allocation to its exact closed ledger and verified events."""
+    payload = ref.json()
+    receipt_ref = payload.get('correction_receipt')
+    if receipt_ref is None:
+        baseline = payload.get('current_closed_ledger')
+        if (baseline != _CONTINUATION_WORKING_ALLOCATION_LEDGER
+                or state.get('revision') != baseline.get('revision')
+                or raw_sha256 != baseline.get('sha256') or scope_id != 'thesis-primary'):
+            raise FinancialError('financial_amendment_invalid')
+        return
+    receipt = Source.model_validate(receipt_ref).json()
+    baseline = payload.get('current_closed_ledger')
+    if (scope_id != 'thesis-primary' or state.get('scope_id') != scope_id
+            or state.get('revision') != baseline.get('revision')
+            or raw_sha256 != baseline.get('sha256')
+            or state.get('cleanup_open') != [] or state.get('cleanup_blocked') != []
+            or state.get('budget_blocked') not in ([], None)):
+        raise FinancialError('financial_amendment_invalid')
+    declared = receipt.get('events')
+    expected_free = receipt.get('post_correction_funding_remaining')
+    if (not isinstance(expected_free, Mapping)
+            or set(expected_free) != set(state.get('funding_remaining', {}))
+            or {key: amount(value) for key, value in expected_free.items()}
+               != {key: amount(value) for key, value in state.get('funding_remaining', {}).items()}):
+        raise FinancialError('financial_amendment_invalid')
+    event_ids = set()
+    for row in declared:
+        if not isinstance(row, Mapping):
+            raise FinancialError('financial_amendment_invalid')
+        event_id, expected_digest, reservation_id = (
+            row.get('event_id'), row.get('digest'), row.get('reservation_id'))
+        event = state.get('events', {}).get(event_id)
+        if (not isinstance(event_id, str) or event_id in event_ids
+                or not isinstance(reservation_id, str)
+                or not isinstance(expected_digest, str)
+                or not isinstance(event, Mapping) or event.get('digest') != expected_digest):
+            raise FinancialError('financial_amendment_invalid')
+        event_ids.add(event_id)
+        record = state.get('reservations', {}).get(reservation_id)
+        if not isinstance(record, Mapping):
+            raise FinancialError('financial_amendment_invalid')
+        event_payload = event.get('payload')
+        if (not isinstance(event_payload, Mapping)
+                or event.get('digest') != hashlib.sha256(
+                    json.dumps(event_payload, sort_keys=True).encode()).hexdigest()
+                or event_payload.get('event_type') != 'partial_liability_revalued'
+                or event_payload.get('reservation_id') != reservation_id
+                or event_payload.get('expected_ledger_sha256')
+                    != receipt.get('pre_correction_closed_ledger', {}).get('sha256')
+                or record.get('partial_liability_revaluation') != {
+                    'event_id': event_id, 'payload': event_payload}
+                or record.get('cleanup_open') is not False
+                or record.get('lifecycle_terminal') is not True
+                or record.get('creation_claims') or record.get('expiry_registered')
+                or any(row.get('final') for row in record.get('provider_billing', {}).values())):
+            raise FinancialError('financial_amendment_invalid')
+        try:
+            approval_ref = Source.model_validate(event_payload.get('approval_source'))
+            evidence_ref = Source.model_validate(event_payload.get('evidence_source'))
+            approval = approval_ref.json()
+            evidence_ref.json()
+            batch_key = event_payload.get('batch_idempotency_key')
+            idem = str(batch_key) + ':' + reservation_id if batch_key is not None else str(
+                approval.get('idempotency_key', ''))
+            expected_event_id = 'partial-liability-revaluation:' + reservation_id + ':' + hashlib.sha256(
+                idem.encode()).hexdigest()[:16]
+        except Exception:
+            raise FinancialError('financial_amendment_invalid') from None
+        if (not idem or event_id != expected_event_id
+                or not isinstance(event_payload.get('removed_by_bucket'), Mapping)
+                or not event_payload.get('removed_by_bucket')
+                or sum((amount(v) for v in event_payload['removed_by_bucket'].values()), Decimal(0)) <= 0):
+            raise FinancialError('financial_amendment_invalid')
+        removed = {key: amount(value) for key, value in event_payload['removed_by_bucket'].items()}
+        prior_by_bucket = {key: amount(value) for key, value in
+            event_payload.get('prior_released_by_bucket', {}).items()}
+        current_by_bucket = {key: amount(value) for key, value in
+            record.get('released_by_bucket', {}).items()}
+        if (any(current_by_bucket.get(key, Decimal(0))
+                    != prior_by_bucket.get(key, Decimal(0)) + value
+                for key, value in removed.items())
+                or amount(record.get('released_usd', '0'))
+                    != amount(event_payload.get('prior_released_usd', '0'))
+                       + sum(removed.values(), Decimal(0))):
+            raise FinancialError('financial_amendment_invalid')
+    actual_ids = {event_id for event_id, event in state.get('events', {}).items()
+        if isinstance(event, Mapping) and isinstance(event.get('payload'), Mapping)
+        and event['payload'].get('event_type') == 'partial_liability_revalued'
+        and event['payload'].get('expected_ledger_sha256')
+            == receipt.get('pre_correction_closed_ledger', {}).get('sha256')}
+    if actual_ids != event_ids:
+        raise FinancialError('financial_amendment_invalid')
 
 
 def validate_continuation_working_allocation_funding(
