@@ -207,7 +207,8 @@ def _successor_working_allocation_fixture(tmp_path, monkeypatch):
     successor_baseline = {"revision": prior_baseline["revision"] + 1, "sha256": "e" * 64}
     monkeypatch.setattr(fc, "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER", successor_baseline)
     intent = {"source_sha256": prior_ref.sha256, "stage_id": "TEMP-O33-STAGE",
-        "authority_sha256": "c" * 64}
+        "authority_sha256": "c" * 64, "cost_source_sha256": "d" * 64,
+        "reservation_ids": ["TEMP-P0", "TEMP-P1"]}
     closeout = _source(tmp_path / "SYNTHETIC-predecessor-closeout.json", {
         "kind": "standing-S1-S3-predecessor-closeout", "stage_id": intent["stage_id"],
         "authority_sha256": intent["authority_sha256"],
@@ -236,6 +237,7 @@ def _successor_working_allocation_fixture(tmp_path, monkeypatch):
             "TEMP-P1": dict(predecessor_record)},
         "source_history": [{"continuation_working_allocation": {
             "source_sha256": intent["source_sha256"],
+            "cost_source_sha256": intent["cost_source_sha256"],
             "intent": {"stage_id": intent["stage_id"],
                 "authority_sha256": intent["authority_sha256"]}}}],
     }
@@ -250,7 +252,8 @@ def test_successor_source_is_separately_pinned_and_binds_latest_closed_predecess
         raw_sha256=baseline["sha256"], scope_id="thesis-primary")
 
 
-@pytest.mark.parametrize("change", ["baseline", "cleanup", "blocked", "predecessor_success", "history"])
+@pytest.mark.parametrize("change", ["baseline", "cleanup", "blocked", "predecessor_success",
+    "history", "cost_lineage", "reservation_ids"])
 def test_successor_baseline_fails_closed_on_stale_or_ineligible_predecessor(
         tmp_path, monkeypatch, change):
     ref, state, baseline = _successor_working_allocation_fixture(tmp_path, monkeypatch)
@@ -276,6 +279,13 @@ def test_successor_baseline_fails_closed_on_stale_or_ineligible_predecessor(
         return
     elif change == "history":
         state["source_history"].clear()
+    elif change == "cost_lineage":
+        state["source_history"][0]["continuation_working_allocation"]["cost_source_sha256"] = "f" * 64
+    elif change == "reservation_ids":
+        payload = ref.json()
+        payload["predecessor_intent"]["reservation_ids"] = ["TEMP-P0", "TEMP-FOREIGN"]
+        ref = _source(tmp_path / "SYNTHETIC-successor-foreign-rows.json", payload)
+        monkeypatch.setattr(fc, "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", ref.sha256)
     with pytest.raises(fc.FinancialError, match="financial_amendment_invalid"):
         fc.validate_continuation_working_allocation_baseline(ref, state=state,
             raw_sha256=baseline["sha256"], scope_id="thesis-primary")

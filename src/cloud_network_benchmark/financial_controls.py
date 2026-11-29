@@ -454,6 +454,12 @@ def _validate_continuation_successor_working_allocation_source(
             or not isinstance(intent.get('stage_id'), str) or not intent['stage_id']
             or not isinstance(intent.get('authority_sha256'), str)
             or not re.fullmatch(r'[0-9a-f]{64}', intent['authority_sha256'])
+            or not isinstance(intent.get('cost_source_sha256'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}', intent['cost_source_sha256'])
+            or not isinstance(intent.get('reservation_ids'), list)
+            or len(intent['reservation_ids']) != 2
+            or not all(isinstance(value, str) and value for value in intent['reservation_ids'])
+            or len(set(intent['reservation_ids'])) != 2
             or instruction_ref.sha256 != _CURRENT_LEDGER_NEXT_INSTRUCTION_SHA256
             or instruction_ref.path != _CURRENT_LEDGER_NEXT_INSTRUCTION_PATH
             or instruction.get('kind') != 'genuine-human-current-ledger-correction-and-next-S1-S3'
@@ -493,6 +499,7 @@ def validate_continuation_working_allocation_baseline(ref: Source, *, state: Map
             prior_intent = allocation.get('intent') if isinstance(allocation, Mapping) else None
             if (isinstance(allocation, Mapping) and isinstance(prior_intent, Mapping)
                     and allocation.get('source_sha256') == intent.get('source_sha256')
+                    and allocation.get('cost_source_sha256') == intent.get('cost_source_sha256')
                     and prior_intent.get('stage_id') == intent.get('stage_id')
                     and prior_intent.get('authority_sha256') == intent.get('authority_sha256')):
                 prior.append(allocation)
@@ -502,6 +509,7 @@ def validate_continuation_working_allocation_baseline(ref: Source, *, state: Map
             and record.get('financial', {}).get('stage_id') == intent.get('stage_id')
             and record.get('financial', {}).get('authority', {}).get('sha256') == intent.get('authority_sha256')]
         if (len(prior) != 1 or len(rows) != 2
+                or {rid for rid, _ in rows} != set(intent.get('reservation_ids', []))
                 or any(record.get('cleanup_open') is not False
                     or record.get('lifecycle_terminal') is not True
                     or record.get('provider_cleanup') != {p: True for p in ('aws', 'azure', 'gcp')}
