@@ -5,11 +5,12 @@ import copy
 import hashlib
 import json
 from decimal import Decimal, ROUND_CEILING
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
-from cloud_network_benchmark.admission import BudgetLedger
+from cloud_network_benchmark.admission import BudgetLedger, Reconciliation
 from cloud_network_benchmark.financial_controls import (FinancialError, amount, liability,
     derive_record_exposures_eur, check_shared_finances, partial_revaluation_identity_sha256)
 from cloud_network_benchmark import financial_controls
@@ -304,3 +305,92 @@ def test_invalid_batch_member_aborts_the_entire_four_row_transaction(tmp_path, m
     after = book.inspect()
     assert after["revision"] == before["revision"]
     assert all("partial_liability_revaluation" not in row for row in after["reservations"].values())
+
+
+def test_follow_on_billing_release_and_final_settlement_preserve_original_partial_audit(tmp_path, monkeypatch):
+    book, rid = _fixture(tmp_path)
+    approval, expected = _approval(book, rid, tmp_path)
+    monkeypatch.setattr(financial_controls, "_PARTIAL_REVALUATION_HUMAN_DECISION_SHA256", approval["sha256"])
+    book.apply_partial_liability_revaluation(reservation_id=rid,
+        approval_reference=approval, expected_ledger_sha256=expected)
+    original_event = book.inspect()["reservations"][rid]["partial_liability_revaluation"]["payload"]
+    original_release = copy.deepcopy(original_event["prior_released_by_bucket"])
+
+    state = book.inspect()
+    record = state["reservations"][rid]
+    partial = financial_controls._verified_partial_liability_revaluation(record, state, scope_id=book.scope_id)
+    higher_rate = Decimal("2.00")
+    high_fx = derive_record_exposures_eur(state, scope_id=book.scope_id, rate=higher_rate)[0]
+    for provider in ("aws", "azure", "gcp"):
+        components = record["plan"]["cost_envelopes"][provider]["components"]
+        original_usd = sum((amount(item["amount_usd"]) for item in components.values()), Decimal(0))
+        original_usd = original_usd.quantize(Decimal(".0001"), rounding=ROUND_CEILING)
+        margin = max(amount(record["financial"]["providers_eur"][provider])
+            - liability(original_usd * amount(record["financial"]["rate"])), Decimal(0))
+        expected_floor = liability(partial["residual_usd_by_provider"][provider] * higher_rate) + margin
+        assert high_fx["providers_eur"][provider] >= expected_floor
+    assert high_fx["gross_eur"] > derive_record_exposures_eur(
+        state, scope_id=book.scope_id, rate=Decimal("1.0201"))[0]["gross_eur"]
+    higher_rate_snapshot = copy.deepcopy(record["financial"])
+    higher_rate_snapshot.update(rate=str(higher_rate), gross_eur="0", cash_eur="0",
+        providers_eur={provider:"0" for provider in ("aws","azure","gcp")})
+    check_shared_finances(state, higher_rate_snapshot, remaining_usd=Decimal("0"))
+
+    now = book.utc_now()
+    provisional_source = _save(tmp_path / "SYNTHETIC-aws-provisional-bill.json",
+        {"reservation_id": rid, "provider": "aws", "amount_usd": "0.02", "status": "provisional"})
+    provisional = Reconciliation("SYNTHETIC-aws-provisional", rid, "aws",
+        provisional_source["sha256"], incurred_usd=Decimal("0.02"), actual=True,
+        billing_final=False, billing_amount_kind="cumulative", occurred_at=now,
+        source_path=provisional_source["path"])
+    book.reconcile(provisional)
+    provisional_revision = book.inspect()["revision"]
+    book.reconcile(provisional)
+    assert book.inspect()["revision"] == provisional_revision
+    after_provisional = derive_record_exposures_eur(
+        book.inspect(), scope_id=book.scope_id, rate=Decimal("1.0201"))[0]
+    assert after_provisional["partially_revalued"] and not after_provisional["settled"]
+    assert book.inspect()["reservations"][rid]["partial_liability_revaluation"]["payload"] == original_event
+
+    for index, provider in enumerate(("aws", "azure", "gcp")):
+        source = _save(tmp_path / f"SYNTHETIC-{provider}-final-bill-cleanup.json", {
+            "reservation_id": rid, "provider": provider, "amount_usd": "0.01",
+            "billing_final": True, "absence": True})
+        release = {"primary": Decimal("0.2699")} if provider == "gcp" else {}
+        event = Reconciliation(f"SYNTHETIC-{provider}-final", rid, provider,
+            source["sha256"], incurred_usd=Decimal("0.01"), actual=True,
+            billing_final=True, billing_amount_kind="cumulative",
+            occurred_at=now + timedelta(seconds=index + 1), source_path=source["path"],
+            cleanup_verified_absent=True, billable_resources_present=False,
+            absence_evidence_id=f"SYNTHETIC-{provider}-absence",
+            absent_resource_ids=(f"{provider}:vm-a", f"{provider}:vm-b", f"{provider}:disk"),
+            released_funding_by_bucket=release,
+            release_evidence_id="SYNTHETIC-final-release" if release else None,
+            release_source_path=source["path"] if release else None)
+        book.reconcile(event)
+    final_revision = book.inspect()["revision"]
+    book.reconcile(event)
+    assert book.inspect()["revision"] == final_revision
+    final_state = book.inspect()
+    final = derive_record_exposures_eur(final_state, scope_id=book.scope_id,
+        rate=Decimal("1.0201"))[0]
+    assert final["settled"] and not final["partially_revalued"]
+    final_record = final_state["reservations"][rid]
+    expected_actuals_and_retained_margin = Decimal(0)
+    for provider in ("aws", "azure", "gcp"):
+        components = final_record["plan"]["cost_envelopes"][provider]["components"]
+        original_usd = sum((amount(item["amount_usd"]) for item in components.values()), Decimal(0))
+        original_usd = original_usd.quantize(Decimal(".0001"), rounding=ROUND_CEILING)
+        margin = max(amount(final_record["financial"]["providers_eur"][provider])
+            - liability(original_usd * amount(final_record["financial"]["rate"])), Decimal(0))
+        expected_actuals_and_retained_margin += liability(Decimal("0.01") * Decimal("1.0201")) + margin
+    assert final["gross_eur"] == expected_actuals_and_retained_margin == Decimal("0.09")
+    assert final_state["reservations"][rid]["partial_liability_revaluation"]["payload"] == original_event
+    assert final_state["reservations"][rid]["partial_liability_revaluation"]["payload"][
+        "prior_released_by_bucket"] == original_release
+    assert Decimal(final_state["reservations"][rid]["released_by_bucket"]["primary"]) == Decimal("0.47")
+
+    snapshot = copy.deepcopy(final_state["reservations"][rid]["financial"])
+    snapshot.update(gross_eur="0", cash_eur="0", providers_eur={p:"0" for p in ("aws","azure","gcp")})
+    check_shared_finances(final_state, snapshot, remaining_usd=Decimal(
+        final_state["funding_remaining"]["primary"]))

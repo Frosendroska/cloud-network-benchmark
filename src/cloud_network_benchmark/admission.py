@@ -2142,6 +2142,9 @@ class BudgetLedger:
                 "prior_released_usd": format(validated["prior_released_usd"].normalize(), "f"),
                 "prior_released_by_bucket": {key: format(value.normalize(), "f") for key, value in sorted(
                     validated["prior_released_by_bucket"].items())},
+                "incurred_usd_at_application": str(validated["incurred_usd_at_application"]),
+                "preexisting_event_ids": sorted(event_id for event_id, event in state["events"].items()
+                    if event.get("payload", {}).get("reservation_id") == reservation_id),
                 "net_funding_remaining_delta_usd": str(total if validated["funding_disposition"]
                     == "return_to_remaining" else Decimal(0)),
             }
@@ -2258,6 +2261,9 @@ class BudgetLedger:
                     "prior_released_usd": format(validated["prior_released_usd"].normalize(), "f"),
                     "prior_released_by_bucket": {key: format(value.normalize(), "f") for key, value in sorted(
                         validated["prior_released_by_bucket"].items())},
+                    "incurred_usd_at_application": str(validated["incurred_usd_at_application"]),
+                    "preexisting_event_ids": sorted(event_id for event_id, event in state["events"].items()
+                        if event.get("payload", {}).get("reservation_id") == rid),
                     "net_funding_remaining_delta_usd": str(total if validated["funding_disposition"]
                         == "return_to_remaining" else Decimal(0)),
                     "batch_idempotency_key": str(document["idempotency_key"]),
