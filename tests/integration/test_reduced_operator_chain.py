@@ -1063,8 +1063,16 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         standing_source_ref = {"path": str(standing_source_path),
             "sha256": standing_source_sha256}
         settings["pricing"]["continuation_working_allocation_amendment"] = standing_source_ref
-        monkeypatch.setattr(financial_controls,
-            "_CONTINUATION_WORKING_ALLOCATION_SHA256", standing_source_sha256)
+        if (standing_corrected_temp and standing_payload.get("kind") ==
+                "genuine-human-standing-S1-S3-successor-working-allocation"):
+            assert getattr(financial_controls,
+                "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_SHA256", None) == standing_source_sha256
+            assert getattr(financial_controls,
+                "_CONTINUATION_SUCCESSOR_WORKING_ALLOCATION_LEDGER", None) == \
+                standing_payload.get("current_closed_ledger")
+        else:
+            monkeypatch.setattr(financial_controls,
+                "_CONTINUATION_WORKING_ALLOCATION_SHA256", standing_source_sha256)
     declared_funding = sum(Decimal(settings["pricing"]["funding"][key])
         for key in ("primary", "replacements", "tax", "uncertainty"))
     assert (declared_funding == sum(native_funding_totals.values(), Decimal("0"))
