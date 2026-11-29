@@ -424,6 +424,12 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     standing_first_allocation_temp = standing_first_allocation_temp or standing_corrected_temp
     standing_external_source_path = os.environ.get("CNB_STANDING_ALLOCATION_SOURCE_PATH")
     standing_external_source_sha256 = os.environ.get("CNB_STANDING_ALLOCATION_SOURCE_SHA256")
+    standing_quote_path = os.environ.get("CNB_STANDING_QUOTE_SOURCE_PATH")
+    standing_quote_sha256 = os.environ.get("CNB_STANDING_QUOTE_SOURCE_SHA256")
+    standing_fx_path = os.environ.get("CNB_STANDING_FX_SOURCE_PATH")
+    standing_fx_sha256 = os.environ.get("CNB_STANDING_FX_SOURCE_SHA256")
+    standing_external_liability_path = os.environ.get("CNB_STANDING_EXTERNAL_SOURCE_PATH")
+    standing_external_liability_sha256 = os.environ.get("CNB_STANDING_EXTERNAL_SOURCE_SHA256")
     standing_continue_chain = os.environ.get(
         "CNB_STANDING_FIRST_ALLOCATION_CONTINUE_CHAIN") == "1"
     o32_total_ceiling_source_path = os.environ.get("CNB_O32_TOTAL_CEILING_SOURCE_PATH")
@@ -439,6 +445,10 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
     if standing_corrected_temp and not (standing_external_source_path
             and standing_external_source_sha256):
         raise AssertionError("corrected standing TEMP proof requires the exact allocation Source path and SHA-256")
+    if standing_corrected_temp and not all((standing_quote_path, standing_quote_sha256,
+            standing_fx_path, standing_fx_sha256, standing_external_liability_path,
+            standing_external_liability_sha256)):
+        raise AssertionError("corrected standing TEMP proof requires hash-pinned current quote, FX, and external-liability Sources")
     if standing_continue_chain and not standing_first_allocation_temp:
         raise AssertionError("standing full-chain continuation requires standing first-allocation TEMP mode")
     native_history_bytes = None
@@ -680,7 +690,23 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
             if (not quote_path.is_absolute() or quote_path.is_symlink() or not quote_path.is_file()
                     or hashlib.sha256(quote_path.read_bytes()).hexdigest() != quote_source["sha256"]):
                 raise AssertionError("native O22 fresh quote differs from its timing-Source binding")
-            if v2_pair_reuse_temp or o32_current_history_temp or standing_first_allocation_temp:
+            if standing_corrected_temp:
+                requested_quote_path = Path(standing_quote_path)
+                if (not requested_quote_path.is_absolute() or requested_quote_path.is_symlink()
+                        or not requested_quote_path.is_file()
+                        or hashlib.sha256(requested_quote_path.read_bytes()).hexdigest()
+                           != standing_quote_sha256
+                        or requested_quote_path != quote_path
+                        or standing_quote_sha256 != quote_source["sha256"]):
+                    raise AssertionError("current standing quote Source differs from the timing Source binding")
+                quote_payload = json.loads(requested_quote_path.read_text(encoding="utf-8"))
+                quote_completed = datetime.fromisoformat(
+                    quote_payload["completed_at_utc"].replace("Z", "+00:00"))
+                v2_predecessor_price_checked_on = quote_completed.astimezone(
+                    timezone.utc).date().isoformat()
+                v2_predecessor_price_checked_at = quote_completed.astimezone(
+                    timezone.utc).isoformat()
+            elif v2_pair_reuse_temp or o32_current_history_temp or standing_first_allocation_temp:
                 quote_payload = json.loads(quote_path.read_text(encoding="utf-8"))
                 quote_completed = datetime.fromisoformat(
                     quote_payload["completed_at_utc"].replace("Z", "+00:00"))
@@ -1201,6 +1227,10 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         external_source = {
             "path": str(protected_root / "overnight-acceptance-O22-20261128" / "external-liability-review-O22-01.json"),
             "sha256": "7df973b777eb614188b4cbe30b45fd3101b3898dbca1ff20afb624b784bf5dbf"}
+        if standing_corrected_temp:
+            fx_source = {"path": standing_fx_path, "sha256": standing_fx_sha256}
+            external_source = {"path": standing_external_liability_path,
+                "sha256": standing_external_liability_sha256}
         if predecessor_card_path.is_symlink() or not predecessor_card_path.is_file():
             raise AssertionError("native v2 TEMP proof O30 card is unavailable or unsafe")
         predecessor_bytes = predecessor_card_path.read_bytes()
@@ -1211,21 +1241,24 @@ def test_reduced_operator_chain_generates_and_activates_typed_draft(
         for source_name, expected_source in (("fx", fx_source),
                 ("external_liabilities", external_source)):
             source_ref = predecessor_card.get(source_name, {})
-            if (source_ref.get("path") != expected_source["path"]
-                    or source_ref.get("sha256") != expected_source["sha256"]):
+            if (not standing_corrected_temp and (
+                    source_ref.get("path") != expected_source["path"]
+                    or source_ref.get("sha256") != expected_source["sha256"])):
                 raise AssertionError(f"retained O30 {source_name} source differs from its reviewed pin")
-            source_path = Path(source_ref["path"])
-            if source_path.is_symlink() or not source_path.is_file():
+            source_path = Path(expected_source["path"])
+            if (not source_path.is_absolute() or source_path.is_symlink()
+                    or not source_path.is_file()):
                 raise AssertionError(f"retained O30 {source_name} source is unavailable or unsafe")
             source_bytes = source_path.read_bytes()
-            if hashlib.sha256(source_bytes).hexdigest() != source_ref["sha256"]:
+            if hashlib.sha256(source_bytes).hexdigest() != expected_source["sha256"]:
                 raise AssertionError(f"retained O30 {source_name} source is unavailable or changed")
             retained_source_payloads[source_name] = json.loads(source_bytes)
-            card[source_name] = copy.deepcopy(source_ref)
-        if (retained_source_payloads["fx"].get("conservative_eur_per_unit") != "1.0"
+            card[source_name] = {**expected_source,
+                **retained_source_payloads[source_name]}
+        if (not retained_source_payloads["fx"].get("conservative_eur_per_unit")
                 or retained_source_payloads["fx"].get("currency") != "USD"
                 or retained_source_payloads["fx"].get("budget_currency") != "EUR"):
-            raise AssertionError("retained O30 FX source differs from the reviewed 1.0 EUR/USD assumption")
+            raise AssertionError("current FX Source must provide a conservative USD-to-EUR rate")
         external_payload = retained_source_payloads["external_liabilities"]
         if (external_payload.get("gross_eur") != "5.00"
                 or external_payload.get("personal_cash_eur") != "5.00"
