@@ -108,8 +108,9 @@ def register_generated_cleanup(stage, request):
     request.addfinalizer(lambda: shutil.rmtree(generated, ignore_errors=True))
 
 
-def load_entry(stage, entry, root):
-    runtime = load_runtime_config(Path(entry["runtime_config_path"]))
+def load_entry(stage, entry, root, *, allow_missing_approval_evidence=False):
+    runtime = load_runtime_config(Path(entry["runtime_config_path"]),
+        allow_missing_approval_evidence=allow_missing_approval_evidence)
     parent, children = load_initialized_campaign(Path(entry["parent_manifest_path"]), repository_root=root,
         config_path=Path(entry["config_path"]), schedule_path=Path(entry["schedule_path"]) if entry["schedule_path"] else None)
     schedule_entry = None
@@ -738,6 +739,7 @@ def test_ready_triggered_calibration_runtime_binds_all_factory_stages(repository
     stage = prepare_stage({"stage": "calibration"}, settings, repository_root,
         Path(settings["state_root"]), Path(settings["results_root"]), Clock(), draft=True)
     register_generated_cleanup(stage, request)
+    assert Path(stage['cost_input_path']).parent == Path(settings['state_root'])
     entry = stage["entries"][0]
     runtime = load_runtime_config(Path(entry["runtime_config_path"]),
         allow_missing_approval_evidence=True)
@@ -1083,6 +1085,201 @@ def test_real_calibration_activation_without_acceptance_receipt_writes_no_approv
             preflight=lambda *_a, **_k: pytest.fail("missing acceptance receipt reached financial preflight"))
     assert stage["status"] == "DRAFT_UNAPPROVED"
     assert all(not Path(path).exists() for path in stage["approval_refs"].values())
+
+
+def test_cal_s1_generates_one_non_authorizing_frozen_parent_with_separate_700_path(
+        repository_root, tmp_path, monkeypatch, request):
+    import cloud_network_benchmark.financial_controls as fc
+    from cloud_network_benchmark.campaign_inputs import activate_prepared_stage
+    from cloud_network_benchmark.validation_profiles import CALIBRATION_PROFILE, PROFILE_SPECS
+
+    settings=operator_settings(tmp_path,repository_root,monkeypatch)
+    now=datetime.now(timezone.utc).replace(microsecond=0)
+    lower=(now+timedelta(days=2)).isoformat()
+    window={'not_before_utc':lower,
+        'not_after_utc':(datetime.fromisoformat(lower)+timedelta(hours=5)).isoformat()}
+    _configure_fixed_calibration_profile(settings, window)
+    settings['approvals']['calibration_authorized']['fields']={
+        'execution_window_utc':window,'dispatch_window_utc':dict(window)}
+    settings['pricing']['funding'].update(primary='330',total_limit='300',working_limit='250',protected_buffer='50')
+    settings['pricing'].update(
+        cal_total_ceiling_amendment={'path':str(tmp_path/'synthetic-O32.json'),
+            'sha256':'cc62e400de063732df80ecd999aa71f89b4675c4350852b9e10b3b27fca99eaa'},
+        cal_ceiling_amendment={'path':str(tmp_path/'synthetic-O16.json'),
+            'sha256':'7c2e23e5542316ab6e53e000595542af9912d3887d6ac340e11321e2a6c781c5'},
+        cal_prior_budget_amendment={'path':str(tmp_path/'synthetic-O9.json'),
+            'sha256':'410ce512289aefcd8cb1bf54fa9453d76d726d191937596b9c44e294a5b4dd41'},
+        cal_s1_scope={'batch_id':'SYNTHETIC-CAL-S1','scope_id':settings['ledger']['scope_id']})
+    monkeypatch.setattr(fc,'validate_o9_budget_amendment_source',lambda *_a,**_k:None)
+    monkeypatch.setattr(fc,'validate_o16_ceiling_amendment_source',lambda *_a,**_k:None)
+    monkeypatch.setattr(fc,'validate_o32_total_ceiling_amendment_source',lambda *_a,**_k:None)
+    stage=prepare_stage({'stage':'calibration'},settings,repository_root,
+        Path(settings['state_root']),Path(settings['results_root']),Clock(),draft=True)
+    register_generated_cleanup(stage,request)
+    assert stage['status']=='DRAFT_UNAPPROVED'
+    assert len(stage['entries'])==1
+    entry=stage['entries'][0]
+    assert entry['entry_id']=='CAL-S1' and set(entry['run_ids'])=={'aws','azure','gcp'}
+    assert all(len(set(entry['run_ids'].values()))==3 for _ in [0])
+    config=yaml.safe_load(Path(entry['config_path']).read_text())
+    assert config['config_id']=='exp-001-calibration'
+    assert config['admission']['workflow_profile']==CALIBRATION_PROFILE
+    assert config['admission']['lifetime_cap_seconds']==PROFILE_SPECS[CALIBRATION_PROFILE]['cap_seconds']
+    from cloud_network_benchmark.admission import load_cost_inputs
+    cost_input=load_cost_inputs(Path(stage['cost_input_path']))
+    profile_binding=cost_input.payload['workflow_profiles'][0]
+    assert profile_binding['profile_id']==CALIBRATION_PROFILE
+    assert profile_binding['lifetime_cap_seconds']==PROFILE_SPECS[CALIBRATION_PROFILE]['cap_seconds']
+    assert profile_binding['allowance']==PROFILE_SPECS[CALIBRATION_PROFILE]['allowance']
+    assert Path(stage['cost_input_path']).parent.name==stage['stage_id']
+    assert not any(Path(path).exists() for path in stage['approval_refs'].values())
+    with pytest.raises(ValueError,match='draft prerequisites remain incomplete'):
+        activate_prepared_stage(stage,settings,repository_root,
+            preflight=lambda *_a,**_k:pytest.fail('unapproved CAL reached financial preflight'))
+
+
+def test_cal_s1_frozen_activation_reaches_f11_with_synthetic_sources_only(
+        repository_root,tmp_path,monkeypatch,request):
+    import cloud_network_benchmark.financial_controls as fc
+    from cloud_network_benchmark.campaign_inputs import activate_prepared_stage
+    from cloud_network_benchmark.financial_controls import financial_binding
+    from cloud_network_benchmark.validation_profiles import CALIBRATION_PROFILE
+    from cloud_network_benchmark.admission import BudgetLedger, load_cost_inputs
+
+    settings=operator_settings(tmp_path,repository_root,monkeypatch)
+    now=datetime.now(timezone.utc).replace(microsecond=0)
+    start=now+timedelta(minutes=3)
+    window={'not_before_utc':start.isoformat(),
+        'not_after_utc':(start+timedelta(hours=5)).isoformat()}
+    _configure_fixed_calibration_profile(settings, window)
+    settings['approvals']['calibration_authorized']['fields']={
+        'execution_window_utc':window,'dispatch_window_utc':dict(window)}
+    settings['pricing']['funding']['primary']='330'
+    o16={'path':str(tmp_path/'synthetic-O16.json'),
+        'sha256':'7c2e23e5542316ab6e53e000595542af9912d3887d6ac340e11321e2a6c781c5'}
+    o9={'path':str(tmp_path/'synthetic-O9.json'),
+        'sha256':'410ce512289aefcd8cb1bf54fa9453d76d726d191937596b9c44e294a5b4dd41'}
+    o32_path=tmp_path/'SYNTHETIC-nonauthorizing-O32-fixture.json'
+    o32_path.write_text(json.dumps({'kind':'SYNTHETIC-NONAUTHORIZING-O32-TEST-FIXTURE',
+        'authorization':False},sort_keys=True))
+    o32={'path':str(o32_path),'sha256':hashlib.sha256(o32_path.read_bytes()).hexdigest()}
+    settings['pricing'].update(cal_ceiling_amendment=o16,cal_prior_budget_amendment=o9,
+        cal_total_ceiling_amendment=o32,
+        cal_s1_scope={'batch_id':'SYNTHETIC-CAL-S1','scope_id':settings['ledger']['scope_id']})
+    monkeypatch.setattr(fc,'validate_o9_budget_amendment_source',lambda *_a,**_k:None)
+    monkeypatch.setattr(fc,'validate_o16_ceiling_amendment_source',lambda *_a,**_k:None)
+    monkeypatch.setattr(fc,'validate_o32_total_ceiling_amendment_source',lambda *_a,**_k:None)
+    stage=prepare_stage({'stage':'calibration'},settings,repository_root,
+        Path(settings['state_root']),Path(settings['results_root']),Clock(),draft=True)
+    register_generated_cleanup(stage,request)
+    entry=stage['entries'][0]
+    _runtime,_parent,_children,admission,plan=load_entry(stage,entry,repository_root,
+        allow_missing_approval_evidence=True)
+    binding=financial_binding(plan,admission)
+    caps={'project_eur':'700','working_eur':'600','protected_eur':'100',
+        'personal_cash_eur':'600','run_eur':'8','batch_eur':'9.44','stage_eur':'9.44',
+        'providers_eur':{'aws':'8','azure':'8','gcp':'8'}}
+    valid_until=(now+timedelta(hours=8)).isoformat()
+    official=['https://example.invalid/SYNTHETIC-NONAUTHORIZING']
+    price={'path':entry['cost_inputs_path'],'sha256':binding['cost_sha256'],
+        'official_urls':official,'checked_at':now.isoformat(),'valid_until':valid_until}
+    fx_path=tmp_path/'SYNTHETIC-cal-fx.json'
+    fx_data={'checked_at':now.isoformat(),'valid_until':valid_until,'official_urls':official,
+        'currency':'USD','budget_currency':'EUR','conservative_eur_per_unit':'1.01'}
+    fx_path.write_text(json.dumps(fx_data,sort_keys=True))
+    fx={**fx_data,'path':str(fx_path),'sha256':hashlib.sha256(fx_path.read_bytes()).hexdigest()}
+    external_path=tmp_path/'SYNTHETIC-cal-external.json'
+    external_data={'checked_at':now.isoformat(),'valid_until':valid_until,'official_urls':official,
+        'ledger_scope_id':settings['ledger']['scope_id'],'currency':'EUR','gross_eur':'50',
+        'personal_cash_eur':'50','excludes_this_ledger':True}
+    external_path.write_text(json.dumps(external_data,sort_keys=True))
+    external=_checked_source_reference(external_path,official,now.isoformat(),valid_until)
+    o32={'path':str(o32_path),'sha256':hashlib.sha256(o32_path.read_bytes()).hexdigest()}
+    card={'schema_version':1,'kind':'explicit-human-paid-approval',
+        'evidence_id':'SYNTHETIC-CAL-DECISION-NOT-REAL','approved_by':'SYNTHETIC-TEST-ONLY',
+        'approved_at':now.isoformat(),'valid_from':now.isoformat(),'valid_until':valid_until,
+        'currency':'EUR','ledger_scope_id':settings['ledger']['scope_id'],
+        'batch_id':'SYNTHETIC-CAL-S1','stage_id':stage['stage_id'],'approved_run_count':3,
+        'entries':[binding],'caps':caps,'price':price,'fx':fx,'external_liabilities':external,
+        'cal_ceiling_amendment':o16,'cal_prior_budget_amendment':o9,
+        'continuation_total_ceiling_amendment':o32,
+        'other_gross_eur':'50','other_personal_cash_eur':'50','fx_card_fee_rate':'0.01',
+        'fixed_fees_eur':'0.01','funding_treatment':'full-personal-cash-no-offsets'}
+    approval={'schema_version':1,'kind':'genuine-human-cal-s1-paid-approval',
+        'approved_by':'Katya','evidence_id':card['evidence_id'],
+        'approved_at':card['approved_at'],'valid_from':card['valid_from'],'valid_until':card['valid_until'],
+        'dispatch_performed':False,'funding_applied':False,'ledger_mutated':False,
+        'reserve_release_eur':'0','case_max_eur':'9.44',
+        'o16_ceiling_amendment_sha256':o16['sha256'],
+        'o9_prior_budget_sha256':o9['sha256'],
+        'o32_total_ceiling_amendment_sha256':o32['sha256'],
+        'scope':{'batch_id':card['batch_id'],'stage_id':card['stage_id'],
+            'ledger_scope_id':card['ledger_scope_id'],'entry':binding,'approved_run_count':3,
+            'provider_runs':3,'vms_per_provider':2,'one_parent':True,'one_attempt':True,
+            'workflow_profile':CALIBRATION_PROFILE,'mode':'calibration','config_id':'exp-001-calibration',
+            'lifetime_seconds':5100,'execution_window_utc':window,'dispatch_window_utc':window,
+            'no_acceptance_day_week_or_failure_scope':True},'caps':caps,
+        'no_new_reserve_or_hold_reset':True}
+    approval_path=tmp_path/'SYNTHETIC-cal-approval.json'
+    approval_path.write_text(json.dumps(approval,sort_keys=True))
+    card['cal_approval']={'path':str(approval_path),
+        'sha256':hashlib.sha256(approval_path.read_bytes()).hexdigest()}
+    card_path=tmp_path/'SYNTHETIC-cal-card.json'
+    card_path.write_text(json.dumps(card,sort_keys=True))
+    assert binding['config_id']=='exp-001-calibration',binding
+    assert binding['workflow_profile']==CALIBRATION_PROFILE,binding
+    assert set(binding['run_ids'])=={'aws','azure','gcp'} and len(set(binding['run_ids'].values()))==3
+    assert card['caps']['project_eur']=='700' and card['batch_id']!='fixed-pre-day-v1'
+    settings['approvals']['paid_authorization']={'confirmed':True,'source':str(card_path),
+        'sha256':hashlib.sha256(card_path.read_bytes()).hexdigest()}
+    from cloud_network_benchmark.campaign_inputs import _reserve_release_policy
+    _reserve_release_policy(settings,'calibration',draft=False,now=now)
+
+    reserved=[]
+    def preflight(candidate,*,runtime_configs):
+        assert candidate['status']=='READY_FOR_ADMISSION'
+        assert set(runtime_configs)=={'CAL-S1'}
+        _rt,_p,_c,req,p=load_entry(stage,entry,repository_root,
+            allow_missing_approval_evidence=True)
+        fake_refs=dict(p.prerequisites)
+        for key in ('f10_offline','quota_review','paid_acceptance','calibration_authorized'):
+            fake_refs[key]={'evidence_id':'SYNTHETIC-NONAUTHORIZING','status':'synthetic only'}
+        fake_refs['paid_authorization']={'source_path':str(card_path),
+            'source_sha256':hashlib.sha256(card_path.read_bytes()).hexdigest()}
+        p=__import__('dataclasses').replace(p,prerequisites=fake_refs)
+        cost_input=load_cost_inputs(Path(stage['cost_input_path']))
+        baseline_cost=load_cost_inputs(repository_root/'tests/fixtures/f11/cost-inputs.json')
+        snapshot_book=BudgetLedger(tmp_path/'SYNTHETIC-closed-source-ledger.json',
+            scope_id=stage['scope_id'],utc_now=lambda:now,monotonic_now=lambda:100.,
+            controller_session_id='SYNTHETIC-CLOSED-SNAPSHOT')
+        snapshot_book.initialize(baseline_cost)
+        snapshot_bytes=snapshot_book.path.read_bytes()
+        book=BudgetLedger(Path(stage['ledger_path']),scope_id=stage['scope_id'],
+            utc_now=lambda:now,monotonic_now=lambda:100.,controller_session_id=stage['controller_session_id'])
+        _copy_snapshot_to_initialized_temp_ledger(book,cost_input,snapshot_bytes)
+        before=book.inspect()
+        assert before['reservations']=={} and before['claims']=={} and before['events']=={}
+        review_payload={'kind':'SYNTHETIC-TEMP-ONLY-COST-SOURCE-REVIEW',
+            'reviewed_payload_sha256':cost_input.payload_sha256,'scope_id':stage['scope_id']}
+        review_path=tmp_path/'SYNTHETIC-cal-source-review.json'
+        review_path.write_text(json.dumps(review_payload,sort_keys=True))
+        review={'evidence_id':'SYNTHETIC-TEMP-ONLY','source_path':str(review_path),
+            'source_sha256':hashlib.sha256(review_path.read_bytes()).hexdigest(),
+            'reviewed_payload_sha256':cost_input.payload_sha256,'scope_id':stage['scope_id'],
+            'status':'reviewed'}
+        reconciled=book.reconcile_cost_source(cost_input,review)
+        assert reconciled['source_history'][:len(before['source_history'])]==before['source_history']
+        assert reconciled['reservations']==before['reservations']
+        monkeypatch.setattr(BudgetLedger,'_validate_gate_evidence',staticmethod(lambda *_a,**_k:None))
+        monkeypatch.setattr('cloud_network_benchmark.admission._validate_paid_acceptance_evidence',lambda *_a,**_k:None)
+        fc.validate_paid_financial_plan(p,req,scope_id=stage['scope_id'],now=now)
+        result=book.reserve(req,plan=p)
+        assert result.status=='reserved',result
+        reserved.append((book,result))
+    activated=activate_prepared_stage(stage,settings,repository_root,preflight=preflight)
+    assert activated['status']=='READY_FOR_ADMISSION'
+    assert len(reserved)==1 and len(reserved[0][0].inspect()['reservations'])==1
+    assert reserved[0][0].inspect()['funding_remaining']=={'primary':'329.79','tax':'20','uncertainty':'25','replacements':'0'}
 
 
 def test_generated_week_freezes_the_bounded_source_hashed_pair_policy(repository_root, tmp_path, monkeypatch, request):
@@ -2123,3 +2320,553 @@ def test_unsigned_v19_prepare_stage_preserves_pending_release_as_draft_only(
     assert cost_payload["normalization"]["reserve_release"] == pending
     assert cost_payload["funding"]["working_limit"] == "250"
     assert cost_payload["funding"]["protected_buffer"] == "50"
+
+
+_CAL_COPY_INPUTS = {
+    'CNB_CAL_INPUT_MANIFEST', 'CNB_CAL_PRICE_SELECTION',
+}
+_CAL_NATIVE_INPUTS = {'CNB_CAL_NATIVE_SETTINGS_PATH'}
+_CAL_COMMON_INPUTS = {
+    'CNB_CAL_CLOSED_LEDGER_PATH', 'CNB_CAL_ACCEPTED_COST_INPUTS',
+    'CNB_CAL_AWS_SUPPORT', 'CNB_CAL_PRICE_SOURCE', 'CNB_CAL_O16_SOURCE',
+    'CNB_CAL_O9_SOURCE', 'CNB_CAL_O32_SOURCE',
+}
+
+
+def _cal_protected_input_mode(environ):
+    """Select one explicit test-only input route; reject partial or mixed inputs."""
+    mode = environ.get('CNB_CAL_INPUT_MODE')
+    known = _CAL_COPY_INPUTS | _CAL_NATIVE_INPUTS | _CAL_COMMON_INPUTS | {'CNB_CAL_INPUT_MODE'}
+    unknown = {name for name, value in environ.items()
+        if name.startswith('CNB_CAL_') and value and name not in known}
+    assert not unknown, f'unrecognized protected CAL inputs: {sorted(unknown)}'
+    protected = _CAL_COPY_INPUTS | _CAL_NATIVE_INPUTS | _CAL_COMMON_INPUTS
+    supplied = {name for name in protected if environ.get(name)}
+    if mode is None and not supplied:
+        return None
+    if mode not in {'copy', 'native'}:
+        raise AssertionError('set CNB_CAL_INPUT_MODE=copy or native for protected CAL inputs')
+    required = _CAL_COMMON_INPUTS | (_CAL_COPY_INPUTS if mode == 'copy' else _CAL_NATIVE_INPUTS)
+    forbidden = _CAL_NATIVE_INPUTS if mode == 'copy' else _CAL_COPY_INPUTS
+    assert not (supplied & forbidden), f'mixed CAL input modes: {sorted(supplied & forbidden)}'
+    assert required <= supplied, f'partial {mode} protected CAL environment: missing {sorted(required - supplied)}'
+    assert supplied <= required, f'unrecognized {mode} protected CAL inputs: {sorted(supplied - required)}'
+    assert environ.get('THESIS_ROOT'), 'THESIS_ROOT is required for protected CAL qualification'
+    return mode
+
+
+def _cal_selection_from_original_settings(raw_settings, source_settings_sha256,
+        expected_recipe_sha256):
+    """Build the existing whitelisted CAL recipe in memory without exporting settings."""
+    pricing = raw_settings['pricing']
+    selected = {
+        'components.calibration': pricing['components']['calibration'],
+        'result_transfer.calibration': pricing['result_transfer']['calibration'],
+    }
+    for key in ('expiry', 'provider_support', 'fixed_fees_eur', 'fx_card_fee_rate'):
+        if key in pricing:
+            selected[key] = pricing[key]
+    wrapper = {
+        'kind': 'whitelisted_retained_calibration_cost_recipe_only',
+        'no_CAL_paid_authority': True,
+        'no_full_settings_or_approval_or_credentials': True,
+        'selected_pricing': selected,
+        'source_settings_sha256': source_settings_sha256,
+    }
+    serialized = json.dumps(wrapper, sort_keys=True, indent=2) + '\n'
+    assert hashlib.sha256(serialized.encode()).hexdigest() == expected_recipe_sha256
+    return wrapper
+
+
+def _configure_fixed_calibration_profile(settings, window):
+    """Use the registered profile vector and ready-triggered windows in CAL fixtures."""
+    from cloud_network_benchmark.validation_profiles import CALIBRATION_PROFILE, profile_allowance
+
+    settings['stage_inputs']['calibration'].update(workflow_profile=CALIBRATION_PROFILE,
+        execution_window_utc=window, dispatch_window_utc=dict(window),
+        allowance=profile_allowance(CALIBRATION_PROFILE, {'aws', 'azure', 'gcp'}))
+    settings['pricing']['workflow_profiles'] = [CALIBRATION_PROFILE]
+
+
+def _copy_snapshot_to_initialized_temp_ledger(book, initial_costs, snapshot_bytes):
+    """Seed only a pytest TEMP ledger after production creates its scoped lock."""
+    import os
+    from cloud_network_benchmark.admission import _release_ledger_lock
+
+    book.initialize(initial_costs)
+    lock_fd = book._lock()
+    try:
+        payload_fd = os.open(book.path, os.O_WRONLY | os.O_TRUNC
+            | getattr(os, 'O_NOFOLLOW', 0))
+        try:
+            os.fchmod(payload_fd, 0o600)
+            view = memoryview(snapshot_bytes)
+            while view:
+                written = os.write(payload_fd, view)
+                if written <= 0:
+                    raise OSError('short write while seeding disposable TEMP ledger')
+                view = view[written:]
+            os.fsync(payload_fd)
+        finally:
+            os.close(payload_fd)
+    finally:
+        _release_ledger_lock(lock_fd)
+    assert book.path.stat().st_mode & 0o777 == 0o600
+    assert book.lock_path.stat().st_mode & 0o777 == 0o600
+    assert json.loads(book.lock_path.read_text()) == {
+        'schema_version': 1, 'scope_id': book.scope_id}
+
+
+def _checked_source_reference(path, official_urls, checked_at, valid_until):
+    """Keep CheckedSource payload fields in its referenced JSON, not in the card."""
+    return {'path':str(path), 'sha256':hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+        'official_urls':list(official_urls), 'checked_at':checked_at,
+        'valid_until':valid_until}
+
+
+def test_cal_protected_input_mode_is_explicit_and_exclusive():
+    base = {name: '/protected/' + name for name in _CAL_COMMON_INPUTS}
+    base['THESIS_ROOT'] = '/protected/thesis'
+    assert _cal_protected_input_mode({'THESIS_ROOT': base['THESIS_ROOT']}) is None
+    assert _cal_protected_input_mode({**base, 'CNB_CAL_INPUT_MODE':'native',
+        'CNB_CAL_NATIVE_SETTINGS_PATH':'/protected/settings'}) == 'native'
+    assert _cal_protected_input_mode({**base, 'CNB_CAL_INPUT_MODE':'copy',
+        'CNB_CAL_INPUT_MANIFEST':'/protected/manifest',
+        'CNB_CAL_PRICE_SELECTION':'/protected/selection'}) == 'copy'
+    for env in (
+        {**base, 'CNB_CAL_INPUT_MODE':'unknown', 'CNB_CAL_NATIVE_SETTINGS_PATH':'/protected/settings'},
+        {**base, 'CNB_CAL_INPUT_MODE':'native'},
+        {**base, 'CNB_CAL_INPUT_MODE':'native', 'CNB_CAL_NATIVE_SETTINGS_PATH':'/protected/settings',
+            'CNB_CAL_INPUT_MANIFEST':'/protected/manifest'},
+        {**base, 'CNB_CAL_INPUT_MODE':'copy', 'CNB_CAL_INPUT_MANIFEST':'/protected/manifest'},
+        {'CNB_CAL_NATIVE_SETTING_PATH':'/protected/settings'},
+        {**base, 'CNB_CAL_INPUT_MODE':'native',
+            'CNB_CAL_NATIVE_SETTINGS_PATH':'/protected/settings',
+            'CNB_CAL_NATIVE_SETTING_PATH':'/protected/typo'},
+    ):
+        with pytest.raises(AssertionError):
+            _cal_protected_input_mode(env)
+
+
+def test_cal_selection_from_settings_is_only_a_whitelisted_projection():
+    settings = {'pricing': {'components': {'calibration': {'aws': {'synthetic':'x'}},
+            'acceptance': {'must_not_copy':'y'}},
+        'result_transfer': {'calibration': {'aws': {'synthetic':'z'}}},
+        'expiry': {'synthetic':'expiry'}, 'provider_support': {'synthetic':'support'},
+        'fixed_fees_eur':'0', 'fx_card_fee_rate':'0', 'unrelated_secret':'must_not_copy'},
+        'approvals': {'must_not_copy':'approval'}}
+    settings_sha256 = 'synthetic-source-hash-not-authenticated'
+    selected = {
+        'components.calibration': settings['pricing']['components']['calibration'],
+        'result_transfer.calibration': settings['pricing']['result_transfer']['calibration'],
+    }
+    for key in ('expiry', 'provider_support', 'fixed_fees_eur', 'fx_card_fee_rate'):
+        if key in settings['pricing']:
+            selected[key] = settings['pricing'][key]
+    serialized = json.dumps({'kind':'whitelisted_retained_calibration_cost_recipe_only',
+        'no_CAL_paid_authority':True,
+        'no_full_settings_or_approval_or_credentials':True,
+        'selected_pricing':selected,'source_settings_sha256':settings_sha256},
+        sort_keys=True,indent=2)+'\n'
+    projected = _cal_selection_from_original_settings(settings, settings_sha256,
+        hashlib.sha256(serialized.encode()).hexdigest())
+    selected = projected['selected_pricing']
+    assert set(selected) == {'components.calibration', 'result_transfer.calibration',
+        'expiry', 'provider_support', 'fixed_fees_eur', 'fx_card_fee_rate'}
+    assert 'approvals' not in projected and 'unrelated_secret' not in selected
+
+
+def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, request, *,
+        paths, closed_raw, closed, accepted, selection, source_quote,
+        o16_hash, o9_hash, o16, o9, o32, o32_hash):
+    """Run the same complete post-verification CAL exercise for protected and synthetic inputs."""
+    import copy
+    from decimal import Decimal
+    from cloud_network_benchmark.admission import BudgetLedger, check_shared_finances, load_cost_inputs
+    from cloud_network_benchmark.contracts.common import Evidence
+    from cloud_network_benchmark.financial_controls import FinancialError
+    from cloud_network_benchmark.campaign import CampaignDriver
+    from cloud_network_benchmark.campaign_draft import create_draft_bundle
+    from cloud_network_benchmark.financial_controls import financial_binding
+    from cloud_network_benchmark.validation_profiles import CALIBRATION_PROFILE, PROFILE_SPECS
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    settings = operator_settings(tmp_path, repository_root, monkeypatch)
+    provider_calls = []
+    def no_provider(name):
+        return lambda *_args, **_kwargs: provider_calls.append(name)
+    import cloud_network_benchmark.providers.aws as aws_driver
+    import cloud_network_benchmark.providers.gcp as gcp_driver
+    import cloud_network_benchmark.azure_provider as azure_driver
+    monkeypatch.setattr(aws_driver.AwsProviderDriver, 'provision', no_provider('aws'))
+    monkeypatch.setattr(gcp_driver.GcpProviderDriver, 'provision', no_provider('gcp'))
+    monkeypatch.setattr(azure_driver, 'provision', no_provider('azure'))
+    settings['ledger']['scope_id'] = closed['scope_id']
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    start = now + timedelta(minutes=3)
+    window = {'not_before_utc': start.isoformat(),
+        'not_after_utc': (start + timedelta(hours=5)).isoformat()}
+    _configure_fixed_calibration_profile(settings, window)
+    settings['approvals']['calibration_authorized']['fields'] = {
+        'execution_window_utc': window, 'dispatch_window_utc': dict(window)}
+    settings['pricing'].update(reviewed=True, id=accepted['cost_input_id'],
+        source=str(paths['CNB_CAL_PRICE_SOURCE']), checked_on=accepted['prices_checked_on'],
+        funding=accepted['funding'], expiry=selection['selected_pricing']['expiry'],
+        cal_ceiling_amendment=o16, cal_prior_budget_amendment=o9,
+        cal_total_ceiling_amendment=o32,
+        cal_s1_scope={'batch_id':'SYNTHETIC-CAL-RETAINED-931','scope_id':closed['scope_id']})
+    settings['pricing']['components']['calibration'] = selection['selected_pricing']['components.calibration']
+    settings['pricing']['result_transfer']['calibration'] = selection['selected_pricing']['result_transfer.calibration']
+    # Apply the existing finite cost-source reconciliation pattern: reconstruct
+    # the prior source total from retained remaining+unreleased allocations,
+    # then add only this generated CAL envelope. No hold reset or reserve release.
+    retained_consumed = {}
+    for row in closed['reservations'].values():
+        for bucket, amount in row.get('funding_moves', {}).items():
+            released = Decimal(row.get('released_by_bucket', {}).get(bucket, '0'))
+            retained_consumed[bucket] = retained_consumed.get(bucket, Decimal('0')) + max(
+                Decimal(amount) - released, Decimal('0'))
+    funding_buckets = ('primary','replacements','tax','uncertainty')
+    native_funding_base = {bucket: Decimal(closed['funding_remaining'].get(bucket, '0'))
+        + retained_consumed.get(bucket, Decimal('0')) for bucket in funding_buckets}
+    candidate_payload = __import__('cloud_network_benchmark.campaign_inputs',
+        fromlist=['_cost_payload'])._cost_payload(settings, repository_root,
+            stage='calibration', draft=True)
+    candidate_additions = dict.fromkeys(funding_buckets, Decimal('0'))
+    for provider_row in candidate_payload['provider_run_envelope_templates']['exp-001-calibration'].values():
+        for component in provider_row['components'].values():
+            bucket = component['funding_bucket']
+            assert bucket in candidate_additions, f'unconfigured CAL funding bucket {bucket}'
+            candidate_additions[bucket] += Decimal(component['amount_usd'])
+    native_funding_totals = {bucket: native_funding_base[bucket] + candidate_additions[bucket]
+        for bucket in funding_buckets}
+    assert candidate_additions['primary'] <= Decimal('5.8142')
+    assert candidate_additions['uncertainty'] <= Decimal('1.7443')
+    assert candidate_additions['tax'] == 0 and candidate_additions['replacements'] == 0
+    assert sum(candidate_additions.values(), Decimal('0')) <= Decimal('7.5585')
+    settings['pricing']['funding'].update({bucket: str(value)
+        for bucket, value in native_funding_totals.items()})
+    settings['pricing']['funding'].update(total_limit='300',working_limit='250',protected_buffer='50')
+    stage = prepare_stage({'stage':'calibration'}, settings, repository_root,
+        Path(settings['state_root']), Path(settings['results_root']), Clock(), draft=True)
+    register_generated_cleanup(stage, request)
+    assert stage['status'] == 'DRAFT_UNAPPROVED'
+    assert len(stage['entries']) == 1 and stage['entries'][0]['entry_id'] == 'CAL-S1'
+    entry = stage['entries'][0]
+    generated_config = yaml.safe_load(Path(entry['config_path']).read_text())
+    assert generated_config['admission']['workflow_profile'] == CALIBRATION_PROFILE
+    assert generated_config['admission']['lifetime_cap_seconds'] == PROFILE_SPECS[
+        CALIBRATION_PROFILE]['cap_seconds']
+    cost_input = load_cost_inputs(Path(stage['cost_input_path']))
+    assert {key: Decimal(value) for key, value in cost_input.payload['funding'].items()
+        if key in funding_buckets} == native_funding_totals
+    assert (cost_input.payload['funding']['total_limit'],
+        cost_input.payload['funding']['working_limit'],
+        cost_input.payload['funding']['protected_buffer']) == ('300', '250', '50')
+    assert cost_input.payload['provider_support']['aws']['sha256'] == hashlib.sha256(
+        (json.dumps(json.loads(paths['CNB_CAL_AWS_SUPPORT'].read_text()), indent=2, sort_keys=True)+'\n').encode()).hexdigest()
+    assert cost_input.payload['provider_run_envelope_templates']['exp-001-calibration']['aws']['components'] == selection['selected_pricing']['components.calibration']['aws']
+    _runtime, _parent, _children, admission, plan = load_entry(stage, entry, repository_root,
+        allow_missing_approval_evidence=True)
+    binding = financial_binding(plan, admission)
+    assert binding['config_id'] == 'exp-001-calibration'
+    assert binding['workflow_profile'] == CALIBRATION_PROFILE
+    assert binding['lifetime_cap_seconds'] == 5100
+    assert len(set(binding['run_ids'].values())) == 3
+
+    caps = {'project_eur':'1000','working_eur':'1000','protected_eur':'0',
+        'personal_cash_eur':'1000','run_eur':'8','batch_eur':'9.44','stage_eur':'9.44',
+        'providers_eur':{'aws':'8','azure':'8','gcp':'8'}}
+    valid_until = (now + timedelta(hours=8)).isoformat()
+    official_urls = source_quote.get('official_urls') or ['https://example.invalid/SYNTHETIC-NONAUTHORIZING']
+    price = {'path':entry['cost_inputs_path'],'sha256':binding['cost_sha256'],
+        'official_urls':official_urls,'checked_at':now.isoformat(),'valid_until':valid_until}
+    fx_data = {'checked_at':now.isoformat(),'valid_until':valid_until,
+        'official_urls':['https://example.invalid/SYNTHETIC-NONAUTHORIZING'],
+        'currency':'USD','budget_currency':'EUR','conservative_eur_per_unit':'1'}
+    fx_path = tmp_path/'SYNTHETIC-nonauthorizing-fx.json'
+    fx_path.write_text(json.dumps(fx_data,sort_keys=True))
+    fx = {**fx_data,'path':str(fx_path),'sha256':hashlib.sha256(fx_path.read_bytes()).hexdigest()}
+    external_data = {'checked_at':now.isoformat(),'valid_until':valid_until,
+        'official_urls':['https://example.invalid/SYNTHETIC-NONAUTHORIZING'],
+        'ledger_scope_id':closed['scope_id'],'currency':'EUR','gross_eur':'760',
+        'personal_cash_eur':'760','excludes_this_ledger':True}
+    external_path = tmp_path/'SYNTHETIC-nonauthorizing-external-liabilities.json'
+    external_path.write_text(json.dumps(external_data,sort_keys=True))
+    external = _checked_source_reference(external_path,external_data['official_urls'],
+        external_data['checked_at'],external_data['valid_until'])
+    assert set(external)=={'path','sha256','official_urls','checked_at','valid_until'}
+    decision_id = 'SYNTHETIC-CAL-DECISION-NOT-AUTHORITY'
+    card = {'schema_version':1,'kind':'explicit-human-paid-approval',
+        'evidence_id':decision_id,'approved_by':'Katya','approved_at':now.isoformat(),
+        'valid_from':now.isoformat(),'valid_until':valid_until,'currency':'EUR',
+        'ledger_scope_id':closed['scope_id'],'batch_id':'SYNTHETIC-CAL-RETAINED-931',
+        'stage_id':stage['stage_id'],'approved_run_count':3,'entries':[binding],
+        'caps':caps,'price':price,'fx':fx,'external_liabilities':external,
+        'cal_ceiling_amendment':o16,'cal_prior_budget_amendment':o9,
+        'continuation_total_ceiling_amendment':o32,
+        'other_gross_eur':'760','other_personal_cash_eur':'760','fx_card_fee_rate':'0',
+        'fixed_fees_eur':'0','funding_treatment':'full-personal-cash-no-offsets'}
+    approval = {'schema_version':1,'kind':'genuine-human-cal-s1-paid-approval',
+        'approved_by':'Katya','evidence_id':decision_id,'approved_at':now.isoformat(),
+        'valid_from':now.isoformat(),'valid_until':valid_until,'dispatch_performed':False,
+        'funding_applied':False,'ledger_mutated':False,'reserve_release_eur':'0',
+        'case_max_eur':'9.44',
+        'o16_ceiling_amendment_sha256':o16_hash,'o9_prior_budget_sha256':o9_hash,
+        'o32_total_ceiling_amendment_sha256':o32_hash,
+        'scope':{'batch_id':card['batch_id'],'stage_id':card['stage_id'],
+            'ledger_scope_id':closed['scope_id'],'entry':binding,'approved_run_count':3,
+            'provider_runs':3,'vms_per_provider':2,'one_parent':True,'one_attempt':True,
+            'workflow_profile':CALIBRATION_PROFILE,'mode':'calibration',
+            'config_id':'exp-001-calibration','lifetime_seconds':5100,
+            'execution_window_utc':window,'dispatch_window_utc':window,
+            'no_acceptance_day_week_or_failure_scope':True},'caps':caps,
+        'no_new_reserve_or_hold_reset':True}
+    approval_path = tmp_path/'SYNTHETIC-CAL-nonauthorizing-decision.json'
+    approval_path.write_text(json.dumps(approval,sort_keys=True))
+    card['cal_approval'] = {'path':str(approval_path),
+        'sha256':hashlib.sha256(approval_path.read_bytes()).hexdigest()}
+    card_path = tmp_path/'SYNTHETIC-CAL-nonauthorizing-card.json'
+    card_path.write_text(json.dumps(card,sort_keys=True))
+    settings['approvals']['paid_authorization'] = {'confirmed':True,'source':str(card_path),
+        'sha256':hashlib.sha256(card_path.read_bytes()).hexdigest()}
+
+    ledger_path = Path(stage['ledger_path'])
+    clock = Clock()
+    book = BudgetLedger(ledger_path, scope_id=closed['scope_id'], utc_now=lambda:now,
+        monotonic_now=clock.monotonic, controller_session_id=stage['controller_session_id'])
+    _copy_snapshot_to_initialized_temp_ledger(book, cost_input, closed_raw)
+    before = json.loads(ledger_path.read_text())
+    assert hashlib.sha256(ledger_path.read_bytes()).hexdigest() == hashlib.sha256(closed_raw).hexdigest()
+    review_payload = {'kind':'SYNTHETIC-TEMP-COST-SOURCE-RECONCILIATION-NOT-AUTHORITY',
+        'reviewed_payload_sha256':cost_input.payload_sha256,'scope_id':closed['scope_id']}
+    review_path = tmp_path/'SYNTHETIC-cost-source-review.json'
+    review_path.write_text(json.dumps(review_payload,sort_keys=True))
+    review = {'evidence_id':'SYNTHETIC-TEMP-ONLY','source_path':str(review_path),
+        'source_sha256':hashlib.sha256(review_path.read_bytes()).hexdigest(),
+        'reviewed_payload_sha256':cost_input.payload_sha256,'scope_id':closed['scope_id'],
+        'status':'reviewed'}
+    reconciled = book.reconcile_cost_source(cost_input,review)
+    assert reconciled['reservations'] == before['reservations']
+    assert reconciled['claims'] == before['claims'] and reconciled['events'] == before['events']
+    assert reconciled['source_history'][:len(before['source_history'])] == before['source_history']
+    expected_reconciled_funding = {bucket: str(Decimal(before['funding_remaining'].get(bucket, '0'))
+        + candidate_additions[bucket]) for bucket in funding_buckets
+        if bucket in before['funding_remaining'] or candidate_additions[bucket] > 0}
+    assert {bucket: Decimal(value) for bucket, value in reconciled['funding_remaining'].items()} == {
+        bucket: Decimal(value) for bucket, value in expected_reconciled_funding.items()}
+
+    from cloud_network_benchmark.campaign_inputs import _reserve_release_policy
+    _reserve_release_policy(settings,'calibration',draft=False,now=now)
+    _rt,_parent,_children,request_row,plan_row = load_entry(stage,entry,repository_root,
+        allow_missing_approval_evidence=True)
+    request_row = request_row.model_copy(update={
+        'incurred_cost_usd':Evidence[float](unavailable_reason='TEMP test uses retained F11 ledger'),
+        'active_reserved_usd':Evidence[float](unavailable_reason='TEMP test uses retained F11 ledger')})
+    fake_refs = dict(plan_row.prerequisites)
+    for key in ('f10_offline','quota_review','paid_acceptance','calibration_authorized'):
+        fake_refs[key] = {'evidence_id':'SYNTHETIC-NONAUTHORIZING','source_path':str(review_path),
+            'source_sha256':review['source_sha256']}
+    fake_refs['paid_authorization'] = {'source_path':str(card_path),
+        'source_sha256':hashlib.sha256(card_path.read_bytes()).hexdigest()}
+    plan_row = __import__('dataclasses').replace(plan_row,prerequisites=fake_refs)
+    financial = __import__('cloud_network_benchmark.financial_controls',fromlist=['validate_paid_financial_plan']).validate_paid_financial_plan(
+        plan_row,request_row,scope_id=closed['scope_id'],now=now)
+    modeled_total = Decimal(financial['gross_eur']) + Decimal(financial['external_gross_eur'])
+    assert Decimal('700') < modeled_total <= Decimal('1000')
+    fc = __import__('cloud_network_benchmark.financial_controls',fromlist=['provider_liability'])
+    with monkeypatch.context() as amount_probe:
+        amount_probe.setattr(fc, 'provider_liability', lambda *_args, **_kwargs: Decimal('3.15'))
+        with pytest.raises(FinancialError, match='financial_scope_ceiling_exceeded'):
+            fc.validate_paid_financial_plan(plan_row,request_row,scope_id=closed['scope_id'],now=now)
+    retained_state = book.inspect()
+    over = {**financial,'gross_eur':'1000','cash_eur':'1000',
+        'providers_eur':{'aws':'334','azure':'333','gcp':'333'}}
+    with pytest.raises(FinancialError):
+        check_shared_finances(retained_state,over,remaining_usd=0)
+    open_history = copy.deepcopy(retained_state)
+    open_history['cleanup_open'] = ['SYNTHETIC-OPEN-PREDECESSOR']
+    with pytest.raises(FinancialError,match='financial_outstanding_liability'):
+        check_shared_finances(open_history,financial,remaining_usd=0)
+
+    monkeypatch.setattr(BudgetLedger,'_validate_gate_evidence',staticmethod(lambda *_a,**_k:None))
+    monkeypatch.setattr('cloud_network_benchmark.admission._validate_paid_acceptance_evidence',lambda *_a,**_k:None)
+    # Freeze exactly the generated CAL stage through the existing bundle API.
+    # This avoids CampaignDriver.draft's intentional two-stage CLI contract,
+    # while retaining production stage preparation, source hashing and frozen
+    # activation. The synthetic dispatch callback never invokes a provider.
+    plan_path = tmp_path/'SYNTHETIC-CAL-plan.yaml'
+    plan_path.write_text(yaml.safe_dump({'stage':'calibration','settings':str(tmp_path/'SYNTHETIC-CAL-settings.yaml')}))
+    settings_path = tmp_path/'SYNTHETIC-CAL-settings.yaml'
+    settings_path.write_text(yaml.safe_dump(settings, sort_keys=True))
+    draft_path = Path(settings['state_root'])/'SYNTHETIC-CAL-draft.json'
+    frozen = create_draft_bundle(plan={'plans':[{'path':str(plan_path),'stage':'calibration',
+        'plan':{'stage':'calibration'}}], 'batch_id':card['batch_id']}, stages=[stage],
+        output_path=draft_path,
+        missing_prerequisites={stage['stage_id']:stage.get('pending_prerequisites',[])},
+        preparer=prepare_stage)
+    assert len(frozen['stages']) == 1
+    assert frozen['stages'][0]['stage'] == 'calibration'
+    assert len(set(frozen['stages'][0]['entries'][0]['run_ids'].values())) == 3
+    reserved = []
+    def synthetic_no_provider_dispatch(_stage):
+        decision = book.reserve(request_row,plan=plan_row)
+        assert decision.status=='reserved',decision
+        reserved.append(decision)
+        return {'supervisor':'SYNTHETIC-NO-PROVIDER'}
+    driver = CampaignDriver(settings_loader=lambda _path: settings,
+        dispatch=synthetic_no_provider_dispatch, clock=clock)
+    result = driver.activate_frozen_draft(draft_path, stage_id=stage['stage_id'],
+        settings_path=settings_path, root=repository_root, execute=True)
+    assert result['status'] == 'dispatched'
+    assert result['dispatch']['supervisor'] == 'SYNTHETIC-NO-PROVIDER'
+    assert len(reserved)==1
+    after = book.inspect()
+    assert len(after['reservations'])==len(before['reservations'])+1
+    assert len(after['claims'])==len(before['claims'])+1
+    assert len(after['events'])==len(before['events'])
+    assert {bucket: Decimal(value) for bucket, value in after['funding_remaining'].items()} == {
+        bucket: Decimal(value) for bucket, value in before['funding_remaining'].items()}
+    assert after['source_history'][:len(before['source_history'])]==before['source_history']
+    for reservation_id, prior in before['reservations'].items():
+        assert after['reservations'][reservation_id] == prior
+    assert hashlib.sha256(paths['CNB_CAL_CLOSED_LEDGER_PATH'].read_bytes()).hexdigest() == hashlib.sha256(closed_raw).hexdigest()
+    assert provider_calls == []
+
+
+def test_cal_s1_shared_protected_tail_with_synthetic_closed_snapshot(
+        repository_root, tmp_path, monkeypatch, request):
+    """Run the exact protected post-verification tail with explicit synthetic source seams."""
+    import cloud_network_benchmark.financial_controls as fc
+    from cloud_network_benchmark.admission import BudgetLedger, load_cost_inputs
+    from cloud_network_benchmark.campaign_inputs import _support_payloads
+
+    settings = operator_settings(tmp_path, repository_root, monkeypatch)
+    settings['ledger']['scope_id'] = 'SYNTHETIC-CLOSED-SCOPE'
+    settings['pricing']['source'] = str(tmp_path / 'SYNTHETIC-price-source.json')
+    price_path = Path(settings['pricing']['source'])
+    price_path.write_text(json.dumps({'official_urls':['https://example.invalid/SYNTHETIC']}))
+    settings['pricing']['id'] = 'SYNTHETIC-CAL-COST-INPUT'
+    settings['pricing']['funding'].update(primary='100', replacements='0', tax='20',
+        uncertainty='25')
+    settings['pricing']['checked_on'] = datetime.now(timezone.utc).date().isoformat()
+    o16_path, o9_path = tmp_path/'SYNTHETIC-O16.json', tmp_path/'SYNTHETIC-O9.json'
+    o16_path.write_text('{"synthetic_only":true}')
+    o9_path.write_text('{"synthetic_only":true}')
+    o16_hash = '7c2e23e5542316ab6e53e000595542af9912d3887d6ac340e11321e2a6c781c5'
+    o9_hash = '410ce512289aefcd8cb1bf54fa9453d76d726d191937596b9c44e294a5b4dd41'
+    monkeypatch.setattr(fc, 'validate_o16_ceiling_amendment_source', lambda *_a, **_k: None)
+    monkeypatch.setattr(fc, 'validate_o9_budget_amendment_source', lambda *_a, **_k: None)
+    o32_hash = 'cc62e400de063732df80ecd999aa71f89b4675c4350852b9e10b3b27fca99eaa'
+    import os
+    o32_path = Path(os.environ.get('CAL_TEST_O32_SOURCE', os.environ.get('CNB_CAL_O32_SOURCE', '')))
+    use_genuine_o32 = o32_path.is_file() and hashlib.sha256(o32_path.read_bytes()).hexdigest() == o32_hash
+    if not use_genuine_o32:
+        o32_path = tmp_path/'SYNTHETIC-O32.json'
+        o32_path.write_text('{"synthetic_only":true}')
+        monkeypatch.setattr(fc, 'validate_o32_total_ceiling_amendment_source', lambda *_a, **_k: None)
+    o32 = {'path':str(o32_path),'sha256':o32_hash}
+
+    baseline = load_cost_inputs(repository_root/'tests/fixtures/f11/cost-inputs.json')
+    source_book = BudgetLedger(tmp_path/'SYNTHETIC-closed-source.json',
+        scope_id=settings['ledger']['scope_id'], utc_now=lambda:datetime.now(timezone.utc),
+        monotonic_now=lambda:100.0, controller_session_id='SYNTHETIC-CLOSED-SNAPSHOT')
+    source_book.initialize(baseline)
+    closed_path = tmp_path/'SYNTHETIC-closed-ledger.json'
+    closed_path.write_bytes(source_book.path.read_bytes())
+    closed_raw = closed_path.read_bytes()
+    closed = json.loads(closed_raw)
+    assert closed['revision'] == 1 and not closed['reservations'] and not closed['claims']
+    assert not closed['cleanup_open'] and not closed['cleanup_blocked']
+
+    support_path = tmp_path/'SYNTHETIC-aws-support.json'
+    support_path.write_text(json.dumps(_support_payloads(settings)['aws'], indent=2, sort_keys=True)+'\n')
+    paths = {'CNB_CAL_PRICE_SOURCE':price_path, 'CNB_CAL_AWS_SUPPORT':support_path,
+        'CNB_CAL_CLOSED_LEDGER_PATH':closed_path, 'CNB_CAL_O16_SOURCE':o16_path,
+        'CNB_CAL_O9_SOURCE':o9_path,'CNB_CAL_O32_SOURCE':o32_path}
+    accepted = {'cost_input_id':settings['pricing']['id'],
+        'prices_checked_on':settings['pricing']['checked_on'], 'funding':dict(settings['pricing']['funding']),
+        'source_scope':[str(price_path)], 'source_sha256':hashlib.sha256(price_path.read_bytes()).hexdigest()}
+    selected_components = json.loads(json.dumps(settings['pricing']['components']['calibration']))
+    for provider_costs in selected_components.values():
+        for component in provider_costs.values():
+            component['amount_usd'] = str(__import__('decimal').Decimal(component['amount_usd']))
+    selection = {'selected_pricing':{
+        'components.calibration':selected_components,
+        'result_transfer.calibration':settings['pricing']['result_transfer']['calibration'],
+        'expiry':settings['pricing']['expiry']}}
+    _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, request,
+        paths=paths, closed_raw=closed_raw, closed=closed, accepted=accepted,
+        selection=selection, source_quote=json.loads(price_path.read_text()),
+        o16_hash=o16_hash, o9_hash=o9_hash,
+        o16={'path':fc._O16_CEILING_AMENDMENT_PATH,'sha256':o16_hash},
+        o9={'path':str(o9_path),'sha256':o9_hash}, o32=o32, o32_hash=o32_hash)
+
+
+def test_cal_s1_generated_frozen_preflight_with_closed931_and_real_o16_o9(
+        repository_root, tmp_path, monkeypatch, request):
+    """Opt-in protected TEMP qualification; all CAL decision evidence is synthetic."""
+    import os
+
+    mode = _cal_protected_input_mode(os.environ)
+    if mode is None:
+        pytest.skip('protected closed-ledger/source inputs not configured')
+    common_names = sorted(_CAL_COMMON_INPUTS)
+    route_names = sorted(_CAL_COPY_INPUTS if mode == 'copy' else _CAL_NATIVE_INPUTS)
+    names = (*common_names, *route_names, 'THESIS_ROOT')
+    configured = {name: os.environ.get(name) for name in names}
+    paths = {name: Path(value).resolve() for name, value in configured.items()}
+    assert all(path.is_file() for key, path in paths.items() if key != 'THESIS_ROOT')
+    assert (paths['THESIS_ROOT'] / 'advisor/docs/design_document.md').is_file()
+    assert (paths['THESIS_ROOT'] / 'DECISIONS.md').is_file()
+
+    def verified(name, sha256):
+        raw = paths[name].read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == sha256, name
+        return json.loads(raw)
+
+    if mode == 'copy':
+        manifest = verified('CNB_CAL_INPUT_MANIFEST',
+            '9569ec07dbc7ee699992a8674ab0e33c12bf4db6bc7d7d9d545586191eea6160')
+        assert manifest['CAL_launch_authority'] is False
+        assert manifest['active_ledger_or_card_copied'] is False
+        assert manifest['credentials_copied'] is False
+    closed_raw = paths['CNB_CAL_CLOSED_LEDGER_PATH'].read_bytes()
+    assert hashlib.sha256(closed_raw).hexdigest() == 'cfb022017544a414de8450b6a2a84a805c5d1a4def57b1ae9b51da839d24139d'
+    closed = json.loads(closed_raw)
+    assert (closed['revision'], closed['scope_id']) == (931, 'thesis-primary')
+    assert (len(closed['reservations']), len(closed['claims']), len(closed['events'])) == (143, 143, 352)
+    assert closed['cleanup_open'] == [] and closed['cleanup_blocked'] == []
+    accepted = verified('CNB_CAL_ACCEPTED_COST_INPUTS',
+        'c50b192c47cdf9d3b81f24129933efd4352ef7c66bf3bde8e988f43fa44eeba0')
+    if mode == 'copy':
+        selection = verified('CNB_CAL_PRICE_SELECTION',
+            'e9f79d38a91408e34a481a207c76f2c946057bce1ba147ad382e1650ede5f5b9')
+    else:
+        settings_raw = paths['CNB_CAL_NATIVE_SETTINGS_PATH'].read_bytes()
+        settings_sha256 = hashlib.sha256(settings_raw).hexdigest()
+        assert str(paths['CNB_CAL_NATIVE_SETTINGS_PATH']) == (
+            '/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/'
+            'fixed-batch-KoPvIO/protected-compact/overnight-acceptance-O25-20261128/'
+            'operator-settings-O25-PREAUTH-01.json')
+        assert settings_sha256 == 'a8bcbf21631d6d5e016efeda0bc81ed6368719a1b0a6d670436f453ec7e44b00'
+        selection = _cal_selection_from_original_settings(json.loads(settings_raw), settings_sha256,
+            'e9f79d38a91408e34a481a207c76f2c946057bce1ba147ad382e1650ede5f5b9')
+    aws_support = verified('CNB_CAL_AWS_SUPPORT',
+        '283e6f5b8d9380aeca47858b9a89fa3b5e3258bed9418c58d713b248b65187a7')
+    source_quote = json.loads(paths['CNB_CAL_PRICE_SOURCE'].read_text())
+    assert str(paths['CNB_CAL_PRICE_SOURCE']) == accepted['source_scope'][0]
+    assert hashlib.sha256(paths['CNB_CAL_PRICE_SOURCE'].read_bytes()).hexdigest() == accepted['source_sha256']
+    o16_hash = hashlib.sha256(paths['CNB_CAL_O16_SOURCE'].read_bytes()).hexdigest()
+    o9_hash = hashlib.sha256(paths['CNB_CAL_O9_SOURCE'].read_bytes()).hexdigest()
+    o32_hash = hashlib.sha256(paths['CNB_CAL_O32_SOURCE'].read_bytes()).hexdigest()
+    assert o16_hash == '7c2e23e5542316ab6e53e000595542af9912d3887d6ac340e11321e2a6c781c5'
+    assert o9_hash == '410ce512289aefcd8cb1bf54fa9453d76d726d191937596b9c44e294a5b4dd41'
+    assert o32_hash == 'cc62e400de063732df80ecd999aa71f89b4675c4350852b9e10b3b27fca99eaa'
+    o16 = {'path': str(paths['CNB_CAL_O16_SOURCE']), 'sha256': o16_hash}
+    o9 = {'path': str(paths['CNB_CAL_O9_SOURCE']), 'sha256': o9_hash}
+    o32 = {'path': str(paths['CNB_CAL_O32_SOURCE']), 'sha256': o32_hash}
+
+    _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, request,
+        paths=paths, closed_raw=closed_raw, closed=closed, accepted=accepted,
+        selection=selection, source_quote=source_quote, o16_hash=o16_hash, o9_hash=o9_hash,
+        o16=o16, o9=o9, o32=o32, o32_hash=o32_hash)

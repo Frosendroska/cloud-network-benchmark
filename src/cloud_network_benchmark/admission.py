@@ -757,8 +757,20 @@ def load_cost_inputs(path: Path) -> CostInputs:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid cost input JSON") from exc
     required = {"schema_version", "cost_input_id", "prices_checked_on", "source_scope", "source_sha256", "source_identity_kind", "currency", "funding"}
-    if not isinstance(data, dict) or set(data) - (required | {"acquired_on", "continuation_sha256", "normalization", "rows", "refresh_required_before_paid_execution", "live_quote", "provider_support", "provider_run_envelopes", "provider_run_envelope_templates", "workflow_profiles"}) or not required <= set(data):
+    if not isinstance(data, dict) or set(data) - (required | {"acquired_on", "continuation_sha256", "normalization", "rows", "refresh_required_before_paid_execution", "live_quote", "provider_support", "provider_run_envelopes", "provider_run_envelope_templates", "workflow_profiles", "calibration_financial_proposal"}) or not required <= set(data):
         raise ValueError("invalid cost input fields")
+    cal_proposal = data.get('calibration_financial_proposal')
+    if cal_proposal is not None:
+        if (not isinstance(cal_proposal, Mapping)
+                or set(cal_proposal) != {'kind','cal_ceiling_amendment','cal_prior_budget_amendment',
+                    'scope_id','batch_id','stage_id','reserve_release_eur'}
+                or cal_proposal.get('kind') != 'non-authorizing-cal-s1-cost-proposal'
+                or cal_proposal.get('reserve_release_eur') != '0'
+                or not all(isinstance(cal_proposal.get(key),str) and cal_proposal[key].strip()
+                    for key in ('scope_id','batch_id','stage_id'))
+                or not isinstance(cal_proposal.get('cal_ceiling_amendment'),Mapping)
+                or not isinstance(cal_proposal.get('cal_prior_budget_amendment'),Mapping)):
+            raise ValueError('invalid non-authorizing CAL-S1 cost proposal')
     if data["schema_version"] != 1 or data["currency"] != "USD":
         raise ValueError("unsupported cost input scope")
     if not isinstance(data["cost_input_id"],str) or not data["cost_input_id"].strip() or not isinstance(data["source_scope"],list) or not data["source_scope"] or any(not isinstance(item,str) or not item.strip() for item in data["source_scope"]):

@@ -334,6 +334,11 @@ class FinancialAuthorization(StrictModel):
     continuation_total_ceiling_amendment: Source | None = None
     # Separate standing allocation authority; absent or unpinned means fail closed.
     continuation_working_allocation_amendment: Source | None = None
+    # Standalone CAL approval uses the same signed financial card while
+    # remaining separate from the O-series acceptance continuation.
+    cal_approval: Source | None = None
+    cal_ceiling_amendment: Source | None = None
+    cal_prior_budget_amendment: Source | None = None
     # No defaults, credit/receipt offsets, or recommendation-derived permission.
     other_gross_eur: str
     other_personal_cash_eur: str
@@ -2225,6 +2230,89 @@ def _validate_o2_amendment(card: FinancialAuthorization, *, now: datetime,
     return ref
 
 
+def _validate_cal_approval(card: FinancialAuthorization, binding: Mapping[str, Any],
+                           *, now: datetime, end: datetime) -> None:
+    approval, ceiling_ref, prior_ref = (card.cal_approval, card.cal_ceiling_amendment,
+                                        card.cal_prior_budget_amendment)
+    if (approval is None or ceiling_ref is None or prior_ref is None
+            or card.continuation_total_ceiling_amendment is None
+            or card.continuation_authorization is not None
+            or prior_ref.sha256 != _O9_BUDGET_AMENDMENT_SHA256):
+        raise FinancialError('financial_amendment_invalid')
+    validate_o16_ceiling_amendment_source(ceiling_ref, prior_budget_amendment=prior_ref)
+    validate_o32_total_ceiling_amendment_source(
+        card.continuation_total_ceiling_amendment,
+        prior_budget_amendment=prior_ref, prior_ceiling_amendment=ceiling_ref)
+    runtime_ref = Source.model_validate(binding.get('runtime', {}).get('runtime_source', {}))
+    runtime = runtime_ref.json()
+    barrier = runtime.get('measurement_start_barrier', {})
+    execution_window = (runtime.get('execution_window_utc')
+        or (barrier.get('execution_window') if isinstance(barrier, Mapping) else None))
+    dispatch_window = (runtime.get('dispatch_window_utc')
+        or (barrier.get('dispatch_window_utc') if isinstance(barrier, Mapping) else None))
+    if not isinstance(execution_window, Mapping) or not isinstance(dispatch_window, Mapping):
+        raise FinancialError('financial_scope_mismatch')
+    try:
+        dispatch_start = stamp(datetime.fromisoformat(dispatch_window['not_before_utc'].replace('Z', '+00:00')))
+        dispatch_end = stamp(datetime.fromisoformat(dispatch_window['not_after_utc'].replace('Z', '+00:00')))
+        execution_start = stamp(datetime.fromisoformat(execution_window['not_before_utc'].replace('Z', '+00:00')))
+        execution_end = stamp(datetime.fromisoformat(execution_window['not_after_utc'].replace('Z', '+00:00')))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise FinancialError('financial_scope_mismatch') from None
+    # This record is a separate human decision. It must bind the full generated
+    # entry, finance source chain, caps and finite CAL window byte-for-byte.
+    payload = approval.json()
+    expected = {
+        'schema_version': 1, 'kind': 'genuine-human-cal-s1-paid-approval',
+        'approved_by': 'Katya', 'evidence_id': card.evidence_id,
+        'approved_at': stamp(card.approved_at).isoformat(),
+        'valid_from': stamp(card.valid_from).isoformat(),
+        'valid_until': stamp(card.valid_until).isoformat(),
+        'dispatch_performed': False, 'funding_applied': False, 'ledger_mutated': False,
+        'reserve_release_eur': '0',
+        'case_max_eur': '9.44',
+        'o16_ceiling_amendment_sha256': _O16_CEILING_AMENDMENT_SHA256,
+        'o9_prior_budget_sha256': _O9_BUDGET_AMENDMENT_SHA256,
+        'o32_total_ceiling_amendment_sha256': card.continuation_total_ceiling_amendment.sha256,
+        'scope': {'batch_id': card.batch_id, 'stage_id': card.stage_id,
+            'ledger_scope_id': card.ledger_scope_id, 'entry': dict(binding),
+            'approved_run_count': 3, 'provider_runs': 3, 'vms_per_provider': 2,
+            'one_parent': True, 'one_attempt': True,
+            'workflow_profile': 'all_cloud_calibration_v1', 'mode': 'calibration',
+            'config_id': 'exp-001-calibration', 'lifetime_seconds': 5100,
+            'execution_window_utc': dict(execution_window),
+            'dispatch_window_utc': dict(dispatch_window),
+            'no_acceptance_day_week_or_failure_scope': True},
+        'caps': card.caps.model_dump(mode='json'),
+        'no_new_reserve_or_hold_reset': True,
+    }
+    if payload != expected:
+        raise FinancialError('financial_amendment_invalid')
+    run_ids = binding.get('run_ids', {})
+    if (card.continuation_authorization is not None or len(card.entries) != 1
+            or card.approved_run_count != 3 or binding.get('mode') != 'calibration'
+            or binding.get('config_id') != 'exp-001-calibration'
+            or binding.get('workflow_profile') != 'all_cloud_calibration_v1'
+            or binding.get('lifetime_cap_seconds') != 5100
+            or set(run_ids) != {'aws', 'azure', 'gcp'}
+            or len(set(run_ids.values())) != 3
+            or card.batch_id == _O2_FIXED_FAMILY_BATCH_ID
+            or ceiling(card.caps.project_eur) > 1000
+            or ceiling(card.caps.working_eur) > 1000
+            or ceiling(card.caps.personal_cash_eur) > 1000
+            or ceiling(card.caps.run_eur) > Decimal('8')
+            or ceiling(card.caps.batch_eur) > Decimal('9.44')
+            or ceiling(card.caps.stage_eur) > Decimal('9.44')
+            or ceiling(card.caps.protected_eur) > 700
+            or set(card.caps.providers_eur) != {'aws', 'azure', 'gcp'}
+            or any(ceiling(value) > Decimal('8') for value in card.caps.providers_eur.values())
+            or dispatch_start > execution_start or dispatch_end > execution_end
+            or stamp(card.valid_from) > dispatch_start
+            or stamp(card.valid_until) < dispatch_end + timedelta(seconds=5100)
+            or stamp(card.valid_from) > stamp(now) or stamp(card.valid_until) < stamp(end)):
+        raise FinancialError('financial_scope_mismatch')
+
+
 def _validate_o2_batch_identity(prior_financials: list[Mapping[str, Any]],
                                 snapshot: Mapping[str, Any]) -> None:
     amendment = snapshot.get('financial_policy_amendment')
@@ -2250,6 +2338,27 @@ def _validate_o2_batch_identity(prior_financials: list[Mapping[str, Any]],
                 and isinstance(prior_stage, str) and prior_stage != snapshot.get('stage_id'))
             if not new_exact_card:
                 raise FinancialError('financial_amendment_batch_consumed')
+
+
+def _validate_cal_history(state: Mapping[str, Any], snapshot: Mapping[str, Any]) -> None:
+    """Keep CAL a single source-bound use of the same cumulative ledger."""
+    approval = snapshot.get('cal_approval')
+    authority_sha = snapshot.get('authority', {}).get('sha256')
+    if not isinstance(approval, Mapping) or not isinstance(authority_sha, str):
+        raise FinancialError('financial_amendment_invalid')
+    if state.get('cleanup_open') or state.get('cleanup_blocked') or state.get('budget_blocked'):
+        raise FinancialError('financial_outstanding_liability')
+    card = FinancialAuthorization.model_validate(Source.model_validate(snapshot['authority']).json())
+    candidate_runs = set(card.entries[0].get('run_ids', {}).values())
+    for record in state.get('reservations', {}).values():
+        financial = record.get('financial', {})
+        if financial.get('cal_approval') is not None:
+            # This route is exactly one CAL-S1 parent for the shared batch; a
+            # second card cannot turn the same opt-in into a repeated attempt.
+            raise FinancialError('financial_amendment_batch_consumed')
+        existing_runs = set(record.get('child_identities', {}).values())
+        if candidate_runs & existing_runs:
+            raise FinancialError('financial_scope_mismatch')
 
 
 def transfer_terms(envelope: Mapping[str, Any]) -> tuple[int, int]:
@@ -2324,6 +2433,9 @@ def financial_binding(plan: Any, request: Any) -> dict[str, Any]:
         'resources': {str(o.provider): {'provider_config': o.provider_config.model_dump(mode='json'),
             'vms': 2, 'disks': 2, 'public_addresses': 2} for o in campaign.observations},
         'scheduled_start': campaign.scheduled_start.isoformat() if campaign.scheduled_start else None}
+    if (str(request.mode) == 'calibration'
+            and isinstance(getattr(plan.costs, 'payload', {}).get('calibration_financial_proposal'), Mapping)):
+        result['workflow_profile'] = campaign.admission.workflow_profile
     return json.loads(json.dumps(result, default=_serialize))
 
 
@@ -2367,7 +2479,19 @@ def validate_authority(reference: Mapping[str, Any], *, binding: Mapping[str, An
     if not providers <= set(card.caps.providers_eur):
         raise FinancialError('financial_scope_mismatch')
     caps = card.caps
-    if card.financial_policy_amendment is not None:
+    is_cal = any((card.cal_approval, card.cal_ceiling_amendment,
+                  card.cal_prior_budget_amendment))
+    if is_cal:
+        if (card.financial_policy_amendment is not None
+                or card.continuation_authorization is not None
+                or card.continuation_exposure_amendment is not None
+                or card.continuation_resume_source is not None
+                or card.continuation_budget_amendment is not None
+                or card.continuation_timing_proposal is not None
+                or card.continuation_ceiling_amendment is not None):
+            raise FinancialError('financial_amendment_invalid')
+        _validate_cal_approval(card, binding, now=now, end=end)
+    elif card.financial_policy_amendment is not None:
         _validate_o2_amendment(card, now=now, end=end,
                                existing_authorization=existing_authorization)
     elif (card.continuation_authorization is not None
@@ -2430,6 +2554,8 @@ def validate_paid_financial_plan(plan: Any, request: Any, *, scope_id: str, now:
         by_provider = {p: str(provider_liability(e['components'], rate, amount(card.fixed_fees_eur)))
                        for p, e in plan.cost_envelopes.items()}
         gross = sum((amount(v) for v in by_provider.values()), Decimal(0))
+        if card.cal_approval is not None and gross > Decimal('9.44'):
+            raise FinancialError('financial_scope_ceiling_exceeded')
         if gross > ceiling(card.caps.run_eur):
             raise FinancialError('financial_run_ceiling_exceeded')
         if gross + liability(card.other_personal_cash_eur) > ceiling(card.caps.personal_cash_eur):
@@ -2467,6 +2593,10 @@ def validate_paid_financial_plan(plan: Any, request: Any, *, scope_id: str, now:
         if card.continuation_working_allocation_amendment is not None:
             snapshot['continuation_working_allocation_amendment'] = (
                 card.continuation_working_allocation_amendment.model_dump())
+        if card.cal_approval is not None:
+            snapshot['cal_approval'] = card.cal_approval.model_dump()
+            snapshot['cal_ceiling_amendment'] = card.cal_ceiling_amendment.model_dump()
+            snapshot['cal_prior_budget_amendment'] = card.cal_prior_budget_amendment.model_dump()
         if plan.execution_scope == 'paid_request':
             require_transfer_capability(plan.cost_envelopes)
         return snapshot
@@ -2559,6 +2689,47 @@ def _has_source_bound_o3_continuation(snapshot: Mapping[str, Any] | None, *, now
         return False
 
 
+def has_cal_financial_authority(snapshot: Mapping[str, Any] | None, *, now: datetime) -> bool:
+    """Validate the separate one-CAL card used by source-bound funding checks."""
+    if not isinstance(snapshot, Mapping):
+        return False
+    try:
+        source = Source.model_validate(snapshot['authority'])
+        card = FinancialAuthorization.model_validate(source.json())
+        binding = card.entries[0]
+        _validate_cal_approval(card, binding, now=now, end=now)
+        return (snapshot.get('cal_approval') == card.cal_approval.model_dump(mode='json')
+                and snapshot.get('cal_ceiling_amendment') == card.cal_ceiling_amendment.model_dump(mode='json')
+                and snapshot.get('cal_prior_budget_amendment') == card.cal_prior_budget_amendment.model_dump(mode='json')
+                and snapshot.get('continuation_total_ceiling_amendment') ==
+                    card.continuation_total_ceiling_amendment.model_dump(mode='json')
+                and snapshot.get('scope_id') == card.ledger_scope_id
+                and snapshot.get('batch_id') == card.batch_id
+                and snapshot.get('stage_id') == card.stage_id)
+    except (FinancialError, ValueError, TypeError, KeyError, IndexError):
+        return False
+
+
+def has_cal_cost_source(snapshot: Mapping[str, Any] | None, *, now: datetime) -> bool:
+    """Recognize only the non-authorizing CAL proposal source chain for DRAFTs."""
+    if not isinstance(snapshot, Mapping):
+        return False
+    try:
+        ceiling_ref = Source.model_validate(snapshot['cal_ceiling_amendment'])
+        prior_ref = Source.model_validate(snapshot['cal_prior_budget_amendment'])
+        total_ceiling_ref = Source.model_validate(snapshot['continuation_total_ceiling_amendment'])
+        if prior_ref.sha256 != _O9_BUDGET_AMENDMENT_SHA256:
+            return False
+        validate_o16_ceiling_amendment_source(ceiling_ref, prior_budget_amendment=prior_ref)
+        validate_o32_total_ceiling_amendment_source(total_ceiling_ref,
+            prior_budget_amendment=prior_ref, prior_ceiling_amendment=ceiling_ref)
+        return (snapshot.get('kind') == 'non-authorizing-cal-s1-cost-proposal'
+                and snapshot.get('reserve_release_eur') == '0'
+                and snapshot.get('scope_id') and snapshot.get('batch_id'))
+    except (FinancialError, ValueError, TypeError, KeyError):
+        return False
+
+
 def has_o3_continuation_cost_source(snapshot: Mapping[str, Any] | None, *, now: datetime) -> bool:
     """Validate source-bound, non-authorizing planning refs without granting paid admission."""
     if not isinstance(snapshot, Mapping):
@@ -2629,6 +2800,8 @@ def legacy_usd_budget_exceeded(commitment: Decimal, snapshot: Mapping[str, Any] 
     if has_explicit_eur_reserve_release(snapshot, now=now):
         return False
     if _has_source_bound_o3_continuation(snapshot, now=now):
+        return False
+    if has_cal_financial_authority(snapshot, now=now):
         return False
     return commitment > Decimal('250') or commitment + Decimal('50') > Decimal('300')
 
@@ -3696,6 +3869,8 @@ def check_shared_finances(state: dict, snapshot: dict, *, remaining_usd: Decimal
     exposures = derive_record_exposures_eur(state, scope_id=state['scope_id'], rate=amount(snapshot['rate']))
     all_prior = [r['financial'] for r in records]
     _validate_o2_batch_identity(all_prior, snapshot)
+    if snapshot.get('cal_approval') is not None:
+        _validate_cal_history(state, snapshot)
     if snapshot.get('continuation_authorization') is not None:
         _validate_o3_continuation_history(state, snapshot)
     caps = Caps.model_validate(snapshot['caps'])
@@ -3749,6 +3924,22 @@ def validate_stored_commitment(record: dict, *, scope_id: str) -> None:
             return
     f = record['financial']
     Source.model_validate(f['authority'])
+    cal_values = (f.get('cal_approval'), f.get('cal_ceiling_amendment'),
+                  f.get('cal_prior_budget_amendment'))
+    if any(value is not None for value in cal_values):
+        if any(value is None for value in cal_values):
+            raise FinancialError('financial_ledger_invalid')
+        try:
+            approval = Source.model_validate(f['cal_approval'])
+            ceiling_ref = Source.model_validate(f['cal_ceiling_amendment'])
+            prior_ref = Source.model_validate(f['cal_prior_budget_amendment'])
+            if (approval.sha256 != f.get('cal_approval', {}).get('sha256')
+                    or ceiling_ref.sha256 != _O16_CEILING_AMENDMENT_SHA256
+                    or prior_ref.sha256 != _O9_BUDGET_AMENDMENT_SHA256
+                    or f.get('continuation_authorization') is not None):
+                raise FinancialError('financial_ledger_invalid')
+        except (ValueError, TypeError, KeyError):
+            raise FinancialError('financial_ledger_invalid') from None
     if f.get('continuation_authorization') is not None:
         Source.model_validate(f['continuation_authorization'])
         amendment = f.get('financial_policy_amendment')
@@ -3808,15 +3999,20 @@ def validate_stored_commitment(record: dict, *, scope_id: str) -> None:
         try:
             stored_card = FinancialAuthorization.model_validate(
                 Source.model_validate(f['authority'])._json_for_validation())
-            if (stored_card.continuation_total_ceiling_amendment
-                    != Source.model_validate(total_ceiling_amendment)
-                    or stored_card.continuation_budget_amendment is None
-                    or stored_card.continuation_ceiling_amendment is None):
+            total_ceiling_ref = Source.model_validate(total_ceiling_amendment)
+            if stored_card.continuation_total_ceiling_amendment != total_ceiling_ref:
+                raise FinancialError('financial_ledger_invalid')
+            if stored_card.cal_approval is not None:
+                prior_budget_ref = stored_card.cal_prior_budget_amendment
+                prior_ceiling_ref = stored_card.cal_ceiling_amendment
+            else:
+                prior_budget_ref = stored_card.continuation_budget_amendment
+                prior_ceiling_ref = stored_card.continuation_ceiling_amendment
+            if prior_budget_ref is None or prior_ceiling_ref is None:
                 raise FinancialError('financial_ledger_invalid')
             validate_o32_total_ceiling_amendment_source(
-                stored_card.continuation_total_ceiling_amendment,
-                prior_budget_amendment=stored_card.continuation_budget_amendment,
-                prior_ceiling_amendment=stored_card.continuation_ceiling_amendment)
+                total_ceiling_ref, prior_budget_amendment=prior_budget_ref,
+                prior_ceiling_amendment=prior_ceiling_ref)
         except (FinancialError, ValueError, TypeError, KeyError):
             raise FinancialError('financial_ledger_invalid') from None
     if (f.get('continuation_total_ceiling_amendment') is not None

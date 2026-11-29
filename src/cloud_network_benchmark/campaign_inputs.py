@@ -620,6 +620,80 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
     ceiling_amendment_ref = pricing.get("continuation_ceiling_amendment")
     total_ceiling_amendment_ref = pricing.get("continuation_total_ceiling_amendment")
     working_allocation_amendment_ref = pricing.get("continuation_working_allocation_amendment")
+    cal_total_ceiling_ref = pricing.get("cal_total_ceiling_amendment")
+    cal_ceiling_ref = pricing.get("cal_ceiling_amendment")
+    cal_prior_ref = pricing.get("cal_prior_budget_amendment")
+    cal_scope = pricing.get("cal_s1_scope")
+    if any(value is not None for value in
+            (cal_ceiling_ref, cal_prior_ref, cal_total_ceiling_ref, cal_scope)):
+        if (stage != "calibration" or request is not None or cal_ceiling_ref is None
+                or cal_prior_ref is None or not isinstance(cal_scope, dict)
+                or cal_total_ceiling_ref is None
+                or set(cal_scope) != {"batch_id", "scope_id"}
+                or any(not isinstance(cal_scope.get(key), str) or not cal_scope[key].strip()
+                       for key in ("batch_id", "scope_id"))
+                or cal_scope["scope_id"] != settings.get("ledger", {}).get("scope_id")):
+            raise ValueError("CAL-S1 financing requires its exact one-stage shared-scope proposal and no reserve-release request")
+        if (continuation_ref is not None or guard_correction_ref is not None
+                or exposure_amendment_ref is not None or resume_source_ref is not None
+                or budget_amendment_ref is not None or timing_proposal_ref is not None
+                or ceiling_amendment_ref is not None):
+            raise ValueError("CAL-S1 authority cannot be combined with O-series acceptance continuation authority")
+        from .financial_controls import (FinancialAuthorization, Source, stamp,
+            validate_o9_budget_amendment_source, validate_o16_ceiling_amendment_source,
+            validate_o32_total_ceiling_amendment_source, _validate_cal_approval)
+        try:
+            cal_ceiling = Source.model_validate(cal_ceiling_ref)
+            cal_prior = Source.model_validate(cal_prior_ref)
+            cal_total_ceiling = Source.model_validate(cal_total_ceiling_ref)
+            if cal_prior.sha256 != "410ce512289aefcd8cb1bf54fa9453d76d726d191937596b9c44e294a5b4dd41":
+                raise ValueError("CAL-S1 proposal must cite the exact O9 lineage for O16")
+            validate_o9_budget_amendment_source(cal_prior)
+            validate_o16_ceiling_amendment_source(cal_ceiling, prior_budget_amendment=cal_prior)
+            validate_o32_total_ceiling_amendment_source(cal_total_ceiling,
+                prior_budget_amendment=cal_prior, prior_ceiling_amendment=cal_ceiling)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("CAL-S1 proposal has a missing, changed or invalid O16/O9 ceiling source") from exc
+        proposal = {"kind": "non-authorizing-cal-s1-cost-proposal",
+            "cal_ceiling_amendment": cal_ceiling.model_dump(),
+            "cal_prior_budget_amendment": cal_prior.model_dump(),
+            "continuation_total_ceiling_amendment": cal_total_ceiling.model_dump(),
+            "scope_id": cal_scope["scope_id"], "batch_id": cal_scope["batch_id"],
+            "stage_id": settings.get("_cal_frozen_stage_id"), "reserve_release_eur": "0"}
+        if draft:
+            return None, proposal
+        declaration = settings.get("approvals", {}).get("paid_authorization", {})
+        if declaration.get("confirmed") is not True:
+            raise ValueError("frozen CAL-S1 activation requires its separate exact paid_authorization")
+        card_path = _path(declaration.get("source"), "approvals.paid_authorization.source", file=True)
+        expected_hash = declaration.get("sha256")
+        if (not isinstance(expected_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_hash)
+                or _sha(card_path) != expected_hash):
+            raise ValueError("CAL-S1 paid_authorization requires its exact declared source SHA-256")
+        source = Source(path=str(card_path), sha256=expected_hash)
+        try:
+            card = FinancialAuthorization.model_validate(source.json())
+            current = stamp(now)
+            if (card.cal_ceiling_amendment != cal_ceiling
+                    or card.cal_prior_budget_amendment != cal_prior
+                    or card.continuation_total_ceiling_amendment != cal_total_ceiling
+                    or card.ledger_scope_id != cal_scope["scope_id"]
+                    or card.batch_id != cal_scope["batch_id"]
+                    or (settings.get("_cal_frozen_stage_id") is not None
+                        and card.stage_id != settings.get("_cal_frozen_stage_id"))
+                    or stamp(card.approved_at) > current
+                    or not stamp(card.valid_from) <= current < stamp(card.valid_until)):
+                raise ValueError("CAL-S1 card identity, source chain or approval window differs from its proposal")
+            _validate_cal_approval(card, card.entries[0], now=current, end=current)
+        except (TypeError, ValueError, IndexError) as exc:
+            raise ValueError(f"CAL-S1 paid_authorization is missing, changed, stale or out of scope: {exc}") from exc
+        paid = {"authority": source.model_dump(), "cal_approval": card.cal_approval.model_dump(),
+            "cal_ceiling_amendment": cal_ceiling.model_dump(),
+            "cal_prior_budget_amendment": cal_prior.model_dump(),
+            "continuation_total_ceiling_amendment": cal_total_ceiling.model_dump(),
+            "caps": card.caps.model_dump(), "batch_id": card.batch_id,
+            "stage_id": card.stage_id, "scope_id": card.ledger_scope_id}
+        return None, paid
     if request is None:
         if (continuation_ref is None and guard_correction_ref is None
                 and exposure_amendment_ref is None and budget_amendment_ref is None
@@ -885,9 +959,13 @@ def _validate_funding_budget(amounts: dict[str, Decimal], pending_release: dict[
                              now: datetime) -> None:
     commitment = sum((amounts.get(k, Decimal(0)) for k in
         ("primary", "replacements", "tax", "uncertainty", "optional")), Decimal(0))
-    if (amounts.get("total_limit", Decimal(300)) != 300
+    from .financial_controls import has_cal_cost_source, has_cal_financial_authority
+    cal_draft = draft and has_cal_cost_source(release_snapshot, now=now)
+    cal_paid = not draft and has_cal_financial_authority(release_snapshot, now=now)
+    cal_path = cal_draft or cal_paid
+    if (not cal_path and (amounts.get("total_limit", Decimal(300)) != 300
             or amounts.get("protected_buffer", Decimal(50)) != 50
-            or amounts.get("working_limit", Decimal(250)) != 250):
+            or amounts.get("working_limit", Decimal(250)) != 250)):
         raise ValueError("pricing.funding must preserve the $300 cap, $250 working limit and $50 protected buffer")
     if commitment > amounts.get("total_limit", Decimal(300)):
         from .financial_controls import (has_o3_continuation_cost_source,
@@ -896,7 +974,7 @@ def _validate_funding_budget(amounts: dict[str, Decimal], pending_release: dict[
             pass  # A DRAFT is non-authorizing; typed O3 and EUR ledger checks follow.
         elif not draft and _has_source_bound_o3_continuation(release_snapshot, now=now):
             pass  # The exact card is checked again against retained exposure at admission.
-        else:
+        elif not cal_path:
             raise ValueError("pricing.funding commitment exceeds the unchanged $300 USD limit without source-bound O3 continuation")
     if commitment > Decimal("250"):
         if pending_release is None:
@@ -904,9 +982,11 @@ def _validate_funding_budget(amounts: dict[str, Decimal], pending_release: dict[
                 legacy_usd_budget_exceeded)
             if draft and has_o3_continuation_cost_source(release_snapshot, now=now):
                 pass
+            elif cal_draft:
+                pass  # Draft-only CAL proposal; exact card and shared EUR ledger gate activation.
             elif draft:
                 raise ValueError("pricing.funding exceeds the $250 USD working limit without an explicit EUR 14 reserve-release request")
-            elif release_snapshot is None or legacy_usd_budget_exceeded(commitment, release_snapshot, now=now):
+            elif not cal_paid and (release_snapshot is None or legacy_usd_budget_exceeded(commitment, release_snapshot, now=now)):
                 raise ValueError("pricing.funding exceeds the $250 USD working limit without a current source-bound continuation")
         if not draft:
             from .financial_controls import legacy_usd_budget_exceeded
@@ -1033,6 +1113,15 @@ def _cost_payload(settings, root, *, stage: str | None = None, draft: bool = Fal
         # This declaration records a proposal only. FinancialAuthorization is
         # re-read and validated before any non-draft activation or reservation.
         result["normalization"] = {"reserve_release": pending_release}
+    if isinstance(pricing.get("cal_s1_scope"), dict):
+        result["calibration_financial_proposal"] = {
+            "kind": "non-authorizing-cal-s1-cost-proposal",
+            "cal_ceiling_amendment": pricing.get("cal_ceiling_amendment"),
+            "cal_prior_budget_amendment": pricing.get("cal_prior_budget_amendment"),
+            "scope_id": pricing["cal_s1_scope"].get("scope_id"),
+            "batch_id": pricing["cal_s1_scope"].get("batch_id"),
+            "stage_id": settings.get("_cal_frozen_stage_id"),
+            "reserve_release_eur": "0"}
     if workflow_profiles:
         result["workflow_profiles"] = profile_bindings
         result["refresh_required_before_paid_execution"] = False
@@ -1295,7 +1384,13 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
     stage_private = private
     result = Path(results_root) / stage_id
     result.mkdir(parents=True)
-    cost_path = Path(state_root) / "cost-inputs.json"
+    if stage == "calibration":
+        settings["_cal_frozen_stage_id"] = stage_id
+    # A CAL-only finance binding has distinct reviewed scope and must not
+    # replace a retained acceptance/WEEK cost snapshot in the shared state root.
+    cost_path = (stage_private / "cost-inputs.json" if stage == "calibration"
+        and isinstance(settings.get("pricing", {}).get("cal_s1_scope"), dict)
+        else Path(state_root) / "cost-inputs.json")
     cost_payload = _cost_payload(settings, root, stage=stage, draft=draft)
     serialized = json.dumps(cost_payload, indent=2, sort_keys=True) + "\n"
     if cost_path.exists() and cost_path.read_text() != serialized:
@@ -1717,6 +1812,8 @@ def activate_prepared_stage(prepared: dict, settings: dict, root: Path, *, prefl
     if _sha(cost_path) != prepared.get("cost_input_sha256"):
         raise ValueError("prepared cost input changed")
     aliases = {entry["config_alias"]: entry["source_config_path"] for entry in entries}
+    if stage == "calibration":
+        settings["_cal_frozen_stage_id"] = stage_id
     errors = validate_stage_inputs({"stage": stage, "configs": aliases}, settings, Path(root),
         local_preparation=True, draft=False)
     if errors:
