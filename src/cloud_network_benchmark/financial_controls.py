@@ -238,6 +238,8 @@ class FinancialAuthorization(StrictModel):
     # Exact O32 source raises only total/cumulative cash and bounds this
     # authorization's next identical pair funding. It does not change O16.
     continuation_total_ceiling_amendment: Source | None = None
+    # Separate standing allocation authority; absent or unpinned means fail closed.
+    continuation_working_allocation_amendment: Source | None = None
     # No defaults, credit/receipt offsets, or recommendation-derived permission.
     other_gross_eur: str
     other_personal_cash_eur: str
@@ -277,6 +279,16 @@ _O32_NEXT_PAIR_FUNDING_USD = {
     'primary': Decimal('11.6266'), 'uncertainty': Decimal('3.4790'),
     'tax': Decimal('0'), 'replacements': Decimal('0'), 'total': Decimal('15.1056'),
 }
+_CONTINUATION_WORKING_ALLOCATION_SHA256: str | None = None
+_CONTINUATION_WORKING_ALLOCATION_LEDGER = {
+    'revision': 1016,
+    'sha256': '278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849',
+}
+_CONTINUATION_WORKING_ALLOCATION_USD = {
+    'primary': Decimal('11.6284'), 'uncertainty': Decimal('3.4885'),
+    'tax': Decimal('0'), 'replacements': Decimal('0'), 'optional': Decimal('0'),
+    'total': Decimal('15.1169'),
+}
 
 
 def validate_o32_incremental_funding(increments: Mapping[str, Decimal | str]) -> None:
@@ -291,13 +303,65 @@ def validate_o32_incremental_funding(increments: Mapping[str, Decimal | str]) ->
         raise FinancialError('financial_funding_limit_exceeded')
 
 
+def validate_continuation_working_allocation_source(
+        ref: Source, *, total_ceiling_amendment: Source,
+        prior_budget_amendment: Source, prior_ceiling_amendment: Source) -> Source:
+    """Validate a separate standing Source without replaying O32's consumed top-up."""
+    if (_CONTINUATION_WORKING_ALLOCATION_SHA256 is None
+            or not isinstance(ref, Source)
+            or ref.sha256 != _CONTINUATION_WORKING_ALLOCATION_SHA256):
+        raise FinancialError('financial_amendment_invalid')
+    validate_o32_total_ceiling_amendment_source(
+        total_ceiling_amendment, prior_budget_amendment=prior_budget_amendment,
+        prior_ceiling_amendment=prior_ceiling_amendment)
+    payload = ref.json()
+    expected_funding = {
+        'primary': '11.6284', 'uncertainty': '3.4885', 'tax': '0',
+        'replacements': '0', 'optional': '0', 'total': '15.1169'}
+    source_message = payload.get('source_message', {})
+    if (payload.get('schema_version') != 1
+            or payload.get('kind') != 'genuine-human-standing-S1-S3-working-allocation'
+            or payload.get('whole_thesis_and_cumulative_cash_ceiling_eur') != '1000'
+            or payload.get('pair_working_funding_max_usd') != expected_funding
+            or payload.get('parent_cap_eur') != '8'
+            or payload.get('stage_cap_eur') != '16'
+            or payload.get('new_reserve_release_eur') != '0'
+            or payload.get('predecessor_terminal_and_cleanup_closed_required') is not True
+            or payload.get('stop_after_first_verified_pair') is not True
+            or payload.get('normal_all_cloud_S1_S3_only') is not True
+            or payload.get('DAY_or_WEEK_or_pilot_authority') is not False
+            or payload.get('dispatch_by_this_record') is not False
+            or payload.get('ledger_or_funding_mutation_by_this_record') is not False
+            or payload.get('current_closed_ledger') != _CONTINUATION_WORKING_ALLOCATION_LEDGER
+            or not isinstance(source_message, Mapping)
+            or source_message.get('role') != 'user'
+            or not isinstance(source_message.get('raw_line_sha256'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}', source_message['raw_line_sha256'])):
+        raise FinancialError('financial_amendment_invalid')
+    return ref
+
+
+def validate_continuation_working_allocation_funding(
+        increments: Mapping[str, Decimal | str]) -> None:
+    """Enforce the separate source's exact per-pair positive funding maxima."""
+    values = {bucket: amount(increments.get(bucket, 0))
+        for bucket in ('primary', 'uncertainty', 'tax', 'replacements', 'optional')}
+    if (any(values[bucket] > _CONTINUATION_WORKING_ALLOCATION_USD[bucket]
+            for bucket in values)
+            or sum(values.values(), Decimal('0'))
+                > _CONTINUATION_WORKING_ALLOCATION_USD['total']):
+        raise FinancialError('financial_funding_limit_exceeded')
+
+
 def validate_o32_financial_snapshot_binding(financial: Mapping[str, Any],
                                             card: FinancialAuthorization) -> None:
     """Keep each durable parent row exactly bound to its immutable O32 card."""
     source = card.continuation_total_ceiling_amendment
     stored = financial.get('continuation_total_ceiling_amendment')
     if source is None:
-        if stored is not None:
+        if (stored is not None
+                or card.continuation_working_allocation_amendment is not None
+                or financial.get('continuation_working_allocation_amendment') is not None):
             raise FinancialError('financial_continuation_history_invalid')
         return
     if (stored != source.model_dump(mode='json')
@@ -307,6 +371,20 @@ def validate_o32_financial_snapshot_binding(financial: Mapping[str, Any],
     validate_o32_total_ceiling_amendment_source(source,
         prior_budget_amendment=card.continuation_budget_amendment,
         prior_ceiling_amendment=card.continuation_ceiling_amendment)
+    allocation = card.continuation_working_allocation_amendment
+    stored_allocation = financial.get('continuation_working_allocation_amendment')
+    if allocation is None:
+        if stored_allocation is not None:
+            raise FinancialError('financial_continuation_history_invalid')
+    elif (stored_allocation != allocation.model_dump(mode='json')
+            or card.continuation_budget_amendment is None
+            or card.continuation_ceiling_amendment is None):
+        raise FinancialError('financial_continuation_history_invalid')
+    else:
+        validate_continuation_working_allocation_source(allocation,
+            total_ceiling_amendment=source,
+            prior_budget_amendment=card.continuation_budget_amendment,
+            prior_ceiling_amendment=card.continuation_ceiling_amendment)
 _O3_LEGACY_USD_GUARD_CORRECTION_SHA256 = '1d273f0a82aafa5f9aa92a5dd8a021d4a5582fb3963a2b76acadff4e8d9e9228'
 _O3_LEGACY_USD_GUARD_CARD_SHA256 = '7eee878de229e750c1ef239882be72cb6696794bd9dd868580e7590c49b113f2'
 _O3_LEGACY_USD_GUARD_LIMITS = {
@@ -1242,7 +1320,8 @@ def _validate_o2_amendment(card: FinancialAuthorization, *, now: datetime,
             or card.continuation_budget_amendment is not None
             or card.continuation_timing_proposal is not None
             or card.continuation_ceiling_amendment is not None
-            or card.continuation_total_ceiling_amendment is not None):
+            or card.continuation_total_ceiling_amendment is not None
+            or card.continuation_working_allocation_amendment is not None):
         raise FinancialError('financial_amendment_invalid')
     o9_fields = (card.continuation_resume_source, card.continuation_budget_amendment,
                  card.continuation_timing_proposal)
@@ -1282,11 +1361,20 @@ def _validate_o2_amendment(card: FinancialAuthorization, *, now: datetime,
         raise FinancialError('financial_authorization_expired')
     o16_enabled = card.continuation_ceiling_amendment is not None
     o32_enabled = card.continuation_total_ceiling_amendment is not None
+    working_allocation_enabled = card.continuation_working_allocation_amendment is not None
     if o32_enabled:
         if not o16_enabled or card.continuation_budget_amendment is None:
             raise FinancialError('financial_amendment_invalid')
         validate_o32_total_ceiling_amendment_source(
             card.continuation_total_ceiling_amendment,
+            prior_budget_amendment=card.continuation_budget_amendment,
+            prior_ceiling_amendment=card.continuation_ceiling_amendment)
+    if working_allocation_enabled:
+        if not o32_enabled or not o16_enabled or card.continuation_budget_amendment is None:
+            raise FinancialError('financial_amendment_invalid')
+        validate_continuation_working_allocation_source(
+            card.continuation_working_allocation_amendment,
+            total_ceiling_amendment=card.continuation_total_ceiling_amendment,
             prior_budget_amendment=card.continuation_budget_amendment,
             prior_ceiling_amendment=card.continuation_ceiling_amendment)
     project_limit = (Decimal('1000') if o32_enabled else
@@ -1480,7 +1568,8 @@ def validate_authority(reference: Mapping[str, Any], *, binding: Mapping[str, An
             or card.continuation_budget_amendment is not None
             or card.continuation_timing_proposal is not None
             or card.continuation_ceiling_amendment is not None
-            or card.continuation_total_ceiling_amendment is not None):
+            or card.continuation_total_ceiling_amendment is not None
+            or card.continuation_working_allocation_amendment is not None):
         raise FinancialError('financial_amendment_invalid')
     elif ceiling(caps.project_eur) > 300:
         raise FinancialError('financial_ceiling_exceeded')
@@ -1567,6 +1656,9 @@ def validate_paid_financial_plan(plan: Any, request: Any, *, scope_id: str, now:
         if card.continuation_total_ceiling_amendment is not None:
             snapshot['continuation_total_ceiling_amendment'] = (
                 card.continuation_total_ceiling_amendment.model_dump())
+        if card.continuation_working_allocation_amendment is not None:
+            snapshot['continuation_working_allocation_amendment'] = (
+                card.continuation_working_allocation_amendment.model_dump())
         if plan.execution_scope == 'paid_request':
             require_transfer_capability(plan.cost_envelopes)
         return snapshot
@@ -1627,6 +1719,9 @@ def _has_source_bound_o3_continuation(snapshot: Mapping[str, Any] | None, *, now
             if snapshot.get('continuation_ceiling_amendment') is not None else None)
         total_ceiling_amendment = (Source.model_validate(snapshot['continuation_total_ceiling_amendment'])
             if snapshot.get('continuation_total_ceiling_amendment') is not None else None)
+        working_allocation_amendment = (Source.model_validate(
+            snapshot['continuation_working_allocation_amendment'])
+            if snapshot.get('continuation_working_allocation_amendment') is not None else None)
         caps = Caps.model_validate(snapshot['caps'])
         if (card.continuation_authorization != continuation
                 or card.financial_policy_amendment != amendment
@@ -1638,11 +1733,18 @@ def _has_source_bound_o3_continuation(snapshot: Mapping[str, Any] | None, *, now
                 or resume_source != card.continuation_resume_source
                 or ceiling_amendment != card.continuation_ceiling_amendment
                 or total_ceiling_amendment != card.continuation_total_ceiling_amendment
+                or working_allocation_amendment != card.continuation_working_allocation_amendment
                 or caps != card.caps
                 or snapshot.get('batch_id') != card.batch_id
                 or snapshot.get('stage_id') != card.stage_id
                 or snapshot.get('scope_id') != card.ledger_scope_id):
             return False
+        if working_allocation_amendment is not None:
+            validate_continuation_working_allocation_source(
+                working_allocation_amendment,
+                total_ceiling_amendment=card.continuation_total_ceiling_amendment,
+                prior_budget_amendment=card.continuation_budget_amendment,
+                prior_ceiling_amendment=card.continuation_ceiling_amendment)
         _validate_o2_amendment(card, now=now, end=now, existing_authorization=True)
         return True
     except (FinancialError, ValueError, TypeError, KeyError):
@@ -1666,6 +1768,11 @@ def has_o3_continuation_cost_source(snapshot: Mapping[str, Any] | None, *, now: 
             if snapshot.get('continuation_resume_source') is not None else None)
         ceiling_amendment = (Source.model_validate(snapshot['continuation_ceiling_amendment'])
             if snapshot.get('continuation_ceiling_amendment') is not None else None)
+        total_ceiling_amendment = (Source.model_validate(snapshot['continuation_total_ceiling_amendment'])
+            if snapshot.get('continuation_total_ceiling_amendment') is not None else None)
+        working_allocation_amendment = (Source.model_validate(
+            snapshot['continuation_working_allocation_amendment'])
+            if snapshot.get('continuation_working_allocation_amendment') is not None else None)
         price_source = None
         if timing_proposal is not None:
             timing_payload = timing_proposal.json()
@@ -1687,6 +1794,14 @@ def has_o3_continuation_cost_source(snapshot: Mapping[str, Any] | None, *, now: 
                 return False
             validate_o16_ceiling_amendment_source(ceiling_amendment,
                 prior_budget_amendment=budget_amendment)
+        if working_allocation_amendment is not None:
+            if (total_ceiling_amendment is None or budget_amendment is None
+                    or ceiling_amendment is None):
+                return False
+            validate_continuation_working_allocation_source(working_allocation_amendment,
+                total_ceiling_amendment=total_ceiling_amendment,
+                prior_budget_amendment=budget_amendment,
+                prior_ceiling_amendment=ceiling_amendment)
         validate_o3_legacy_usd_guard_source(correction)
         if exposure_amendment is not None:
             validate_o4_retry_cap_removal_source(exposure_amendment)
@@ -1744,6 +1859,7 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
     candidate_budget_source = snapshot.get('continuation_budget_amendment')
     candidate_ceiling_source = snapshot.get('continuation_ceiling_amendment')
     candidate_total_ceiling_source = snapshot.get('continuation_total_ceiling_amendment')
+    candidate_working_allocation_source = snapshot.get('continuation_working_allocation_amendment')
     candidate_timing_source = snapshot.get('continuation_timing_proposal')
     candidate_resume_source = snapshot.get('continuation_resume_source')
     if (not isinstance(candidate_authority, str) or not isinstance(candidate_stage, str)
@@ -1788,6 +1904,30 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
             validate_o16_ceiling_amendment_source(Source.model_validate(candidate_ceiling_source),
                 prior_budget_amendment=Source.model_validate(candidate_budget_source))
         except (FinancialError, TypeError, ValueError):
+            raise FinancialError('financial_continuation_history_invalid') from None
+    if candidate_working_allocation_source is not None:
+        try:
+            candidate_card = FinancialAuthorization.model_validate(
+                Source.model_validate(snapshot['authority']).json())
+            working_ref = Source.model_validate(candidate_working_allocation_source)
+            total_ref = Source.model_validate(candidate_total_ceiling_source)
+            budget_ref = Source.model_validate(candidate_budget_source)
+            ceiling_ref = Source.model_validate(candidate_ceiling_source)
+            if candidate_card.continuation_working_allocation_amendment != working_ref:
+                raise FinancialError('financial_continuation_history_invalid')
+            validate_continuation_working_allocation_source(working_ref,
+                total_ceiling_amendment=total_ref,
+                prior_budget_amendment=budget_ref,
+                prior_ceiling_amendment=ceiling_ref)
+        except (FinancialError, TypeError, ValueError, KeyError):
+            raise FinancialError('financial_continuation_history_invalid') from None
+    elif candidate_total_ceiling_source is not None:
+        try:
+            candidate_card = FinancialAuthorization.model_validate(
+                Source.model_validate(snapshot['authority']).json())
+            if candidate_card.continuation_working_allocation_amendment is not None:
+                raise FinancialError('financial_continuation_history_invalid')
+        except (FinancialError, TypeError, ValueError, KeyError):
             raise FinancialError('financial_continuation_history_invalid') from None
 
     family: list[tuple[str, Mapping[str, Any]]] = []
@@ -1862,6 +2002,7 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
         card_budget_source = card.continuation_budget_amendment
         card_ceiling_source = card.continuation_ceiling_amendment
         card_total_ceiling_source = card.continuation_total_ceiling_amendment
+        card_working_allocation_source = card.continuation_working_allocation_amendment
         card_timing_source = card.continuation_timing_proposal
         card_resume_source = card.continuation_resume_source
         card_o9_sources = (card_resume_source, card_budget_source, card_timing_source)
@@ -1885,6 +2026,17 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
                     raise FinancialError('financial_continuation_history_invalid')
                 validate_o16_ceiling_amendment_source(card_ceiling_source,
                     prior_budget_amendment=card_budget_source)
+            except FinancialError:
+                raise FinancialError('financial_continuation_history_invalid') from None
+        if card_working_allocation_source is not None:
+            try:
+                if card_budget_source is None or card_ceiling_source is None or card_total_ceiling_source is None:
+                    raise FinancialError('financial_continuation_history_invalid')
+                validate_continuation_working_allocation_source(
+                    card_working_allocation_source,
+                    total_ceiling_amendment=card_total_ceiling_source,
+                    prior_budget_amendment=card_budget_source,
+                    prior_ceiling_amendment=card_ceiling_source)
             except FinancialError:
                 raise FinancialError('financial_continuation_history_invalid') from None
         if amount(card.caps.stage_eur) != Decimal('16'):
@@ -1915,6 +2067,9 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
                 or ((card_total_ceiling_source.model_dump(mode='json')
                      if card_total_ceiling_source is not None else None)
                     != first.get('continuation_total_ceiling_amendment'))
+                or ((card_working_allocation_source.model_dump(mode='json')
+                     if card_working_allocation_source is not None else None)
+                    != first.get('continuation_working_allocation_amendment'))
                 or any(row[1]['financial'].get('batch_id') != card.batch_id
                        or row[1]['financial'].get('stage_id') != card.stage_id
                        or row[1]['financial'].get('authority', {}).get('sha256') != authority_sha
@@ -1937,6 +2092,9 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
                        or row[1]['financial'].get('continuation_total_ceiling_amendment')
                           != (card_total_ceiling_source.model_dump(mode='json')
                               if card_total_ceiling_source is not None else None)
+                       or row[1]['financial'].get('continuation_working_allocation_amendment')
+                          != (card_working_allocation_source.model_dump(mode='json')
+                              if card_working_allocation_source is not None else None)
                        for row in rows)):
             raise FinancialError('financial_continuation_history_invalid')
         if card.financial_policy_amendment is not None:
@@ -2034,6 +2192,10 @@ def _validate_o3_continuation_history(state: Mapping[str, Any], snapshot: Mappin
         if current_card.continuation_total_ceiling_amendment != (
                 Source.model_validate(candidate_total_ceiling_source)
                 if candidate_total_ceiling_source is not None else None):
+            raise FinancialError('financial_continuation_history_invalid')
+        if current_card.continuation_working_allocation_amendment != (
+                Source.model_validate(candidate_working_allocation_source)
+                if candidate_working_allocation_source is not None else None):
             raise FinancialError('financial_continuation_history_invalid')
     if len(base_allocations) != 2 or sum(base_allocations, Decimal(0)) != Decimal('32'):
         raise FinancialError('financial_continuation_history_invalid')
@@ -2218,6 +2380,26 @@ def validate_stored_commitment(record: dict, *, scope_id: str) -> None:
                 stored_card.continuation_total_ceiling_amendment,
                 prior_budget_amendment=stored_card.continuation_budget_amendment,
                 prior_ceiling_amendment=stored_card.continuation_ceiling_amendment)
+        except (FinancialError, ValueError, TypeError, KeyError):
+            raise FinancialError('financial_ledger_invalid') from None
+    if (f.get('continuation_total_ceiling_amendment') is not None
+            or f.get('continuation_working_allocation_amendment') is not None):
+        try:
+            stored_card = FinancialAuthorization.model_validate(Source.model_validate(f['authority']).json())
+            working_allocation_amendment = f.get('continuation_working_allocation_amendment')
+            source_ref = (Source.model_validate(working_allocation_amendment)
+                if working_allocation_amendment is not None else None)
+            if stored_card.continuation_working_allocation_amendment != source_ref:
+                raise FinancialError('financial_ledger_invalid')
+            if source_ref is not None:
+                if (stored_card.continuation_total_ceiling_amendment is None
+                        or stored_card.continuation_budget_amendment is None
+                        or stored_card.continuation_ceiling_amendment is None):
+                    raise FinancialError('financial_ledger_invalid')
+                validate_continuation_working_allocation_source(source_ref,
+                    total_ceiling_amendment=stored_card.continuation_total_ceiling_amendment,
+                    prior_budget_amendment=stored_card.continuation_budget_amendment,
+                    prior_ceiling_amendment=stored_card.continuation_ceiling_amendment)
         except (FinancialError, ValueError, TypeError, KeyError):
             raise FinancialError('financial_ledger_invalid') from None
     Caps.model_validate(f['caps'])

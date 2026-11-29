@@ -619,11 +619,13 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
     timing_proposal_ref = pricing.get("continuation_timing_proposal")
     ceiling_amendment_ref = pricing.get("continuation_ceiling_amendment")
     total_ceiling_amendment_ref = pricing.get("continuation_total_ceiling_amendment")
+    working_allocation_amendment_ref = pricing.get("continuation_working_allocation_amendment")
     if request is None:
         if (continuation_ref is None and guard_correction_ref is None
                 and exposure_amendment_ref is None and budget_amendment_ref is None
                 and timing_proposal_ref is None and resume_source_ref is None
-                and ceiling_amendment_ref is None and total_ceiling_amendment_ref is None):
+                and ceiling_amendment_ref is None and total_ceiling_amendment_ref is None
+                and working_allocation_amendment_ref is None):
             return None, None
         if continuation_ref is None or guard_correction_ref is None:
             raise ValueError("the S1/S3 USD guard correction requires both exact source-bound approvals")
@@ -649,6 +651,8 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
                 if ceiling_amendment_ref is not None else None)
             total_ceiling_amendment = (Source.model_validate(total_ceiling_amendment_ref)
                 if total_ceiling_amendment_ref is not None else None)
+            working_allocation_amendment = (Source.model_validate(working_allocation_amendment_ref)
+                if working_allocation_amendment_ref is not None else None)
             price_path = pricing.get('fresh_readback_path') or pricing.get('source')
             price_sha = pricing.get('fresh_readback_sha256')
             if price_sha is None and isinstance(price_path, str) and Path(price_path).is_file():
@@ -697,6 +701,15 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
                 validate_o32_total_ceiling_amendment_source(total_ceiling_amendment,
                     prior_budget_amendment=budget_amendment,
                     prior_ceiling_amendment=ceiling_amendment)
+            if working_allocation_amendment is not None:
+                from .financial_controls import validate_continuation_working_allocation_source
+                if (total_ceiling_amendment is None or budget_amendment is None
+                        or ceiling_amendment is None):
+                    raise ValueError("standing working-allocation source requires the preserved O9/O16/O32 source chain")
+                validate_continuation_working_allocation_source(working_allocation_amendment,
+                    total_ceiling_amendment=total_ceiling_amendment,
+                    prior_budget_amendment=budget_amendment,
+                    prior_ceiling_amendment=ceiling_amendment)
         except (TypeError, ValueError) as exc:
             raise ValueError("pricing S1/S3 guard sources do not match the exact approved continuation and correction") from exc
         scope_id = settings.get("ledger", {}).get("scope_id")
@@ -714,6 +727,8 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
             planning_snapshot["continuation_ceiling_amendment"] = ceiling_amendment.model_dump()
         if total_ceiling_amendment is not None:
             planning_snapshot["continuation_total_ceiling_amendment"] = total_ceiling_amendment.model_dump()
+        if working_allocation_amendment is not None:
+            planning_snapshot["continuation_working_allocation_amendment"] = working_allocation_amendment.model_dump()
         if draft:
             return None, planning_snapshot
 
@@ -737,6 +752,7 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
                     or card.continuation_resume_source != resume_source
                     or card.continuation_ceiling_amendment != ceiling_amendment
                     or card.continuation_total_ceiling_amendment != total_ceiling_amendment
+                    or card.continuation_working_allocation_amendment != working_allocation_amendment
                     or stamp(card.approved_at) > current
                     or not stamp(card.valid_from) <= current < stamp(card.valid_until)):
                 raise ValueError("typed continuation authority identity or window differs")
@@ -762,11 +778,14 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
             paid_snapshot["continuation_ceiling_amendment"] = card.continuation_ceiling_amendment.model_dump()
         if card.continuation_total_ceiling_amendment is not None:
             paid_snapshot["continuation_total_ceiling_amendment"] = card.continuation_total_ceiling_amendment.model_dump()
+        if card.continuation_working_allocation_amendment is not None:
+            paid_snapshot["continuation_working_allocation_amendment"] = card.continuation_working_allocation_amendment.model_dump()
         return None, paid_snapshot
     if (continuation_ref is not None or guard_correction_ref is not None
             or exposure_amendment_ref is not None or budget_amendment_ref is not None
             or timing_proposal_ref is not None or resume_source_ref is not None
-            or ceiling_amendment_ref is not None or total_ceiling_amendment_ref is not None):
+            or ceiling_amendment_ref is not None or total_ceiling_amendment_ref is not None
+            or working_allocation_amendment_ref is not None):
         raise ValueError("the zero-new-reserve continuation cannot be combined with a reserve-release request")
     if not isinstance(request, dict):
         raise ValueError("pricing.pending_eur_reserve_release must be an exact supported pending request for acceptance or calibration")

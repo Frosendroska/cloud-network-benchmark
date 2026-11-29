@@ -108,7 +108,8 @@ def test_o32_second_parent_snapshot_cannot_drop_source(monkeypatch):
     monkeypatch.setattr(fc, 'validate_o16_ceiling_amendment_source', lambda ref, *, prior_budget_amendment: ref)
     o32 = fc.Source(path=str(O32_PATH), sha256=fc._O32_TOTAL_CEILING_AMENDMENT_SHA256)
     card = SimpleNamespace(continuation_total_ceiling_amendment=o32,
-        continuation_budget_amendment=budget, continuation_ceiling_amendment=ceiling)
+            continuation_budget_amendment=budget, continuation_ceiling_amendment=ceiling,
+            continuation_working_allocation_amendment=None)
     good = {'continuation_total_ceiling_amendment': o32.model_dump(mode='json')}
     fc.validate_o32_financial_snapshot_binding(good, card)
     with pytest.raises(fc.FinancialError, match='financial_continuation_history_invalid'):

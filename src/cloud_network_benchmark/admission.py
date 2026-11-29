@@ -63,6 +63,86 @@ def _validated_o32_amendment_sources(bundle: Mapping[str, Any]) -> tuple[Any, di
     return validated, refs
 
 
+def _validated_continuation_working_allocation(
+        financial_plans: Sequence[tuple[Any, Any]] | None, inputs: Any,
+        scope_id: str, now: datetime):
+    """Recompute both parents' financial snapshots through the production validator."""
+    if not isinstance(financial_plans, Sequence) or len(financial_plans) != 2:
+        raise ValueError("financial_amendment_invalid: actual two-parent S1/S3 DRAFT plans are required")
+    from .financial_controls import (FinancialAuthorization, Source,
+        validate_continuation_working_allocation_source)
+    canonical = []
+    card = source = None
+    try:
+        for item in financial_plans:
+            if (not isinstance(item, Sequence) or len(item) != 2):
+                raise ValueError("each financial plan item must be a generated plan/request pair")
+            plan, request = item
+            plan_costs = getattr(plan, "costs", None)
+            if (plan_costs is None or plan_costs.payload_sha256 != inputs.payload_sha256
+                    or plan_costs.source_path != inputs.source_path):
+                raise ValueError("DRAFT plan does not use the reviewed cost Source")
+            snapshot = validate_paid_financial_plan(
+                plan, request, scope_id=scope_id, now=now)
+            if not isinstance(snapshot, Mapping):
+                raise ValueError("DRAFT plan did not produce a canonical financial snapshot")
+            authority = Source.model_validate(snapshot["authority"])
+            current_card = FinancialAuthorization.model_validate(authority.json())
+            current_source = current_card.continuation_working_allocation_amendment
+            if (current_source is None
+                    or snapshot.get("continuation_working_allocation_amendment")
+                       != current_source.model_dump(mode="python")):
+                raise ValueError("DRAFT card lacks the standing working-allocation Source")
+            validate_continuation_working_allocation_source(current_source,
+                total_ceiling_amendment=current_card.continuation_total_ceiling_amendment,
+                prior_budget_amendment=current_card.continuation_budget_amendment,
+                prior_ceiling_amendment=current_card.continuation_ceiling_amendment)
+            if (current_card.ledger_scope_id != scope_id
+                    or current_card.price.path != inputs.source_path
+                    or current_card.price.sha256 != inputs.payload_sha256
+                    or snapshot.get("scope_id") != scope_id
+                    or snapshot.get("stage_id") != current_card.stage_id
+                    or snapshot.get("batch_id") != current_card.batch_id):
+                raise ValueError("DRAFT card, cost Source and ledger scope differ")
+            if card is None:
+                card, source = current_card, current_source
+            elif (current_card != card or current_source != source
+                    or snapshot.get("authority", {}).get("sha256")
+                       != canonical[0]["authority"].get("sha256")):
+                raise ValueError("the pair must use one identical typed card and working Source")
+            canonical.append(dict(snapshot))
+    except Exception as exc:
+        raise ValueError("financial_amendment_invalid: actual typed pair DRAFT validation failed") from exc
+    campaign_ids = {row.get("binding", {}).get("campaign_id") for row in canonical}
+    expected_campaign_ids = {entry.get("campaign_id") for entry in card.entries}
+    if (len(campaign_ids) != 2 or campaign_ids != expected_campaign_ids
+            or {entry.get("priority") for entry in card.entries} != {"P0", "P1"}
+            or {entry.get("mode") for entry in card.entries} != {"acceptance"}
+            or any(set(entry.get("run_ids", {})) != {"aws", "azure", "gcp"}
+                   for entry in card.entries)):
+        raise ValueError("financial_amendment_invalid: standing Source is limited to its actual S1/S3 six-child pair")
+    # Build the pair quote from the two canonical production snapshots. External
+    # liabilities remain a shared high-water and are therefore not summed.
+    pair = dict(canonical[0])
+    pair["gross_eur"] = str(sum((_decimal(row["gross_eur"]) for row in canonical), Decimal("0")))
+    pair["cash_eur"] = str(sum((_decimal(row["cash_eur"]) for row in canonical), Decimal("0")))
+    pair["providers_eur"] = {provider: str(sum(
+        (_decimal(row["providers_eur"][provider]) for row in canonical), Decimal("0")))
+        for provider in canonical[0]["providers_eur"]}
+    return source, card, pair
+
+
+def _funding_remaining_after_pair(
+        available: Mapping[str, Any], planned: Mapping[str, Decimal | str]) -> dict[str, Decimal]:
+    """Subtract actual unrounded bucket allocations, refusing cross-bucket netting."""
+    buckets = ("primary", "replacements", "tax", "uncertainty", "optional")
+    free = {bucket: _decimal(available.get(bucket, "0")) for bucket in buckets}
+    required = {bucket: _decimal(planned.get(bucket, "0")) for bucket in buckets}
+    if any(free[bucket] < required[bucket] for bucket in buckets):
+        raise ValueError("budget_exhausted: exact pair funding is insufficient in a required bucket")
+    return {bucket: free[bucket] - required[bucket] for bucket in buckets}
+
+
 class _FifoLedgerLockGate:
     """Order same-process waiters while flock remains the actual cross-process lock."""
 
@@ -2506,7 +2586,9 @@ class BudgetLedger:
             _release_ledger_lock(fd)
 
     def reconcile_cost_source(self, inputs: CostInputs, review_evidence: Mapping[str, Any], *,
-                              o32_financial_amendment: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+                              o32_financial_amendment: Mapping[str, Any] | None = None,
+                              continuation_working_allocation_amendment: Mapping[str, Any] | None = None,
+                              financial_plans: Sequence[tuple[Any, Any]] | None = None) -> Mapping[str, Any]:
         """Switch dated cost inputs only with a durable, source-linked human review record.
 
         O32 may bound only the positive incremental funding delta derived while
@@ -2519,6 +2601,14 @@ class BudgetLedger:
             or review_evidence.get("scope_id") != self.scope_id
             or review_evidence.get("status") != "reviewed"):
             raise ValueError("source_mismatch: cost source review does not cover this payload and scope")
+        working_source = working_card = working_pair_snapshot = None
+        if continuation_working_allocation_amendment is not None:
+            if o32_financial_amendment is not None:
+                raise ValueError("financial_amendment_invalid: O32 consumed Source and standing allocation Source are distinct paths")
+            working_source, working_card, working_pair_snapshot = _validated_continuation_working_allocation(
+                financial_plans, inputs, self.scope_id, self.utc_now())
+            if continuation_working_allocation_amendment != working_source.model_dump():
+                raise ValueError("financial_amendment_invalid: standalone Source differs from generated DRAFT card")
         fd = self._lock()
         try:
             o32_source = None
@@ -2531,9 +2621,27 @@ class BudgetLedger:
                     raise ValueError("financial_amendment_invalid: exact O32 source bundle required") from exc
             state = self._read()
             current = state.get("active_cost_source")
-            if current and current.get("sha256") == inputs.payload_sha256:
-                return state
             raw_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+            if working_source is not None:
+                working_source, working_card, working_pair_snapshot = _validated_continuation_working_allocation(
+                    financial_plans, inputs, self.scope_id, self.utc_now())
+            if current and current.get("sha256") == inputs.payload_sha256:
+                if working_source is not None:
+                    authority_sha = working_pair_snapshot.get("authority", {}).get("sha256")
+                    stage_id = working_pair_snapshot.get("stage_id")
+                    matching_intent = [row for row in state.get("source_history", [])
+                        if isinstance(row, Mapping)
+                        and isinstance(row.get("continuation_working_allocation"), Mapping)
+                        and row["continuation_working_allocation"].get("source_sha256") == working_source.sha256
+                        and row["continuation_working_allocation"].get("intent", {}).get("authority_sha256")
+                            == authority_sha
+                        and row["continuation_working_allocation"].get("intent", {}).get("stage_id")
+                            == stage_id
+                        and row.get("sha256") == inputs.payload_sha256]
+                    if matching_intent:
+                        return state
+                else:
+                    return state
             if o32_source is not None:
                 o32_payload = o32_source.json()
                 expected_ledger = o32_payload.get("current_closed_ledger", {})
@@ -2559,15 +2667,62 @@ class BudgetLedger:
                     raise ValueError("budget_exhausted: revised source is below preserved commitments")
                 if remaining > 0 or bucket in new_funding:
                     updated[bucket] = str(remaining)
+            if working_source is not None:
+                from .financial_controls import (check_shared_finances,
+                    validate_continuation_working_allocation_funding)
+                try:
+                    validate_continuation_working_allocation_funding(incremental_funding)
+                except FinancialError as exc:
+                    raise ValueError("financial_funding_limit_exceeded: standing allocation " + exc.reason) from None
+                authority_sha = working_pair_snapshot.get("authority", {}).get("sha256")
+                stage_id = working_pair_snapshot.get("stage_id")
+                if not isinstance(authority_sha, str) or not isinstance(stage_id, str):
+                    raise ValueError("financial_amendment_invalid: DRAFT intent identity missing")
+                working_history = [row.get("continuation_working_allocation")
+                    for row in state.get("source_history", []) if isinstance(row, Mapping)
+                    and isinstance(row.get("continuation_working_allocation"), Mapping)
+                    and row["continuation_working_allocation"].get("source_sha256") == working_source.sha256]
+                intent = {"authority_sha256": authority_sha, "stage_id": stage_id}
+                if any(row.get("intent") == intent for row in working_history):
+                    raise ValueError("financial_amendment_invalid: funding intent already reconciled")
+                if any(row.get("cost_source_sha256") == inputs.payload_sha256
+                        for row in working_history):
+                    raise ValueError("financial_amendment_invalid: cost Source already used by another funding intent")
+                if not working_history:
+                    baseline = working_source.json().get("current_closed_ledger", {})
+                    if (state.get("revision") != baseline.get("revision")
+                            or raw_sha != baseline.get("sha256")
+                            or state.get("scope_id") != self.scope_id):
+                        raise ValueError("ledger snapshot changed; refresh the standing-allocation Source")
+                else:
+                    raise ValueError("financial_amendment_invalid: only the first standing allocation is qualified")
+                # The production shared-finance calculation is the locked EUR1000
+                # high-water check before this funding mutation, using the actual
+                # generated DRAFT snapshot and retained historical maxima.
+                planned_by_bucket: dict[str, Decimal] = {}
+                for plan, request in financial_plans:
+                    _rounded_total, exact_buckets, _support = _validate_cost_envelopes(plan, request)
+                    for bucket, value in exact_buckets.items():
+                        planned_by_bucket[bucket] = planned_by_bucket.get(bucket, Decimal("0")) + value
+                remaining_by_bucket = _funding_remaining_after_pair(updated, planned_by_bucket)
+                after_pair_free_usd = sum(remaining_by_bucket.values(), Decimal("0"))
+                check_shared_finances(state, working_pair_snapshot,
+                    remaining_usd=after_pair_free_usd)
             if o32_source is not None:
                 from .financial_controls import validate_o32_incremental_funding
                 try:
                     validate_o32_incremental_funding(incremental_funding)
                 except FinancialError as exc:
                     raise ValueError("financial_funding_limit_exceeded: O32 " + exc.reason) from None
-            elif (raw_sha == "3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21"
+            elif (working_source is None and raw_sha in {"3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21",
+                              "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"}
                     and any(value > 0 for value in incremental_funding.values())):
-                raise ValueError("financial_amendment_invalid: O32 source required for positive funding on closed1007")
+                raise ValueError("financial_amendment_invalid: source-bound O32/standing allocation Source required")
+            elif (working_source is None and any(value > 0 for value in incremental_funding.values())
+                    and any(isinstance(row, Mapping)
+                        and isinstance(row.get("o32_financial_amendment"), Mapping)
+                        for row in state.get("source_history", []))):
+                raise ValueError("financial_amendment_invalid: O32-descended funding requires a standing Source")
             state["funding_remaining"] = updated
             source_record = {"path": inputs.source_path, "sha256": inputs.payload_sha256,
                 "source_sha256": inputs.source_sha256}
@@ -2577,6 +2732,15 @@ class BudgetLedger:
                     key: value.model_dump() for key, value in o32_source_refs.items()}
                 history_record["o32_financial_amendment"] = {
                     key: value.model_dump() for key, value in o32_source_refs.items()}
+            if working_source is not None:
+                standing_record = {"source_sha256": working_source.sha256,
+                    "intent": {"authority_sha256": authority_sha, "stage_id": stage_id},
+                    "baseline_ledger_sha256": working_source.json()["current_closed_ledger"]["sha256"],
+                    "cost_source_sha256": inputs.payload_sha256,
+                    "incremental_funding_usd": {key: str(value)
+                        for key, value in incremental_funding.items()}}
+                source_record["continuation_working_allocation"] = standing_record
+                history_record["continuation_working_allocation"] = standing_record
             state["active_cost_source"] = source_record
             state["source_history"].append(history_record)
             self._write(state)
