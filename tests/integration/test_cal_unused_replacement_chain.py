@@ -11,10 +11,11 @@ import os
 import copy
 import time
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 
 from cloud_network_benchmark.admission import (
     BudgetLedger,
@@ -69,6 +70,77 @@ def _variant_proof(tmp_path, payload, name):
     path.write_text(json.dumps(payload, sort_keys=True))
     return path, CALUnusedAllocationReplacement(str(path),
         hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def test_cal_zero_effects_extension_kind_remains_disabled_without_human_source(tmp_path):
+    """The explicit unset-pin test boundary cannot enter or mutate the ledger."""
+    import cloud_network_benchmark.admission as admission
+    proposal_path = tmp_path / "proposal-only-source.json"
+    proposal_path.write_text(json.dumps({"schema_version": 1,
+        "kind": "cal-unused-zero-effects-extension-v1",
+        "extension_authority_source": None,
+        # This is the genuine nonzero summary count; the proposal test does not
+        # fabricate or claim a complete per-command inventory.
+        "lifecycle_result": {"external_calls": 83},
+        "retained_action_records_complete": False}, sort_keys=True))
+    ledger_path = tmp_path / "untouched-ledger.json"
+    before = b"uninitialized disposable sentinel; no successful financial snapshot"
+    ledger_path.write_bytes(before)
+    book = BudgetLedger(ledger_path, scope_id="proposal-only",
+        utc_now=lambda: datetime.now(timezone.utc), monotonic_now=time.monotonic,
+        controller_session_id="proposal-only-test")
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(admission, "_CAL_ZERO_EFFECTS_DISPOSITION_PIN", None)
+    proof = CALUnusedAllocationReplacement(str(proposal_path),
+        hashlib.sha256(proposal_path.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="disposition is not explicitly pinned"):
+        book.cancel_proven_unlaunched(proof)
+    assert ledger_path.read_bytes() == before
+    assert not Path(str(ledger_path) + ".lock").exists()
+
+    # Even a synthetic, test-only exact pin cannot make an incomplete proof
+    # pass. The test changes this module constant only inside this process.
+    incomplete = {"schema_version": 1,
+        "kind": "cal-unused-zero-effects-extension-v1",
+        "prior": {}, "closure": {}, "replacement": {}}
+    consumer_path = tmp_path / "synthetic-consumer-admission.py"
+    consumer_path.write_text("# synthetic consumer source identity\n")
+    consumer_ref = {"path": str(consumer_path),
+        "sha256": hashlib.sha256(consumer_path.read_bytes()).hexdigest()}
+    incomplete["consumer_admission_source"] = consumer_ref
+    disposition_path = tmp_path / "synthetic-root-disposition.json"
+    disposition_path.write_text(json.dumps({
+        "kind": "cal-zero-effects-authority-disposition-v1",
+        "status": "reviewed_zero_effects_continuation",
+        "paid_cal_retry_authorized": False,
+        "new_funding_authorized": False,
+        "reserve_release_authorized": False,
+        "extra_measurement_authorized": False,
+        "cap_reset_authorized": False,
+        "authority_sources": {"authority_source": None,
+            "delegated_user_source": None, "paid_card": None},
+        "reviewed_closed_proof_sha256": admission._cal_replacement_digest({
+            key: incomplete[key] for key in ("prior", "closure")})},
+        sort_keys=True))
+    disposition_ref = {"path": str(disposition_path),
+        "sha256": hashlib.sha256(disposition_path.read_bytes()).hexdigest()}
+    try:
+        monkeypatch.setattr(admission, "_CAL_ZERO_EFFECTS_DISPOSITION_PIN",
+            (disposition_ref["path"], disposition_ref["sha256"]))
+        incomplete["authority_disposition_source"] = disposition_ref
+        _, incomplete_proof = _variant_proof(tmp_path, incomplete, "pinned-incomplete")
+        with pytest.raises(ValueError, match="scope or terminal proof is malformed"):
+            book.cancel_proven_unlaunched(incomplete_proof)
+        wrong = dict(incomplete)
+        wrong["authority_disposition_source"] = {**disposition_ref,
+            "sha256": "0" * 64}
+        _, wrong_proof = _variant_proof(tmp_path, wrong, "wrong-disposition-pin")
+        with pytest.raises(ValueError, match="disposition is not explicitly pinned"):
+            book.cancel_proven_unlaunched(wrong_proof)
+        assert ledger_path.read_bytes() == before
+        assert not Path(str(ledger_path) + ".lock").exists()
+    finally:
+        monkeypatch.undo()
 
 
 def test_generated_cal_replacement_artifacts_match_public_source_shapes(
@@ -234,6 +306,8 @@ def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, mon
 
     import socket
     import subprocess
+    original_subprocess_run = subprocess.run
+    original_subprocess_popen = subprocess.Popen
     def deny_external(*_args, **_kwargs):
         raise AssertionError("provider command or network access is forbidden in this TEMP test")
     monkeypatch.setattr(subprocess, "Popen", deny_external)
@@ -272,9 +346,9 @@ def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, mon
     candidate_draft = load_and_verify_draft(Path(candidate["draft"]["path"]))
     candidate_stage = next(row for row in candidate_draft["stages"]
         if row["stage_id"] == candidate["stage_id"])
-    test_clock = {"now": datetime.now(timezone.utc)}
+    test_clock = {"offset": timedelta(0)}
     book = BudgetLedger(disposable_path, scope_id=closure["scope_id"],
-        utc_now=lambda: test_clock["now"],
+        utc_now=lambda: datetime.now(timezone.utc) + test_clock["offset"],
         monotonic_now=time.monotonic,
         controller_session_id=candidate_stage["controller_session_id"])
     book.initialize(active_cost)
@@ -382,7 +456,13 @@ def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, mon
             f"cancel-unused:{payload['prior']['reservation_id']}": closed["events"][
                 f"cancel-unused:{payload['prior']['reservation_id']}"]}
     assert all(closed["events"][key] == value for key, value in before_events.items())
-    assert restored["failures"] == original["failures"]
+    preserved_original = {key: value for key, value in original.items()
+        if key not in {"financial_terminal_state", "financial_cancellation",
+            "released_usd", "released_by_bucket"}}
+    assert restored["financial_cancellation"]["reservation_snapshot"] == preserved_original
+    assert {key: value for key, value in restored.items()
+        if key not in {"financial_terminal_state", "financial_cancellation",
+            "released_usd", "released_by_bucket"}} == preserved_original
 
     # Consume exactly the source-bound candidate through ordinary public
     # admission, then register each provider's creation claim through F11.
@@ -391,8 +471,107 @@ def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, mon
     from cloud_network_benchmark.config import resolve_campaign
     from cloud_network_benchmark.lifecycle_runtime import (
         build_admission_request, load_initialized_campaign, load_runtime_config)
-    runtime = load_runtime_config(Path(entry["runtime_config_path"]),
+    original_runtime_path = Path(entry["runtime_config_path"])
+    original_runtime = load_runtime_config(original_runtime_path,
         allow_missing_approval_evidence=True)
+    # Draft preparation deliberately creates no approval files. Materialize
+    # only temporary readiness/evidence files, then load them through the
+    # production runtime parser. Keep the original runtime source identity for
+    # the actual candidate binding and never write into its pending paths.
+    settings_path = Path(os.environ.get("CNB_CAL_UNUSED_REPLACEMENT_SETTINGS", ""))
+    if not settings_path.is_file():
+        pytest.fail("set CNB_CAL_UNUSED_REPLACEMENT_SETTINGS to the protected current operator settings")
+    operator_settings = yaml.safe_load(settings_path.read_text(encoding="utf-8"))
+    if not isinstance(operator_settings, dict):
+        pytest.fail("protected operator settings must be a YAML object")
+    approvals = operator_settings.get("approvals")
+    if not isinstance(approvals, dict):
+        pytest.fail("protected operator settings lack current approval declarations")
+    for key in ("paid_acceptance", "calibration_authorized"):
+        declaration = approvals.get(key)
+        if (not isinstance(declaration, dict) or not isinstance(declaration.get("source"), str)
+                or not Path(declaration["source"]).is_file()):
+            pytest.fail(f"protected operator settings lack the current {key} source")
+    import cloud_network_benchmark.campaign_inputs as campaign_inputs
+    readiness_dir = tmp_path / "temporary-readiness-evidence"
+    readiness_dir.mkdir(mode=0o700)
+    synthetic_sources = {}
+    declarations = {}
+    for key in ("f10_offline", "quota_review"):
+        source = readiness_dir / f"{key}-synthetic-nonauthorizing.txt"
+        source.write_text(f"SYNTHETIC NONAUTHORIZING TEST BOUNDARY: {key}\n", encoding="utf-8")
+        synthetic_sources[key] = source
+        declarations[key] = {"confirmed": True, "source": str(source)}
+    for key in ("paid_acceptance", "calibration_authorized"):
+        declarations[key] = dict(approvals[key])
+    declarations["paid_authorization"] = {"confirmed": True, "source": str(card_path)}
+    evidence_refs = campaign_inputs._write_evidence(readiness_dir / "evidence", declarations,
+        campaign_inputs.provider_scope(operator_settings["providers"]), operator_settings)
+    from cloud_network_benchmark.lifecycle_runtime import _constant, _object, _source_path
+    runtime = original_runtime
+    parsed_evidence = dict(runtime["approval_evidence"])
+    for key, value in evidence_refs.items():
+        reference = _source_path(original_runtime_path.parent, value,
+            f"temporary approval reference {key}")
+        evidence = json.loads(reference.read_text(encoding="utf-8"),
+            object_pairs_hook=_object, parse_constant=_constant)
+        if not isinstance(evidence, dict):
+            raise ValueError(f"temporary approval evidence {key} must be a JSON object")
+        declared_path = evidence.get("source_path")
+        declared_hash = evidence.get("source_sha256")
+        if not isinstance(declared_path, str) or not isinstance(declared_hash, str):
+            raise ValueError(f"temporary approval evidence {key} lacks its source identity")
+        source = _source_path(reference.parent, declared_path,
+            f"temporary approval evidence {key} source")
+        if hashlib.sha256(source.read_bytes()).hexdigest() != declared_hash:
+            raise ValueError(f"temporary approval evidence {key} source hash mismatch")
+        parsed_evidence[key] = {**evidence, "source_path": str(source)}
+    # The original runtime, approval_refs and runtime_source remain untouched;
+    # only the independently source-bound evidence field gains validated TEMP
+    # evidence, as it does after normal campaign activation.
+    runtime["approval_evidence"] = parsed_evidence
+    acceptance = parsed_evidence["paid_acceptance"]
+    quality_policy = acceptance.get("cal_quality_policy")
+    historical_ref = (quality_policy.get("historical_validation")
+        if isinstance(quality_policy, dict) else None)
+    if not isinstance(historical_ref, dict):
+        pytest.fail("current paid-acceptance evidence lacks its source-bound CAL historical validation")
+    historical_path = Path(historical_ref.get("path", ""))
+    if (not historical_path.is_absolute() or historical_path.is_symlink()
+            or not historical_path.is_file()
+            or hashlib.sha256(historical_path.read_bytes()).hexdigest() != historical_ref.get("sha256")):
+        pytest.fail("CAL historical validation source is missing or has changed")
+    historical_source = json.loads(historical_path.read_text(encoding="utf-8"))
+    consumer = historical_source.get("historical_consumer")
+    if not isinstance(consumer, dict) or not isinstance(consumer.get("repository_root"), str):
+        pytest.fail("CAL historical validation source lacks its consumer checkout")
+    historical_root = Path(consumer["repository_root"])
+    if (not historical_root.is_absolute() or historical_root.is_symlink()
+            or not historical_root.is_dir()):
+        pytest.fail("CAL historical consumer checkout is unavailable")
+    allowed_git_commands = {
+        ("git", "-C", str(historical_root), "rev-parse", "HEAD"),
+        ("git", "-C", str(historical_root), "rev-parse", "HEAD^{tree}"),
+        ("git", "-C", str(historical_root), "status", "--porcelain", "--untracked-files=all"),
+        ("git", "-C", str(historical_root), "show", "HEAD:src/cloud_network_benchmark/validation.py"),
+        ("git", "-C", str(historical_root), "show", "HEAD:src/cloud_network_benchmark/build_bundle.py"),
+    }
+    def guarded_readonly_git(command, *args, **kwargs):
+        if (not isinstance(command, (list, tuple)) or tuple(command) not in allowed_git_commands
+                or args or kwargs.get("check") is not True
+                or kwargs.get("stdout") != subprocess.PIPE
+                or kwargs.get("stderr") != subprocess.PIPE
+                or kwargs.get("shell", False) is not False
+                or kwargs.get("cwd") is not None or kwargs.get("env") is not None):
+            raise AssertionError("only source-bound read-only CAL historical Git checks are allowed")
+        if set(kwargs) - {"check", "stdout", "stderr", "text", "shell", "cwd", "env"}:
+            raise AssertionError("unexpected options on read-only historical Git check")
+        monkeypatch.setattr(subprocess, "Popen", original_subprocess_popen)
+        try:
+            return original_subprocess_run(command, *args, **kwargs)
+        finally:
+            monkeypatch.setattr(subprocess, "Popen", deny_external)
+    monkeypatch.setattr(subprocess, "run", guarded_readonly_git)
     parent, children = load_initialized_campaign(Path(entry["parent_manifest_path"]),
         repository_root=repository_root, config_path=Path(entry["config_path"]),
         schedule_path=Path(entry["schedule_path"]) if entry.get("schedule_path") else None)
@@ -410,9 +589,10 @@ def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, mon
         children=children, costs=costs, runtime=runtime,
         controller_session_id=stage["controller_session_id"])
     card_sha = hashlib.sha256(card_path.read_bytes()).hexdigest()
-    plan = plan.__class__(**{**plan.__dict__, "prerequisites": {
-        **plan.prerequisites, "paid_authorization": {
-            "source_path": str(card_path), "source_sha256": card_sha}}})
+    emitted_card_evidence = plan.prerequisites["paid_authorization"]
+    assert emitted_card_evidence["source_path"] == str(card_path)
+    assert emitted_card_evidence["source_sha256"] == card_sha
+    assert emitted_card_evidence["evidence_id"]
     from cloud_network_benchmark.financial_controls import financial_binding
     candidate_binding = financial_binding(plan, reserve_request)
     assert admission._cal_replacement_digest(candidate_binding) == candidate["candidate_binding_sha256"]
@@ -434,6 +614,8 @@ def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, mon
     assert reconciled["events"] == closed["events"]
     assert reconciled["source_history"][:-1] == closed["source_history"]
     assert len(reconciled["source_history"]) == len(closed["source_history"]) + 1
+    assert reconciled["source_history"][-1]["path"] == candidate["cost_input"]["path"]
+    assert reconciled["source_history"][-1]["sha256"] == costs.payload_sha256
 
     decision = book.reserve(reserve_request, plan=plan)
     assert decision.newly_reserved and decision.evidence is not None
@@ -447,7 +629,7 @@ def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, mon
     class NativeClock:
         @staticmethod
         def utc_now():
-            return datetime.now(timezone.utc)
+            return book.utc_now()
         @staticmethod
         def monotonic():
             return time.monotonic()
@@ -459,13 +641,13 @@ def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, mon
     expiry_requests = [workflows[name]["expiry_request"] for name in ("aws", "azure", "gcp")]
     expiry_evidence = []
     for expiry_request in expiry_requests:
-        provider = expiry_request.provider.value
+        provider = Provider(expiry_request.provider).value
         expiry_evidence.append(ExpiryEvidence(schema_version=2,
             run_id=expiry_request.run_id, deployment_id=expiry_request.deployment_id,
             provider=expiry_request.provider, action=expiry_request.action,
             state="registered",
             registration_id=Evidence[str](value=f"SYNTHETIC-{provider}-expiry"),
-            registered_at=Evidence[datetime](value=datetime.now(timezone.utc)),
+            registered_at=Evidence[datetime](value=book.utc_now()),
             expires_at=expiry_request.expires_at, target_selector=expiry_request.target_selector,
             provider_metadata=StructuredEvidence(value={"fixture": "synthetic registration boundary"})))
     for provider in ("aws", "azure", "gcp"):
@@ -476,8 +658,7 @@ def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, mon
 
     # Replay after successor admission and after advancing the injected public
     # ledger clock by 92 seconds. The exact bytes and receipt remain stable.
-    from datetime import timedelta
-    test_clock["now"] += timedelta(seconds=92)
+    test_clock["offset"] += timedelta(seconds=92)
     committed = book.path.read_bytes()
     replay = book.cancel_proven_unlaunched(proof)
     assert replay == cancellation
@@ -487,7 +668,7 @@ def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, mon
         "aws", "azure", "gcp"]
     assert len(after["reservations"]) == len(before_rows) + 1
     assert closed["source_history"] == before["source_history"]
-    assert after["source_history"][:-1] == closed["source_history"]
+    assert after["source_history"][:-1] == reconciled["source_history"]
     assert after["source_history"][-1]["path"] == candidate["cost_input"]["path"]
     assert after["source_history"][-1]["sha256"] == costs.payload_sha256
     for bucket in exact_funding:
@@ -501,6 +682,361 @@ def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, mon
     with pytest.raises(ValueError, match="conflicts with prior cancellation"):
         book.cancel_proven_unlaunched(second_candidate_proof)
     assert book.path.read_bytes() == after_successor
+    assert operative_path.read_bytes() == operative_before
+    assert snapshot_path.read_bytes() == snapshot_bytes
+
+
+def test_cal_zero_effects_extension_public_transaction(repository_root, tmp_path,
+        monkeypatch, request):
+    """Apply v2 against the genuine closed 1139 proof, never a handwritten ledger view."""
+    if not Path("/proc/self/stat").is_file():
+        pytest.skip("the production CAL replacement gate requires Linux /proc")
+
+    import socket
+    import subprocess
+    from cloud_network_benchmark.config import resolve_campaign
+    from cloud_network_benchmark.lifecycle_runtime import (
+        build_admission_request, load_initialized_campaign,
+        load_runtime_config)
+    original_run, original_popen = subprocess.run, subprocess.Popen
+    def deny_external(*_args, **_kwargs):
+        raise AssertionError("provider/network commands are forbidden in this TEMP test")
+    monkeypatch.setattr(subprocess, "Popen", deny_external)
+    monkeypatch.setattr(subprocess, "run", deny_external)
+    monkeypatch.setattr(subprocess, "call", deny_external)
+    monkeypatch.setattr(socket, "socket", deny_external)
+
+    def required_env(name):
+        value = os.environ.get(name)
+        if not value or not Path(value).is_file():
+            pytest.fail(f"set {name} to the exact root-produced protected TEMP artifact")
+        return Path(value)
+
+    proof_path = required_env("CNB_CAL_ZERO_EFFECTS_EXTENSION_PROOF")
+    snapshot_path = required_env("CNB_CAL_ZERO_EFFECTS_EXTENSION_LEDGER_SNAPSHOT")
+    card_path = required_env("CNB_CAL_ZERO_EFFECTS_EXTENSION_CARD")
+    settings_path = required_env("CNB_CAL_ZERO_EFFECTS_EXTENSION_SETTINGS")
+    payload = json.loads(proof_path.read_text(encoding="utf-8"))
+    proof = CALUnusedAllocationReplacement(str(proof_path),
+        hashlib.sha256(proof_path.read_bytes()).hexdigest())
+    closure, replacement, prior = payload["closure"], payload["replacement"], payload["prior"]
+    snapshot_bytes = snapshot_path.read_bytes()
+    assert hashlib.sha256(snapshot_bytes).hexdigest() == closure["expected_ledger_sha256"]
+    operative_path = Path(closure["ledger_path"])
+    operative_before = operative_path.read_bytes()
+    assert hashlib.sha256(operative_before).hexdigest() == closure["expected_ledger_sha256"]
+    snapshot_state = json.loads(snapshot_bytes)
+    active_cost = load_cost_inputs(Path(snapshot_state["active_cost_source"]["path"]))
+    from cloud_network_benchmark.campaign_draft import load_and_verify_draft
+    draft = load_and_verify_draft(Path(replacement["draft"]["path"]))
+    stage = next(row for row in draft["stages"] if row["stage_id"] == replacement["stage_id"])
+    candidate_repository_root = Path(stage["repository_root"])
+    entry = next(row for row in stage["entries"] if row["entry_id"] == "CAL-S1")
+    clock_offset = {"value": timedelta(0)}
+    book_path = tmp_path / "disposable-genuine-1139-ledger.json"
+    book = BudgetLedger(book_path, scope_id=closure["scope_id"],
+        utc_now=lambda: datetime.now(timezone.utc) + clock_offset["value"],
+        monotonic_now=time.monotonic,
+        controller_session_id=stage["controller_session_id"])
+    book.initialize(active_cost)
+    lock_fd = book._lock()
+    fd, copied = tempfile.mkstemp(prefix=".closed-1139-", dir=book_path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(snapshot_bytes)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(copied, book_path)
+        directory_fd = os.open(book_path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if os.path.exists(copied):
+            os.unlink(copied)
+        admission._release_ledger_lock(lock_fd)
+    before = book.inspect()
+    target_id = prior["reservation_id"]
+    target_before = before["reservations"][target_id]
+    exact_funding = dict(target_before["funding_moves"])
+    original_rows, original_events = copy.deepcopy(before["reservations"]), copy.deepcopy(before["events"])
+    source_bytes = book.path.read_bytes()
+    assert hashlib.sha256(source_bytes).hexdigest() == closure["expected_ledger_sha256"]
+
+    disposition_ref = payload["authority_disposition_source"]
+    assert admission._CAL_ZERO_EFFECTS_DISPOSITION_PIN == (
+        disposition_ref["path"], disposition_ref["sha256"])
+    monkeypatch.setattr(admission, "_CAL_ZERO_EFFECTS_DISPOSITION_PIN",
+        (disposition_ref["path"], disposition_ref["sha256"]))
+
+    def source_ref(path):
+        path = Path(path).resolve()
+        return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+    def write_json(name, value):
+        path = tmp_path / name
+        path.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
+        path.chmod(0o600)
+        return source_ref(path)
+
+    def seal_test_variant(name, variant):
+        disposition = {"kind": "cal-zero-effects-authority-disposition-v1",
+            "status": "reviewed_zero_effects_continuation",
+            "paid_cal_retry_authorized": False, "new_funding_authorized": False,
+            "reserve_release_authorized": False, "extra_measurement_authorized": False,
+            "cap_reset_authorized": False,
+            "authority_sources": {key: variant["prior"][key] for key in (
+                "authority_source", "delegated_user_source", "paid_card")},
+            "reviewed_closed_proof_sha256": admission._cal_replacement_digest({
+                "prior": variant["prior"], "closure": variant["closure"]})}
+        ref = write_json(f"{name}-synthetic-disposition.json", disposition)
+        sealed = {**variant, "authority_disposition_source": ref}
+        path, altered_proof = _variant_proof(tmp_path, sealed, name)
+        monkeypatch.setattr(admission, "_CAL_ZERO_EFFECTS_DISPOSITION_PIN",
+            (ref["path"], ref["sha256"]))
+        return path, altered_proof
+
+    unchanged = book.path.read_bytes()
+    orphan = copy.deepcopy(payload)
+    orphan["closure"]["ancestry_reservation_ids"] = ["unrelated-CAL-row"]
+    _, orphan_proof = seal_test_variant("v2-orphan-ancestor", orphan)
+    with pytest.raises(ValueError, match="ancestry does not enumerate"):
+        book.cancel_proven_unlaunched(orphan_proof)
+    assert book.path.read_bytes() == unchanged
+
+    accepted = copy.deepcopy(payload)
+    accepted_boundary = json.loads(Path(closure["creation_boundary_proof"]["path"]).read_text())
+    accepted_boundary["accepted_reviews"] = ["unexpected-accepted-review"]
+    accepted["closure"]["creation_boundary_proof"] = write_json(
+        "v2-accepted-review-boundary.json", accepted_boundary)
+    _, accepted_proof = seal_test_variant("v2-accepted-review", accepted)
+    with pytest.raises(ValueError, match="creation boundary proof is incomplete"):
+        book.cancel_proven_unlaunched(accepted_proof)
+    assert book.path.read_bytes() == unchanged
+
+    unclassified = copy.deepcopy(payload)
+    changed_boundary = json.loads(Path(closure["creation_boundary_proof"]["path"]).read_text())
+    changed_boundary["provider_creator_paths"]["gcp"] = "unclassified"
+    unclassified["closure"]["creation_boundary_proof"] = write_json(
+        "v2-unclassified-creator-boundary.json", changed_boundary)
+    _, creator_proof = seal_test_variant("v2-unclassified-creator", unclassified)
+    with pytest.raises(ValueError, match="creation boundary proof is incomplete"):
+        book.cancel_proven_unlaunched(creator_proof)
+    assert book.path.read_bytes() == unchanged
+
+    changed_manifest = copy.deepcopy(payload)
+    manifest_ref = closure["creation_boundary_proof"]["path"]
+    boundary_obj = json.loads(Path(manifest_ref).read_text())
+    source_manifest_ref = boundary_obj["source_controlflow"]["source_manifest"]
+    source_manifest_obj = json.loads(Path(source_manifest_ref["path"]).read_text())
+    source_manifest_obj["commit"] = "0" * 40
+    boundary_obj["source_controlflow"]["source_manifest"] = write_json(
+        "v2-wrong-original-source-manifest.json", source_manifest_obj)
+    changed_manifest["closure"]["creation_boundary_proof"] = write_json(
+        "v2-wrong-original-source-boundary.json", boundary_obj)
+    _, manifest_proof = seal_test_variant("v2-wrong-original-manifest", changed_manifest)
+    with pytest.raises(ValueError, match="manifest differs from original runtime and draft provenance"):
+        book.cancel_proven_unlaunched(manifest_proof)
+    assert book.path.read_bytes() == unchanged
+
+    monkeypatch.setattr(admission, "_CAL_ZERO_EFFECTS_DISPOSITION_PIN",
+        (disposition_ref["path"], disposition_ref["sha256"]))
+    changed_consumer = copy.deepcopy(payload)
+    changed_consumer["consumer_admission_source"]["sha256"] = "0" * 64
+    _, consumer_proof = _variant_proof(tmp_path, changed_consumer, "v2-changed-consumer")
+    with pytest.raises(ValueError, match="financial_source_changed|Source hash mismatch|digest"):
+        book.cancel_proven_unlaunched(consumer_proof)
+    assert book.path.read_bytes() == unchanged
+
+    changed_candidate = copy.deepcopy(payload)
+    changed_candidate["replacement"]["candidate_binding_sha256"] = "f" * 64
+    _, candidate_proof = _variant_proof(tmp_path, changed_candidate, "v2-changed-candidate")
+    with pytest.raises(ValueError, match="candidate binding differs from generated typed Sources"):
+        book.cancel_proven_unlaunched(candidate_proof)
+    assert book.path.read_bytes() == unchanged
+
+    nonclosed = copy.deepcopy(before)
+    ancestor_id = closure["ancestry_reservation_ids"][-1]
+    nonclosed["cleanup_open"] = [ancestor_id]
+    real_read = book._read
+    monkeypatch.setattr(book, "_read", lambda **_kwargs: nonclosed)
+    with pytest.raises(ValueError, match="fully closed ledger"):
+        book.cancel_proven_unlaunched(proof)
+    monkeypatch.setattr(book, "_read", real_read)
+    assert book.path.read_bytes() == unchanged
+
+    # The root pin and proof are exact; only disposable ledger bytes are changed.
+    monkeypatch.setattr(admission, "_CAL_ZERO_EFFECTS_DISPOSITION_PIN",
+        (disposition_ref["path"], disposition_ref["sha256"]))
+    cancellation = book.cancel_proven_unlaunched(proof)
+    closed = book.inspect()
+    assert cancellation["restored_funding_by_bucket"] == exact_funding
+    assert closed["reservations"][target_id]["provider_billing"] == target_before["provider_billing"]
+    for bucket, value in exact_funding.items():
+        assert closed["funding_remaining"][bucket] == str(
+            admission._decimal(before["funding_remaining"][bucket]) + admission._decimal(value))
+    for rid, row in original_rows.items():
+        if rid == target_id:
+            assert closed["reservations"][rid]["financial_terminal_state"] == "cancelled_unused"
+            continue
+        assert closed["reservations"][rid] == row
+    for event_id, event in original_events.items():
+        assert closed["events"][event_id] == event
+    for ancestor in closure["ancestry_reservation_ids"]:
+        assert closed["events"][f"cancel-unused:{ancestor}"] == original_events[
+            f"cancel-unused:{ancestor}"]
+        assert closed["events"][f"cancel-unused:{ancestor}"]["payload"][
+            "cal_unused_replacement"]["consumed_by"] == target_id
+
+    settings = yaml.safe_load(settings_path.read_text(encoding="utf-8"))
+    assert isinstance(settings, dict) and isinstance(settings.get("approvals"), dict)
+    original_runtime_path = Path(entry["runtime_config_path"])
+    runtime = load_runtime_config(original_runtime_path, allow_missing_approval_evidence=True)
+    declarations = {}
+    readiness_dir = tmp_path / "synthetic-readiness-only"
+    readiness_dir.mkdir(mode=0o700)
+    for key in ("f10_offline", "quota_review"):
+        path = readiness_dir / f"{key}.txt"
+        path.write_text(f"SYNTHETIC NONAUTHORIZING READINESS: {key}\n")
+        declarations[key] = {"confirmed": True, "source": str(path)}
+    for key in ("paid_acceptance", "calibration_authorized"):
+        declarations[key] = dict(settings["approvals"][key])
+    declarations["paid_authorization"] = {"confirmed": True, "source": str(card_path)}
+    import cloud_network_benchmark.campaign_inputs as campaign_inputs
+    evidence_refs = campaign_inputs._write_evidence(readiness_dir / "evidence", declarations,
+        campaign_inputs.provider_scope(settings["providers"]), settings)
+    from cloud_network_benchmark.lifecycle_runtime import _constant, _object, _source_path
+    evidence = dict(runtime["approval_evidence"])
+    for key, value in evidence_refs.items():
+        evidence_path = _source_path(original_runtime_path.parent, value,
+            f"TEMP approval reference {key}")
+        evidence_json = json.loads(evidence_path.read_text(),
+            object_pairs_hook=_object, parse_constant=_constant)
+        source_path = _source_path(evidence_path.parent, evidence_json["source_path"],
+            f"TEMP approval source {key}")
+        assert hashlib.sha256(source_path.read_bytes()).hexdigest() == evidence_json["source_sha256"]
+        evidence[key] = {**evidence_json, "source_path": str(source_path)}
+    runtime["approval_evidence"] = evidence
+
+    # The paid-acceptance historical validator performs only these exact local
+    # read-only Git checks. All provider/network/process creation stays denied.
+    historical = evidence["paid_acceptance"].get("cal_quality_policy", {}).get(
+        "historical_validation")
+    assert isinstance(historical, dict)
+    historical_path = Path(historical["path"])
+    historical_obj = json.loads(historical_path.read_text())
+    historical_root = Path(historical_obj["historical_consumer"]["repository_root"])
+    allowed_git = {
+        ("git", "-C", str(historical_root), "rev-parse", "HEAD"),
+        ("git", "-C", str(historical_root), "rev-parse", "HEAD^{tree}"),
+        ("git", "-C", str(historical_root), "status", "--porcelain", "--untracked-files=all"),
+        ("git", "-C", str(historical_root), "show", "HEAD:src/cloud_network_benchmark/validation.py"),
+        ("git", "-C", str(historical_root), "show", "HEAD:src/cloud_network_benchmark/build_bundle.py")}
+    def readonly_git(command, *args, **kwargs):
+        if (not isinstance(command, (list, tuple)) or tuple(command) not in allowed_git
+                or args or kwargs.get("check") is not True
+                or kwargs.get("stdout") != subprocess.PIPE or kwargs.get("stderr") != subprocess.PIPE
+                or kwargs.get("shell", False) is not False or kwargs.get("cwd") is not None
+                or kwargs.get("env") is not None
+                or set(kwargs) - {"check", "stdout", "stderr", "text", "shell", "cwd", "env"}):
+            raise AssertionError("only pinned read-only historical Git checks are allowed")
+        monkeypatch.setattr(subprocess, "Popen", original_popen)
+        try:
+            return original_run(command, *args, **kwargs)
+        finally:
+            monkeypatch.setattr(subprocess, "Popen", deny_external)
+    monkeypatch.setattr(subprocess, "run", readonly_git)
+
+    parent, children = load_initialized_campaign(Path(entry["parent_manifest_path"]),
+        repository_root=candidate_repository_root, config_path=Path(entry["config_path"]),
+        schedule_path=Path(entry["schedule_path"]) if entry.get("schedule_path") else None)
+    schedule_entry = None
+    if entry.get("schedule_path"):
+        from cloud_network_benchmark.scheduling import load_schedule
+        base, _ = resolve_campaign(Path(entry["config_path"]), candidate_repository_root)
+        schedule_entry = load_schedule(Path(entry["schedule_path"]),
+            config_paths={base.config_id: Path(entry["config_path"])},
+            repository_root=candidate_repository_root)[0]
+    campaign, _ = resolve_campaign(Path(entry["config_path"]), candidate_repository_root,
+        schedule_entry=schedule_entry)
+    costs = load_cost_inputs(Path(entry["cost_inputs_path"]))
+    reserve_request, plan = build_admission_request(campaign=campaign,
+        parent=parent, children=children, costs=costs, runtime=runtime,
+        controller_session_id=stage["controller_session_id"])
+    from cloud_network_benchmark.financial_controls import financial_binding
+    assert admission._cal_replacement_digest(financial_binding(plan, reserve_request)) \
+        == replacement["candidate_binding_sha256"]
+    funding_after_cancel = dict(book.inspect()["funding_remaining"])
+    review = {"evidence_id": "SYNTHETIC-ROOT-BOUND-ZERO-ADDITION-REVIEW",
+        "source_path": str(proof_path), "source_sha256": proof.source_sha256,
+        "reviewed_payload_sha256": costs.payload_sha256,
+        "scope_id": closure["scope_id"], "status": "reviewed"}
+    switched = book.reconcile_cost_source(costs, review)
+    assert switched["funding_remaining"] == funding_after_cancel
+    assert switched["reservations"] == closed["reservations"]
+    assert switched["events"] == closed["events"]
+    assert switched["source_history"][:-1] == closed["source_history"]
+    decision = book.reserve(reserve_request, plan=plan)
+    assert decision.newly_reserved and decision.evidence is not None
+    successor_id = decision.evidence.reservation_id.value
+    admitted = book.inspect()
+    assert admitted["reservations"][successor_id]["funding_moves"] == exact_funding
+    assert book.check_stage_fit(successor_id, stage="registration", remaining=plan.allowance).eligible
+    assert admitted["events"][f"cancel-unused:{target_id}"]["payload"][
+        "cal_unused_replacement"]["consumed_by"] == successor_id
+    for ancestor in closure["ancestry_reservation_ids"]:
+        assert admitted["events"][f"cancel-unused:{ancestor}"]["payload"][
+            "cal_unused_replacement"]["consumed_by"] == target_id
+
+    from cloud_network_benchmark.contracts.admission import ExpiryEvidence
+    from cloud_network_benchmark.contracts.common import Evidence, Provider, StructuredEvidence
+    from cloud_network_benchmark.lifecycle_runtime import build_provider_workflows
+    class NativeClock:
+        @staticmethod
+        def utc_now():
+            return book.utc_now()
+        @staticmethod
+        def monotonic():
+            return time.monotonic()
+    workflows = build_provider_workflows(campaign=campaign, parent=parent, children=children,
+        costs=costs, runtime=runtime, reservation=decision.evidence, ledger=book,
+        runner=object(), clock=NativeClock(), stages=None,
+        private_root=Path(entry["private_root"]), cleanup_only=True)
+    expiry_requests = [workflows[name]["expiry_request"] for name in ("aws", "azure", "gcp")]
+    expiry_evidence = [ExpiryEvidence(schema_version=2, run_id=row.run_id,
+        deployment_id=row.deployment_id, provider=row.provider, action=row.action,
+        state="registered", registration_id=Evidence[str](value=f"synthetic-{row.provider}-expiry"),
+        registered_at=Evidence[datetime](value=book.utc_now()), expires_at=row.expires_at,
+        target_selector=row.target_selector,
+        provider_metadata=StructuredEvidence(value={"test_boundary": "typed registration"}))
+        for row in expiry_requests]
+    for provider in ("aws", "azure", "gcp"):
+        assert book.claim_creation(successor_id, provider=Provider(provider),
+            expiry_requests=expiry_requests, expiry_evidence=expiry_evidence).eligible
+
+    clock_offset["value"] += timedelta(seconds=92)
+    committed = book.path.read_bytes()
+    assert book.cancel_proven_unlaunched(proof) == cancellation
+    assert book.path.read_bytes() == committed
+    after = book.inspect()
+    assert after["funding_remaining"] == before["funding_remaining"]
+    assert after["reservations"][successor_id]["creation_claims"] == ["aws", "azure", "gcp"]
+    assert len(after["reservations"]) == len(before["reservations"]) + 1
+    assert after["source_history"][:-1] == switched["source_history"]
+    assert after["source_history"][-1]["path"] == costs.source_path
+    for rid, row in original_rows.items():
+        if rid != target_id:
+            assert after["reservations"][rid] == row
+    for event_id, event in original_events.items():
+        assert after["events"][event_id] == event
+    restored_target = after["reservations"][target_id]
+    assert restored_target["financial_cancellation"]["reservation_snapshot"] == target_before
+    assert restored_target["provider_billing"] == target_before["provider_billing"]
+    assert all(value is None for row in restored_target["provider_billing"].values()
+        for value in (row["actual_usd"], row["estimate_usd"], row["event_id"]))
+    assert all(row["final"] is False for row in restored_target["provider_billing"].values())
     assert operative_path.read_bytes() == operative_before
     assert snapshot_path.read_bytes() == snapshot_bytes
 

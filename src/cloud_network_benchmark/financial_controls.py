@@ -2372,32 +2372,72 @@ def _validate_cal_history(state: Mapping[str, Any], snapshot: Mapping[str, Any],
     open_rows = set(state.get('cleanup_open', ()))
     if open_rows - ({current_reservation_id} if current_reservation_id is not None else set()):
         raise FinancialError('financial_outstanding_liability')
+    cal_rows = {rid: row for rid, row in state.get('reservations', {}).items()
+        if row.get('financial', {}).get('cal_approval') is not None}
+    if cal_rows:
+        # CAL unused restorations form one linear, immutable consumed_by chain.
+        # Intermediate markers bind their immediate successor; the final
+        # unconsumed marker binds this exact candidate, or current row on replay.
+        edges: dict[str, str] = {}
+        markers: dict[str, Mapping[str, Any]] = {}
+        pending: list[str] = []
+        incoming: dict[str, int] = {rid: 0 for rid in cal_rows}
+        for rid, record in cal_rows.items():
+            if rid == current_reservation_id:
+                continue
+            event = state.get('events', {}).get(f'cancel-unused:{rid}', {})
+            marker = event.get('payload', {}).get('cal_unused_replacement', {})
+            if record.get('financial_terminal_state') != 'cancelled_unused' or not isinstance(marker, Mapping):
+                raise FinancialError('financial_amendment_batch_consumed')
+            ref = marker.get('source_path'), marker.get('source_sha256')
+            try:
+                source_payload = Source(path=ref[0], sha256=ref[1]).json()
+            except Exception as exc:
+                raise FinancialError('financial_amendment_batch_consumed') from exc
+            replacement = source_payload.get('replacement', {})
+            if (replacement.get('replaces_reservation_id') != rid
+                    or replacement.get('candidate_binding_sha256') != marker.get('candidate_binding_sha256')
+                    or marker.get('restored_funding_by_bucket') != replacement.get('funding_by_bucket')):
+                raise FinancialError('financial_amendment_batch_consumed')
+            markers[rid] = marker
+            consumed_by = marker.get('consumed_by')
+            if consumed_by is None:
+                pending.append(rid)
+            elif consumed_by in cal_rows:
+                edges[rid] = consumed_by
+                incoming[consumed_by] += 1
+            else:
+                raise FinancialError('financial_amendment_batch_consumed')
+        if current_reservation_id is not None and current_reservation_id in cal_rows:
+            endpoint = current_reservation_id
+        else:
+            if len(pending) != 1:
+                raise FinancialError('financial_amendment_batch_consumed')
+            endpoint = pending[0]
+        roots = [rid for rid in cal_rows if incoming[rid] == 0]
+        if len(roots) != 1 or any(count > 1 for count in incoming.values()):
+            raise FinancialError('financial_amendment_batch_consumed')
+        visited: set[str] = set()
+        cursor = roots[0]
+        while cursor in edges:
+            if cursor in visited:
+                raise FinancialError('financial_amendment_batch_consumed')
+            visited.add(cursor)
+            cursor = edges[cursor]
+        visited.add(cursor)
+        if cursor != endpoint or visited != set(cal_rows):
+            raise FinancialError('financial_amendment_batch_consumed')
+        for rid, marker in markers.items():
+            successor = edges.get(rid)
+            if successor is None:
+                expected_binding = snapshot.get('binding', {})
+            else:
+                successor_binding = cal_rows[successor].get('financial', {}).get('binding', {})
+                expected_binding = successor_binding
+            if marker.get('candidate_binding_sha256') != digest(expected_binding):
+                raise FinancialError('financial_amendment_batch_consumed')
     for reservation_id, record in state.get('reservations', {}).items():
-        financial = record.get('financial', {})
-        if financial.get('cal_approval') is not None:
-            # The current exact CAL reservation may revalidate its own retained
-            # exposure. Any other CAL row means this one-use authority was spent.
-            if reservation_id != current_reservation_id:
-                event = state.get('events', {}).get(f'cancel-unused:{reservation_id}', {})
-                marker = event.get('payload', {}).get('cal_unused_replacement', {})
-                replacement_source = marker.get('source_path'), marker.get('source_sha256')
-                try:
-                    replacement_payload = Source(path=replacement_source[0],
-                        sha256=replacement_source[1]).json()
-                except Exception:
-                    replacement_payload = {}
-                replacement = replacement_payload.get('replacement', {})
-                consumed_by = marker.get('consumed_by')
-                exact_replacement = (
-                    record.get('financial_terminal_state') == 'cancelled_unused'
-                    and marker.get('candidate_binding_sha256') == digest(snapshot.get('binding', {}))
-                    and replacement.get('replaces_reservation_id') == reservation_id
-                    and replacement.get('candidate_binding_sha256') == marker.get('candidate_binding_sha256')
-                    and (consumed_by is None or consumed_by == current_reservation_id
-                         or (current_reservation_id is None and consumed_by in state.get('reservations', {})))
-                    and marker.get('restored_funding_by_bucket') == replacement.get('funding_by_bucket'))
-                if not exact_replacement:
-                    raise FinancialError('financial_amendment_batch_consumed')
+        if reservation_id in cal_rows:
             continue
         existing_runs = set(record.get('child_identities', {}).values())
         if reservation_id != current_reservation_id and candidate_runs & existing_runs:

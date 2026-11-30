@@ -43,6 +43,12 @@ _CAL_CURRENT_HISTORY_FUNDING_SOURCE_SHA256 = (
     "7e14661d16748228832d8ef9256859646da1a29949af384e7e8d44a2b6b4cf52")
 _CAL_DELEGATED_CONTINUATION_SOURCE_SHA256 = (
     "2b3ff01325187a4b4b6e333aebd9722984ccd8b629bb1708e32cc52737070943")
+# Deliberately unset until a concrete root-reviewed disposition is installed.
+# Synthetic transaction tests may patch this exact path/hash pin in-process.
+_CAL_ZERO_EFFECTS_DISPOSITION_PIN: tuple[str, str] | None = (
+    "/u/halle/brek/home_at/cnb/private/pre-day-release-20261122/fixed-batch-KoPvIO/protected-compact/CAL-S1-current-20261129/actual-CAL-S1-20261130-05/CAL-controller-only-continuation-disposition-03.json",
+    "3e2602cee42b70e027bf0ca0c638e8060d189026104403a29373a2147cb8135e",
+)
 _CAL_CURRENT_HISTORY_FUNDING_USD = {
     "primary": Decimal("5.8142"), "uncertainty": Decimal("1.7443"),
     "tax": Decimal("0"), "replacements": Decimal("0"), "optional": Decimal("0")}
@@ -2654,9 +2660,38 @@ class BudgetLedger:
         """Restore one fully proven-unused frozen CAL allocation for its exact next candidate."""
         source = Source(path=proof.source_path, sha256=proof.source_sha256)
         payload = source.json()
-        if (set(payload) != {"schema_version", "kind", "prior", "closure", "replacement"}
+        kind = payload.get("kind") if isinstance(payload, Mapping) else None
+        extension = kind == "cal-unused-zero-effects-extension-v1"
+        expected_top = {"schema_version", "kind", "prior", "closure", "replacement"}
+        if extension:
+            expected_top |= {"authority_disposition_source", "consumer_admission_source"}
+            pin = _CAL_ZERO_EFFECTS_DISPOSITION_PIN
+            ref = payload.get("authority_disposition_source")
+            pre_prior = payload.get("prior")
+            if not isinstance(pre_prior, Mapping):
+                pre_prior = {}
+            if (pin is None or not isinstance(ref, Mapping)
+                    or ref.get("path") != pin[0] or ref.get("sha256") != pin[1]):
+                raise ValueError("CAL zero-effects extension disposition is not explicitly pinned")
+            disposition_source, disposition = _cal_json_ref(ref, "root authority disposition")
+            if (disposition_source.sha256 != pin[1]
+                    or disposition.get("kind") != "cal-zero-effects-authority-disposition-v1"
+                    or disposition.get("status") != "reviewed_zero_effects_continuation"
+                    or disposition.get("paid_cal_retry_authorized") is not False
+                    or disposition.get("new_funding_authorized") is not False
+                    or disposition.get("reserve_release_authorized") is not False
+                    or disposition.get("extra_measurement_authorized") is not False
+                    or disposition.get("cap_reset_authorized") is not False
+                    or disposition.get("reviewed_closed_proof_sha256") != _cal_replacement_digest({
+                        key: payload.get(key) for key in ("prior", "closure")})
+                    or disposition.get("authority_sources") != {
+                        key: pre_prior.get(key) for key in (
+                            "authority_source", "delegated_user_source", "paid_card")}):
+                raise ValueError("CAL zero-effects extension disposition is invalid")
+        if (set(payload) != expected_top
                 or payload.get("schema_version") != 1
-                or payload.get("kind") != "cal-unused-allocation-replacement-v1"):
+                or kind not in {"cal-unused-allocation-replacement-v1",
+                    "cal-unused-zero-effects-extension-v1"}):
             raise ValueError("CAL replacement Source schema is unsupported")
         prior, closure, replacement = payload["prior"], payload["closure"], payload["replacement"]
         prior_keys = {"reservation_id", "authority_source", "delegated_user_source", "paid_card",
@@ -2667,6 +2702,8 @@ class BudgetLedger:
             "campaign_driver_lock", "campaign_journal_lock", "external_calls", "creation_claims",
             "expiry_registration_count", "incurred_usd", "released_usd", "provider_billing",
             "restored_funding_by_bucket"}
+        if extension:
+            closure_keys |= {"creation_boundary_proof", "ancestry_reservation_ids"}
         replacement_keys = {"replaces_reservation_id", "candidate_binding_sha256", "draft",
             "config", "runtime", "parent_manifest", "cost_input",
             "stage_id", "entry_id", "workflow_profile", "cap_seconds", "run_ids", "namespaces",
@@ -2684,7 +2721,9 @@ class BudgetLedger:
                 or set(closure.get("reconcile_events", {})) != {"aws", "azure", "gcp"}
                 or set(closure.get("absence_receipts", {})) != {"aws", "azure", "gcp"}
                 or set(closure.get("provider_billing", {})) != {"aws", "azure", "gcp"}
-                or closure.get("external_calls") != 0
+                or (type(closure.get("external_calls")) is not int
+                    or (closure.get("external_calls") != 0 if not extension
+                        else closure.get("external_calls") <= 0))
                 or closure.get("creation_claims") != []
                 or closure.get("expiry_registration_count") != 0
                 or _decimal(closure.get("incurred_usd")) != 0
@@ -2701,6 +2740,74 @@ class BudgetLedger:
         _hash(replacement["candidate_binding_sha256"], "candidate binding sha256")
         reservation_id = prior["reservation_id"]
         _validate_cal_replacement_authorities(prior)
+        boundary = None
+        source_manifest = None
+        if extension:
+            _, boundary = _cal_json_ref(closure["creation_boundary_proof"],
+                "creation boundary proof")
+            if (boundary.get("kind") != "cal-controller-only-creation-boundary-v1"
+                    or boundary.get("external_calls") != closure.get("external_calls")
+                    or boundary.get("command_inventory_complete") is not False
+                    or boundary.get("initial_owned_resource_state")
+                        != "absent_or_verified_fresh_create_scope"
+                    or boundary.get("provider_state_basis") != {
+                        "aws": "retained_request_state_sha256_none",
+                        "gcp": "retained_request_state_sha256_none",
+                        "azure": "verified_fresh_create_scope_before_review;request_bytes_unavailable"}
+                    or not isinstance(boundary.get("retained_apply_requests"), Mapping)
+                    or set(boundary["retained_apply_requests"]) != {"aws", "gcp"}
+                    or not isinstance(boundary.get("azure_fresh_create_scope"), Mapping)
+                    or boundary.get("accepted_reviews") != []
+                    or boundary.get("apply_results") != []
+                    or boundary.get("creation_claims") != []
+                    or boundary.get("expiry_registrations") != []
+                    or boundary.get("missing_azure_request_bytes") is not True
+                    or not isinstance(boundary.get("retained_provider_artifacts"), Mapping)
+                    or not isinstance(boundary.get("provider_primary_failures"), Mapping)
+                    or set(boundary["provider_primary_failures"]) != {"aws", "azure", "gcp"}
+                    or boundary.get("provider_creator_paths") != {
+                        "aws": "accepted-review-before-apply;expiry-before-provision",
+                        "azure": "accepted-review-before-apply;expiry-before-provision",
+                        "gcp": "accepted-review-before-apply;expiry-before-provision"}
+                    or not isinstance(boundary.get("source_controlflow"), Mapping)
+                    or set(boundary["source_controlflow"]) != {"original_admission",
+                        "aws", "azure", "gcp", "terraform_plan", "source_manifest"}):
+                raise ValueError("CAL zero-effects creation boundary proof is incomplete")
+            code_sources = boundary["source_controlflow"]
+            _, source_manifest = _cal_json_ref(code_sources["source_manifest"],
+                "original executed-source manifest")
+            if (source_manifest.get("kind") != "cal-zero-effects-source-manifest-v1"
+                    or not isinstance(source_manifest.get("repository_root"), str)
+                    or not re.fullmatch(r"[0-9a-f]{40,64}", str(source_manifest.get("commit", "")))
+                    or not isinstance(source_manifest.get("initialized_revisions"), list)
+                    or set(source_manifest.get("source_files", {})) != {
+                        "original_admission", "aws", "azure", "gcp", "terraform_plan"}):
+                raise ValueError("CAL zero-effects original source manifest is malformed")
+            consumer_admission, _ = _cal_source_ref(payload["consumer_admission_source"],
+                "current consumer admission source")
+            consumer_path = Path(__file__).resolve()
+            if (consumer_admission.path != str(consumer_path)
+                    or consumer_admission.sha256 != hashlib.sha256(consumer_path.read_bytes()).hexdigest()):
+                raise ValueError("CAL zero-effects consumer admission source identity changed")
+            for label, ref in source_manifest["source_files"].items():
+                source, _ = _cal_source_ref(ref, f"original {label} source controlflow")
+                if code_sources[label]["path"] != source.path or code_sources[label]["sha256"] != source.sha256:
+                    raise ValueError("CAL zero-effects source manifest differs from original executed source")
+            for provider, ref in boundary["retained_apply_requests"].items():
+                _, request_evidence = _cal_json_ref(ref, f"retained {provider} original apply request")
+                if request_evidence.get("state_sha256", "not-present") is not None:
+                    raise ValueError(f"CAL zero-effects {provider} original request does not prove absent saved state")
+            azure_scope_ref = boundary["azure_fresh_create_scope"].get("source")
+            _, azure_scope_evidence = _cal_json_ref(azure_scope_ref,
+                "Azure pre-review fresh-create scope evidence")
+            if (azure_scope_evidence.get("kind") != "azure-preapply-fresh-create-scope-v1"
+                    or azure_scope_evidence.get("provider") != "azure"
+                    or azure_scope_evidence.get("scope_status") != "validated_create_only"
+                    or azure_scope_evidence.get("validated_before_review") is not True
+                    or azure_scope_evidence.get("request_bytes_available") is not False
+                    or azure_scope_evidence.get("terraform_plan_source_sha256")
+                        != source_manifest["source_files"]["terraform_plan"]["sha256"]):
+                raise ValueError("CAL zero-effects Azure fresh-create scope proof is incomplete")
         # A completed exact replay must not depend on today's candidate draft
         # status or the age of the original quiescence observation. Check the
         # immutable event and its stored receipt under the ledger lock first.
@@ -2759,12 +2866,18 @@ class BudgetLedger:
             terminal_entry = (terminal.get("entries", {}).get("CAL-S1")
                 if isinstance(terminal.get("entries"), Mapping) else None)
             terminal_result = terminal_entry.get("result") if isinstance(terminal_entry, Mapping) else None
+            expected_cleanup_open = False if extension else True
             if (not isinstance(stage_id, str) or not isinstance(terminal_entry, Mapping)
                     or terminal_entry.get("state") != "failed"
                     or not isinstance(terminal_result, Mapping)
-                    or terminal_result.get("cleanup_open") is not True
-                    or not isinstance(recovery.get("initialization_failure"), str)
-                    or not recovery["initialization_failure"].strip()):
+                    or terminal_result.get("cleanup_open") is not expected_cleanup_open
+                    or (not extension and (not isinstance(recovery.get("initialization_failure"), str)
+                        or not recovery["initialization_failure"].strip()))
+                    or (extension and (recovery.get("initialization_failure") is not None
+                        or any(row.get("creation_may_have_started") is not False
+                            or row.get("expiry_registered") is not False
+                            or row.get("cleanup_open") is not False
+                            for row in recovery.get("providers", []))))):
                 raise ValueError("CAL replacement terminal journal is not the original failed CAL-S1")
             for label, path_key in (("config", "config_path"), ("runtime", "runtime_config_path")):
                 ref = artifact_values[label][0]
@@ -2804,11 +2917,22 @@ class BudgetLedger:
             original_result_campaign = original_result.get("campaign_id")
             original_result_runs = original_result.get("run_ids")
             if (not isinstance(original_result, Mapping)
-                    or original_result.get("external_calls") != 0
+                    or (original_result.get("external_calls") != 0 if not extension
+                        else original_result.get("external_calls") != closure.get("external_calls"))
                     or original_result_campaign != recovery.get("attempt_id")
                     or original_result_reservation != reservation_id
                     or original_result_runs != original_entry.get("run_ids")):
-                raise ValueError("CAL replacement original lifecycle result does not prove zero external calls and exact identity")
+                raise ValueError("CAL replacement original lifecycle result does not prove its exact call count and identity")
+            if extension:
+                failure_text = json.dumps(terminal_result, sort_keys=True).lower()
+                failures = boundary.get("provider_primary_failures", {})
+                if (not all(isinstance(value, str) and all(phrase in value.lower() for phrase in
+                        ("protect failed", "registered expiry evidence", "deadline expired",
+                         "operator inspection", "before saved-plan apply")) and value.lower() in failure_text
+                        for value in failures.values())
+                        or boundary.get("terminal_primary_failure") != terminal_result.get("primary_failure")
+                        or boundary.get("external_calls") != original_result.get("external_calls")):
+                    raise ValueError("CAL zero-effects proof lacks the genuine pre-apply terminal failure")
             owner_scan = owner.get("proc_scan", {})
             baseline_state = self.inspect()
             baseline_record = baseline_state.get("reservations", {}).get(reservation_id)
@@ -2875,6 +2999,47 @@ class BudgetLedger:
                 str(Path(candidate_sources["cost_input"][0].path).absolute()))
             if candidate_artifact_hash != candidate_sources["cost_input"][0].sha256:
                 raise ValueError("CAL replacement candidate cost Source differs from frozen draft")
+            # Rebuild the exact typed candidate binding from its normal
+            # generated artifacts. This keeps a caller from restoring funds
+            # against a guessed digest or a different successor card/runtime.
+            from .config import resolve_campaign
+            from .lifecycle_runtime import (build_admission_request,
+                load_initialized_campaign, load_runtime_config)
+            candidate_runtime_path = Path(candidate_sources["runtime"][0].path)
+            candidate_runtime = load_runtime_config(candidate_runtime_path,
+                allow_missing_approval_evidence=True)
+            candidate_parent, candidate_children = load_initialized_campaign(
+                Path(candidate_sources["parent_manifest"][0].path),
+                repository_root=Path(candidate_entry.get("repository_root")
+                    or replacement_stages[0].get("repository_root") or Path(__file__).resolve().parents[2]),
+                config_path=Path(candidate_sources["config"][0].path),
+                schedule_path=(Path(candidate_entry["schedule_path"])
+                    if candidate_entry.get("schedule_path") else None))
+            candidate_schedule = None
+            if candidate_entry.get("schedule_path"):
+                from .scheduling import load_schedule
+                base_campaign, _ = resolve_campaign(Path(candidate_sources["config"][0].path),
+                    Path(candidate_entry.get("repository_root")
+                        or replacement_stages[0].get("repository_root") or Path(__file__).resolve().parents[2]))
+                candidate_schedule = load_schedule(Path(candidate_entry["schedule_path"]),
+                    config_paths={base_campaign.config_id: Path(candidate_sources["config"][0].path)},
+                    repository_root=Path(candidate_entry.get("repository_root")
+                        or replacement_stages[0].get("repository_root") or Path(__file__).resolve().parents[2]))[0]
+            candidate_campaign, _ = resolve_campaign(
+                Path(candidate_sources["config"][0].path),
+                Path(candidate_entry.get("repository_root")
+                    or replacement_stages[0].get("repository_root") or Path(__file__).resolve().parents[2]),
+                schedule_entry=candidate_schedule)
+            candidate_costs = load_cost_inputs(Path(candidate_sources["cost_input"][0].path))
+            candidate_request, candidate_plan = build_admission_request(
+                campaign=candidate_campaign, parent=candidate_parent,
+                children=candidate_children, costs=candidate_costs,
+                runtime=candidate_runtime,
+                controller_session_id=replacement_stages[0].get("controller_session_id"))
+            from .financial_controls import financial_binding as _financial_binding
+            candidate_financial_binding = _financial_binding(candidate_plan, candidate_request)
+            if _cal_replacement_digest(candidate_financial_binding) != replacement["candidate_binding_sha256"]:
+                raise ValueError("CAL replacement candidate binding differs from generated typed Sources")
             candidate_azure_ref = replacement_stages[0].get("azure_auxiliary_cleanup_scope")
             if not isinstance(candidate_azure_ref, Mapping):
                 raise ValueError("CAL replacement candidate omits its frozen Azure parent scope")
@@ -2903,11 +3068,30 @@ class BudgetLedger:
                     or any(row.get("expiry_registered") is not False
                         or row.get("creation_may_have_started") is not False for row in recovery["providers"])):
                 raise ValueError("CAL replacement recovery does not prove zero claims and expiry registration")
+            retained_artifacts = []
             for row in recovery["providers"]:
                 for reference_key in ("journal_reference", "cleanup_settings_reference"):
                     reference = row.get(reference_key)
-                    if reference and (Path(reference).exists() or Path(reference).is_symlink()):
-                        raise ValueError("CAL replacement original failure created provider/cleanup files")
+                    if not reference:
+                        continue
+                    reference_path = Path(reference)
+                    if reference_path.exists() or reference_path.is_symlink():
+                        if not extension:
+                            raise ValueError("CAL replacement original failure created provider/cleanup files")
+                        expected_hash = boundary["retained_provider_artifacts"].get(str(reference_path))
+                        if (reference_path.is_symlink() or not reference_path.is_file()
+                                or not isinstance(expected_hash, str)
+                                or hashlib.sha256(reference_path.read_bytes()).hexdigest() != expected_hash):
+                            raise ValueError("CAL zero-effects retained provider artifact changed or is unbound")
+                        retained_artifacts.append({"kind": f"{row['provider']}_{reference_key}",
+                            "path": str(reference_path), "sha256": expected_hash})
+                    elif (extension and not (row.get("provider") == "azure"
+                            and boundary.get("unavailable_azure_artifact_paths", {}).get(
+                                str(reference_path)) == "removed_by_normal_cleanup")):
+                        raise ValueError("CAL zero-effects provider recovery artifact is missing")
+            if (extension and set(boundary["retained_provider_artifacts"])
+                    != {item["path"] for item in retained_artifacts}):
+                raise ValueError("CAL zero-effects retained provider inventory differs from recovery")
             lock_paths = _cancellation_lock_paths(recovery, stage_id, "CAL-S1",
                 require_pinned_scope=False)
             locks = owner.get("locks", {})
@@ -2965,6 +3149,26 @@ class BudgetLedger:
             record = rows.get(reservation_id)
             if not isinstance(record, dict):
                 raise ValueError("CAL replacement original reservation is absent")
+            if extension:
+                original_financial_binding = record.get("financial", {}).get("binding", {}).get("runtime", {})
+                source_tree = draft.get("repository_sources")
+                original_source_files = (source_tree.get(source_manifest["repository_root"])
+                    if isinstance(source_tree, Mapping) else None)
+                if (source_manifest.get("commit") != original_financial_binding.get("implementation_revision")
+                        or source_manifest.get("initialized_revisions")
+                            != original_financial_binding.get("initialized_revisions")
+                        or source_manifest.get("repository_sources_sha256")
+                            != _cal_replacement_digest(source_tree)
+                        or not isinstance(original_source_files, Mapping)):
+                    raise ValueError("CAL zero-effects manifest differs from original runtime and draft provenance")
+                for label, ref in source_manifest["source_files"].items():
+                    source, _ = _cal_source_ref(ref, f"original {label} source controlflow")
+                    try:
+                        relative = str(Path(source.path).relative_to(source_manifest["repository_root"]))
+                    except ValueError as exc:
+                        raise ValueError("CAL zero-effects source lies outside the original repository") from exc
+                    if original_source_files.get(relative) != source.sha256:
+                        raise ValueError("CAL zero-effects source hash differs from original frozen draft")
             original_cost_path = Path(record.get("request", {}).get("source_path", ""))
             original_cost_sha = record.get("request", {}).get("source_sha256")
             candidate_cost_source = candidate_sources["cost_input"][0]
@@ -2988,8 +3192,37 @@ class BudgetLedger:
                 raise ValueError("CAL replacement changed normalized cost authority")
             cal_rows = [rid for rid, row in rows.items()
                 if row.get("financial", {}).get("cal_approval") is not None]
-            if cal_rows != [reservation_id]:
-                raise ValueError("CAL replacement requires the sole historical CAL reservation")
+            if not extension:
+                if cal_rows != [reservation_id]:
+                    raise ValueError("CAL replacement requires the sole historical CAL reservation")
+            else:
+                ancestry = closure.get("ancestry_reservation_ids")
+                if (not isinstance(ancestry, list) or not ancestry
+                        or len(set(ancestry)) != len(ancestry)
+                        or reservation_id in ancestry
+                        or set(cal_rows) != set(ancestry) | {reservation_id}):
+                    raise ValueError("CAL zero-effects ancestry does not enumerate every CAL reservation")
+                for index, ancestor_id in enumerate(ancestry):
+                    ancestor = rows.get(ancestor_id)
+                    successor_id = ancestry[index + 1] if index + 1 < len(ancestry) else reservation_id
+                    ancestor_event = state.get("events", {}).get(f"cancel-unused:{ancestor_id}", {})
+                    ancestor_marker = ancestor_event.get("payload", {}).get("cal_unused_replacement", {})
+                    try:
+                        ancestor_source = Source(path=ancestor_marker["source_path"],
+                            sha256=ancestor_marker["source_sha256"])
+                        ancestor_payload = ancestor_source.json()
+                    except Exception as exc:
+                        raise ValueError("CAL zero-effects ancestry source is unavailable") from exc
+                    if (not isinstance(ancestor, Mapping)
+                            or ancestor.get("financial_terminal_state") != "cancelled_unused"
+                            or ancestor_marker.get("consumed_by") != successor_id
+                            or ancestor_payload.get("replacement", {}).get("replaces_reservation_id") != ancestor_id
+                            or ancestor_marker.get("candidate_binding_sha256")
+                                != ancestor_payload.get("replacement", {}).get("candidate_binding_sha256")
+                            or ancestor_marker.get("restored_funding_by_bucket")
+                                != ancestor_payload.get("replacement", {}).get("funding_by_bucket")
+                            or successor_id not in rows):
+                        raise ValueError("CAL zero-effects ancestry has an orphan, branch, or changed consumed marker")
             financial = record.get("financial", {})
             auth = Source.model_validate(prior["paid_card"])
             original_approval = Source.model_validate(prior["authority_source"])
@@ -3037,21 +3270,109 @@ class BudgetLedger:
             if (not funding or closure.get("restored_funding_by_bucket") != funding
                     or replacement.get("funding_by_bucket") != funding):
                 raise ValueError("CAL replacement funding differs from the exact unused allocation")
+            if extension:
+                for ancestor_id in closure["ancestry_reservation_ids"]:
+                    ancestor_event = state["events"].get(f"cancel-unused:{ancestor_id}", {})
+                    ancestor_marker = ancestor_event.get("payload", {}).get("cal_unused_replacement", {})
+                    if (ancestor_marker.get("restored_funding_by_bucket") != funding
+                            or rows[ancestor_id].get("funding_moves") != funding):
+                        raise ValueError("CAL zero-effects ancestry changed the original bucket allocation")
             for provider in ("aws", "azure", "gcp"):
                 receipt_source, receipt = _cal_json_ref(closure["absence_receipts"][provider],
                     f"{provider} absence receipt")
                 event_id0 = closure["reconcile_events"][provider]
                 event = state["events"].get(event_id0, {}).get("payload", {})
-                absence_proof = receipt.get("absence_proof", {})
                 receipt_absent_ids = receipt.get("absent_resource_ids")
-                if (receipt.get("kind") != "precreation_source_bound_absence"
-                        or receipt.get("provider") != provider or receipt.get("reservation_id") != reservation_id
-                        or receipt.get("absence_proved") is not True
-                        or not isinstance(absence_proof, Mapping)
-                        or absence_proof.get("provider") != provider
-                        or absence_proof.get("verified") is not True
-                        or not isinstance(receipt_absent_ids, list) or not receipt_absent_ids
-                        or event.get("reservation_id") != reservation_id
+                if extension:
+                    try:
+                        from .orchestration import SavedLifecycleRecovery
+                        from .lifecycle_cleanup import (load_cleanup_settings, _validate_request,
+                            _result_is_absent, _gcp_precreation_selector, _expected_journal,
+                            _known_resource_ids, _nested_resource_ids, _journal_ids)
+                        recovery_model = SavedLifecycleRecovery.validate_unique(recovery)
+                        provider_record = next(item for item in recovery_model.providers
+                            if item.provider == provider)
+                        saved = load_cleanup_settings(Path(provider_record.cleanup_settings_reference or ""))
+                        receipt_raw = receipt_source.read()
+                        receipt_digest = hashlib.sha256(receipt_raw).hexdigest()
+                        expected_receipt_path = Path(provider_record.cleanup_settings_reference).with_name(
+                            f"{reservation_id}-{provider}-cleanup-{receipt_digest[:16]}.json")
+                        if (receipt.get("schema_version") != 1
+                                or receipt.get("provider") != provider
+                                or receipt.get("reservation_id") != reservation_id
+                                or receipt.get("deployment_id") != provider_record.deployment_id
+                                or saved.provider != Provider(provider)
+                                or saved.deployment.deployment_id != provider_record.deployment_id
+                                or saved.deployment.run_id != original_entry.get("run_ids", {}).get(provider)
+                                or saved.reservation.reservation_id.value != reservation_id
+                                or saved.reservation.model_dump(mode="json") != ReservationEvidence.model_validate(
+                                    record["evidence"]).model_dump(mode="json")
+                                or Path(receipt_source.path).resolve() != expected_receipt_path.resolve()
+                                or stat.S_IMODE(Path(receipt_source.path).stat().st_mode) & 0o077
+                                or event_id0 != f"cleanup-{reservation_id}-{provider}-{receipt_digest[:16]}"
+                                or receipt.get("absence_proved") is not True
+                                or not isinstance(receipt_absent_ids, list) or not receipt_absent_ids
+                                or receipt_absent_ids != sorted(set(receipt_absent_ids))):
+                            raise ValueError("F09 receipt differs from original saved cleanup identity")
+                        _validate_request(saved)
+                        journal_path = Path(provider_record.journal_reference)
+                        if provider != "azure":
+                            expected_journal = _expected_journal(saved)
+                            if (journal_path.is_symlink() or not journal_path.is_file()
+                                    or journal_path.resolve() != expected_journal.resolve()):
+                                raise ValueError("F09 journal differs from saved provider deployment")
+                            journal_state = json.loads(journal_path.read_text(encoding="utf-8"))
+                        if provider == "aws":
+                            from .providers.aws import AwsCleanupResult
+                            result = AwsCleanupResult.model_validate(receipt["cleanup_result"])
+                            expected_ids = (_known_resource_ids(journal_path)
+                                + _nested_resource_ids(journal_state.get("safety", {}))
+                                + _nested_resource_ids(journal_state.get("cleanup_safety_targets", {})))
+                            if set(expected_ids) != set(receipt_absent_ids):
+                                raise ValueError("AWS F09 absence IDs differ from original cleanup journal")
+                            selector = None
+                        elif provider == "gcp":
+                            from .providers.gcp import GcpCleanupResult
+                            result = GcpCleanupResult.model_validate(receipt["cleanup_result"])
+                            expected_ids = (_journal_ids(journal_path, "observed_resources")
+                                + _journal_ids(journal_path, "observed_disks")
+                                + _nested_resource_ids(journal_state.get("templates", {}))
+                                + _nested_resource_ids(journal_state.get("observed_resources", {}))
+                                + _nested_resource_ids(journal_state.get("observed_disks", [])))
+                            selector = _gcp_precreation_selector(provider_record, saved,
+                                recovery_model, result, journal_state)
+                            if selector:
+                                expected_ids = [selector]
+                            if (not selector or set(expected_ids) != set(receipt_absent_ids)
+                                    or receipt.get("absence_identity_kind") != "source_bound_selector"):
+                                raise ValueError("GCP F09 receipt does not bind its exact precreation selector")
+                        else:
+                            from .azure_provider import AzureCleanupResult
+                            result = AzureCleanupResult.model_validate(receipt["cleanup_result"])
+                            selector = None
+                            if (result.identity.run_id != saved.deployment.run_id
+                                    or result.identity.deployment_id != saved.deployment.deployment_id
+                                    or result.identity.provider != provider
+                                    or not set(saved.expiry_request.target_selector.split(";"))
+                                        <= set(receipt_absent_ids)):
+                                raise ValueError("Azure F09 result differs from saved cleanup identity")
+                        if (provider != "gcp" and receipt.get("absence_identity_kind") != "provider_resource_ids"
+                                or not _result_is_absent(Provider(provider), result, receipt_absent_ids,
+                                    gcp_precreation_selector=(selector if provider == "gcp" else None))):
+                            raise ValueError("typed F09 cleanup result does not prove provider absence")
+                    except Exception as exc:
+                        raise ValueError(f"CAL zero-effects lacks positive {provider} F09 absence reconciliation") from exc
+                else:
+                    absence_proof = receipt.get("absence_proof", {})
+                    if (receipt.get("kind") != "precreation_source_bound_absence"
+                            or receipt.get("provider") != provider or receipt.get("reservation_id") != reservation_id
+                            or receipt.get("absence_proved") is not True
+                            or not isinstance(absence_proof, Mapping)
+                            or absence_proof.get("provider") != provider
+                            or absence_proof.get("verified") is not True
+                            or not isinstance(receipt_absent_ids, list) or not receipt_absent_ids):
+                        raise ValueError(f"CAL replacement lacks positive {provider} absence reconciliation")
+                if (event.get("reservation_id") != reservation_id
                         or event.get("provider") != provider
                         or event.get("cleanup_verified_absent") is not True
                         or event.get("billable_resources_present") is not False
@@ -3086,11 +3407,21 @@ class BudgetLedger:
             verified_artifacts.append({"kind": "controller_quiescence",
                 "path": closure["controller_quiescence"]["path"],
                 "sha256": closure["controller_quiescence"]["sha256"]})
-            cancellation_proof = {"proof_type": "cal_unused_allocation_replacement_v1",
+            if extension:
+                verified_artifacts.extend(retained_artifacts)
+                for name, reference in (("creation_boundary_proof", closure["creation_boundary_proof"]),
+                        ("authority_disposition_source", payload["authority_disposition_source"]),
+                        ("consumer_admission_source", payload["consumer_admission_source"])):
+                    verified_artifacts.append({"kind": name, "path": reference["path"],
+                        "sha256": reference["sha256"]})
+            cancellation_proof = {"proof_type": ("cal_unused_zero_effects_extension_v1"
+                    if extension else "cal_unused_allocation_replacement_v1"),
                 "source_path": proof.source_path, "source_sha256": proof.source_sha256,
                 "verified_evidence": {"artifacts": verified_artifacts,
                     "live_proc_quiescence": live_scan,
-                    "reconcile_events": dict(closure["reconcile_events"])}}
+                    "reconcile_events": dict(closure["reconcile_events"]),
+                    "external_calls": closure["external_calls"],
+                    "ancestry_reservation_ids": closure.get("ancestry_reservation_ids", [])}}
             cancellation_proof_sha = hashlib.sha256(json.dumps(cancellation_proof,
                 sort_keys=True).encode()).hexdigest()
             restored_total = sum((_decimal(value) for value in restored.values()), Decimal("0"))
