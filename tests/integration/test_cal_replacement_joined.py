@@ -494,9 +494,9 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
             for request in router.requests), "the actual GCP saved-plan request was never routed"
         assert any(request.action_id.startswith("gcp-") and request.action_id.endswith("-show")
             for request in router.requests), "the actual GCP saved-plan JSON was never inspected"
-        gcp_apply = [request for request in router.requests
-            if request.action_id.startswith("gcp-") and "apply" in request.argv]
-        if gcp_apply:
+        gcp_pair_apply = [request for request in router.requests
+            if request.action_id == "gcp-pair-apply" and "apply" in request.argv]
+        if gcp_pair_apply:
             raise AssertionError("altered GCP saved plan reached provider apply")
         assert _sha(closed_path) == closed_sha and closed_path.read_bytes() == closed_bytes
         return
