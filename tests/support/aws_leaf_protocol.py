@@ -59,6 +59,7 @@ class AwsLeafProtocol:
         self._plans: dict[str, tuple[Path, str, dict]] = {}
         self._pair_variables_binding: tuple[Path, str] | None = None
         self._expiry_starts: dict[str, dict] = {}
+        self._expiry_role_boundaries: dict[str, tuple[str, str | None]] = {}
 
     @staticmethod
     def _plan_for(root: Path, variables: dict) -> dict:
@@ -169,6 +170,22 @@ class AwsLeafProtocol:
                 "document_version": argument("--document-version"),
                 "parameters": parameters}
             return result
+        if request.action_id == "aws-iam-get-role":
+            argv = request.argv
+            if (len(argv) < 4 or argv[1:3] != ["iam", "get-role"]
+                    or "--role-name" not in argv):
+                raise ValueError("AWS IAM boundary readback request is malformed")
+            role_name = argv[argv.index("--role-name") + 1]
+            matches = [boundary for expected_name, boundary in
+                self._expiry_role_boundaries.values() if expected_name == role_name]
+            if len(matches) != 1 or matches[0] is None:
+                raise ValueError("AWS IAM boundary readback has no matching reviewed safety plan")
+            now = self.context.clock()
+            return CommandResult(action_id=request.action_id, outcome="succeeded",
+                started_at=now, finished_at=now, duration_seconds=0.0, exit_code=0,
+                stdout=json.dumps({"Role": {"RoleName": role_name,
+                    "PermissionsBoundary": {"PermissionsBoundaryArn": matches[0]}}}, sort_keys=True),
+                stderr="")
         if (request.action_id.startswith("aws-expiry-confirm-")
                 and not request.action_id.startswith("aws-expiry-confirm-cancel-")):
             region = request.action_id.removeprefix("aws-expiry-confirm-")
@@ -214,6 +231,12 @@ class AwsLeafProtocol:
             variables_bytes = variables_path.read_bytes()
             variables = json.loads(variables_bytes)
             plan = self._plan_for(root, variables)
+            if root.name == "safety":
+                role = next(row["change"]["after"] for row in plan["resource_changes"]
+                    if row["address"] == "aws_iam_role.expiry")
+                region = str(variables["region"])
+                self._expiry_role_boundaries[region] = (str(role["name"]),
+                    variables.get("expiry_role_permissions_boundary_arn"))
             if root.name == "pair" and request.action_id == "aws-pair-apply-plan":
                 self._pair_variables_binding = (variables_path.resolve(), hashlib.sha256(variables_bytes).hexdigest())
             source_hashes = []
