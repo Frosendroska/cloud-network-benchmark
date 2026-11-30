@@ -257,6 +257,9 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
     class StageUuidProxy:
         registered = False
 
+        def __getattr__(self, name):
+            return getattr(real_uuid_module, name)
+
         def uuid4(self):
             nonlocal expected_stage_id
             value = real_uuid_module.uuid4()
