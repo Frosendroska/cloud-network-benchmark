@@ -1146,6 +1146,8 @@ def test_cal_s1_frozen_activation_reaches_f11_with_synthetic_sources_only(
     from cloud_network_benchmark.financial_controls import financial_binding
     from cloud_network_benchmark.validation_profiles import CALIBRATION_PROFILE
     from cloud_network_benchmark.admission import BudgetLedger, load_cost_inputs
+    from cloud_network_benchmark.contracts.admission import ExpiryEvidence, ExpiryRequest
+    from cloud_network_benchmark.contracts.common import Evidence, Provider, StructuredEvidence
 
     settings=operator_settings(tmp_path,repository_root,monkeypatch)
     now=datetime.now(timezone.utc).replace(microsecond=0)
@@ -1276,11 +1278,79 @@ def test_cal_s1_frozen_activation_reaches_f11_with_synthetic_sources_only(
         fc.validate_paid_financial_plan(p,req,scope_id=stage['scope_id'],now=now)
         result=book.reserve(req,plan=p)
         assert result.status=='reserved',result
+        reservation_id=result.evidence.reservation_id.value
+        registration_fit=book.check_stage_fit(reservation_id,stage='registration',remaining=p.allowance)
+        assert registration_fit.eligible,registration_fit
+        expiry_requests=[]
+        expiry_evidence=[]
+        for provider,run_id in p.child_identities.items():
+            provider_enum=Provider(provider)
+            trigger=result.evidence.expires_at.value-timedelta(
+                seconds=p.allowance.provider_leads_seconds[provider])
+            action='deallocate' if provider_enum is Provider.AZURE else 'stop'
+            expiry_request=ExpiryRequest(schema_version=2,run_id=run_id,
+                deployment_id=f'{run_id}-deployment',provider=provider_enum,action=action,
+                expires_at=Evidence[datetime](value=trigger),
+                reservation_id=Evidence[str](value=reservation_id),
+                resource_namespace=p.namespaces[provider],target_selector=f'SYNTHETIC-{provider}')
+            expiry_requests.append(expiry_request)
+            expiry_evidence.append(ExpiryEvidence(schema_version=2,run_id=run_id,
+                deployment_id=expiry_request.deployment_id,provider=provider_enum,action=action,
+                state='registered',registration_id=Evidence[str](value=f'SYNTHETIC-{provider}-expiry'),
+                registered_at=Evidence[datetime](value=now),expires_at=Evidence[datetime](value=trigger),
+                target_selector=expiry_request.target_selector,
+                provider_metadata=StructuredEvidence(value={'fixture':'synthetic registration boundary'})))
+        creation_fit=book.claim_creation(reservation_id,provider=Provider.AWS,
+            expiry_requests=expiry_requests,expiry_evidence=expiry_evidence)
+        assert creation_fit.eligible and creation_fit.creation_granted,creation_fit
+        retained_state=book.inspect()
+        retained_record=retained_state['reservations'][reservation_id]
+        assert retained_record['creation_claims']==['aws']
+        current_financial=retained_record['financial']
+        shared_snapshot={**current_financial,'gross_eur':'0','cash_eur':'0',
+            'providers_eur':dict.fromkeys(current_financial['providers_eur'],'0')}
+        from decimal import Decimal
+        remaining_usd=sum((Decimal(value) for value in retained_state['funding_remaining'].values()),Decimal('0'))
+        with pytest.raises(fc.FinancialError,match='financial_outstanding_liability'):
+            fc.check_shared_finances({**retained_state,
+                'cleanup_open':['SYNTHETIC-UNRELATED-PREDECESSOR']},shared_snapshot,
+                remaining_usd=remaining_usd,current_reservation_id=reservation_id)
+        with pytest.raises(fc.FinancialError,match='financial_outstanding_liability'):
+            fc.check_shared_finances({**retained_state,
+                'cleanup_blocked':['SYNTHETIC-UNRELATED-PREDECESSOR']},shared_snapshot,
+                remaining_usd=remaining_usd,current_reservation_id=reservation_id)
+        with pytest.raises(fc.FinancialError,match='financial_amendment_batch_consumed'):
+            fc.check_shared_finances({**retained_state,'cleanup_open':[]},shared_snapshot,
+                remaining_usd=remaining_usd)
         reserved.append((book,result))
     activated=activate_prepared_stage(stage,settings,repository_root,preflight=preflight)
     assert activated['status']=='READY_FOR_ADMISSION'
     assert len(reserved)==1 and len(reserved[0][0].inspect()['reservations'])==1
     assert reserved[0][0].inspect()['funding_remaining']=={'primary':'329.79','tax':'20','uncertainty':'25','replacements':'0'}
+
+
+def test_precreation_cleanup_scope_includes_only_frozen_calibration_profile():
+    from cloud_network_benchmark.precreation_cleanup import _entry, _supported_entry_scope
+
+    assert _entry({"stages": [{"stage_id": "cal-1", "stage": "calibration",
+        "entries": [{"entry_id": "CAL-S1"}]}]}, "cal-1", "CAL-S1")["entry_id"] == "CAL-S1"
+    assert _supported_entry_scope(entry_id="CAL-S1", mode="calibration",
+        scenario="same_zone", workflow_profile="all_cloud_calibration_v1",
+        cap_seconds=5100, selected={"aws", "azure", "gcp"})
+    for kwargs in (
+            {"cap_seconds": 5101},
+            {"workflow_profile": "other"},
+            {"scenario": "cross_zone"},
+            {"selected": {"aws", "gcp"}},
+            {"entry_id": "V-S1"}):
+        actual = {"entry_id": "CAL-S1", "mode": "calibration", "scenario": "same_zone",
+            "workflow_profile": "all_cloud_calibration_v1", "cap_seconds": 5100,
+            "selected": {"aws", "azure", "gcp"}}
+        actual.update(kwargs)
+        assert not _supported_entry_scope(**actual)
+    with pytest.raises(ValueError, match="frozen S1/S3 acceptance or CAL-S1"):
+        _entry({"stages": [{"stage_id": "cal-1", "stage": "acceptance",
+            "entries": [{"entry_id": "CAL-S1"}]}]}, "cal-1", "CAL-S1")
 
 
 def test_generated_week_freezes_the_bounded_source_hashed_pair_policy(repository_root, tmp_path, monkeypatch, request):

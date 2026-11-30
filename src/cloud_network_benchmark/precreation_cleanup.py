@@ -16,6 +16,17 @@ from .campaign_draft import load_and_verify_draft
 _RECOVERY_FLAGS = ("expiry_registered", "creation_may_have_started")
 
 
+def _supported_entry_scope(*, entry_id: str, mode: str, scenario: str,
+                           workflow_profile: str, cap_seconds: int,
+                           selected: set[str]) -> bool:
+    if (entry_id in {"V-S1", "V-S3"} and mode == "acceptance"
+            and scenario in {"same_zone", "placement_optimization"}):
+        return True
+    return (entry_id == "CAL-S1" and mode == "calibration"
+        and scenario == "same_zone" and workflow_profile == "all_cloud_calibration_v1"
+        and cap_seconds == 5100 and selected == {"aws", "azure", "gcp"})
+
+
 def _canonical(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
 
@@ -42,8 +53,10 @@ def _entry(draft: dict[str, Any], stage_id: str, entry_id: str) -> dict[str, Any
     entries = [row for row in stages[0].get("entries", []) if row.get("entry_id") == entry_id]
     if len(entries) != 1:
         raise ValueError("frozen source entry is missing or ambiguous")
-    if entry_id not in {"V-S1", "V-S3"} or stages[0].get("stage") != "acceptance":
-        raise ValueError("precreation cleanup supports only the frozen S1/S3 acceptance entries")
+    acceptance_entry = entry_id in {"V-S1", "V-S3"} and stages[0].get("stage") == "acceptance"
+    calibration_entry = entry_id == "CAL-S1" and stages[0].get("stage") == "calibration"
+    if not (acceptance_entry or calibration_entry):
+        raise ValueError("precreation cleanup supports only frozen S1/S3 acceptance or CAL-S1 calibration entries")
     return entries[0]
 
 
@@ -269,7 +282,11 @@ def build_precreation_context(*, draft_path: Path, stage_id: str, entry_id: str,
     campaign, _ = resolve_campaign(Path(config_path), Path(repository_root))
     mode = getattr(campaign.mode, "value", campaign.mode)
     scenario = getattr(campaign.scenario, "value", campaign.scenario)
-    if (mode != "acceptance" or scenario not in {"same_zone", "placement_optimization"}
+    admission = campaign.admission
+    workflow_profile = getattr(admission.workflow_profile, "value", admission.workflow_profile)
+    cap_seconds = admission.lifetime_cap_seconds
+    if (not _supported_entry_scope(entry_id=entry_id, mode=mode, scenario=scenario,
+            workflow_profile=workflow_profile, cap_seconds=cap_seconds, selected=selected)
             or campaign.config_source.sha256 != entry["config_sha256"]):
         raise ValueError("frozen config is outside the bounded acceptance recovery scope")
     runtime = load_runtime_config(Path(runtime_path), selected_providers=selected)

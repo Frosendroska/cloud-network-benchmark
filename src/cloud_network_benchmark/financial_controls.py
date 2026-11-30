@@ -2340,24 +2340,67 @@ def _validate_o2_batch_identity(prior_financials: list[Mapping[str, Any]],
                 raise FinancialError('financial_amendment_batch_consumed')
 
 
-def _validate_cal_history(state: Mapping[str, Any], snapshot: Mapping[str, Any]) -> None:
+def _validate_cal_history(state: Mapping[str, Any], snapshot: Mapping[str, Any], *,
+                          current_reservation_id: str | None = None) -> None:
     """Keep CAL a single source-bound use of the same cumulative ledger."""
     approval = snapshot.get('cal_approval')
     authority_sha = snapshot.get('authority', {}).get('sha256')
     if not isinstance(approval, Mapping) or not isinstance(authority_sha, str):
         raise FinancialError('financial_amendment_invalid')
-    if state.get('cleanup_open') or state.get('cleanup_blocked') or state.get('budget_blocked'):
+    if state.get('cleanup_blocked') or state.get('budget_blocked'):
         raise FinancialError('financial_outstanding_liability')
     card = FinancialAuthorization.model_validate(Source.model_validate(snapshot['authority']).json())
     candidate_runs = set(card.entries[0].get('run_ids', {}).values())
-    for record in state.get('reservations', {}).values():
+    current = None
+    if current_reservation_id is not None:
+        current = state.get('reservations', {}).get(current_reservation_id)
+        if not isinstance(current, Mapping):
+            raise FinancialError('financial_ledger_invalid')
+        financial = current.get('financial', {})
+        binding = snapshot.get('binding', {})
+        if (current.get('reservation_id') != current_reservation_id
+                or financial.get('authority') != snapshot.get('authority')
+                or financial.get('cal_approval') != approval
+                or financial.get('binding') != binding
+                or financial.get('scope_id') != snapshot.get('scope_id')
+                or financial.get('batch_id') != snapshot.get('batch_id')
+                or financial.get('stage_id') != snapshot.get('stage_id')
+                or current.get('child_identities') != binding.get('run_ids')
+                or current.get('plan', {}).get('namespaces') != binding.get('namespaces')
+                or set(current.get('plan', {}).get('providers', ())) != set(binding.get('run_ids', {}))):
+            raise FinancialError('financial_scope_mismatch')
+    open_rows = set(state.get('cleanup_open', ()))
+    if open_rows - ({current_reservation_id} if current_reservation_id is not None else set()):
+        raise FinancialError('financial_outstanding_liability')
+    for reservation_id, record in state.get('reservations', {}).items():
         financial = record.get('financial', {})
         if financial.get('cal_approval') is not None:
-            # This route is exactly one CAL-S1 parent for the shared batch; a
-            # second card cannot turn the same opt-in into a repeated attempt.
-            raise FinancialError('financial_amendment_batch_consumed')
+            # The current exact CAL reservation may revalidate its own retained
+            # exposure. Any other CAL row means this one-use authority was spent.
+            if reservation_id != current_reservation_id:
+                event = state.get('events', {}).get(f'cancel-unused:{reservation_id}', {})
+                marker = event.get('payload', {}).get('cal_unused_replacement', {})
+                replacement_source = marker.get('source_path'), marker.get('source_sha256')
+                try:
+                    replacement_payload = Source(path=replacement_source[0],
+                        sha256=replacement_source[1]).json()
+                except Exception:
+                    replacement_payload = {}
+                replacement = replacement_payload.get('replacement', {})
+                consumed_by = marker.get('consumed_by')
+                exact_replacement = (
+                    record.get('financial_terminal_state') == 'cancelled_unused'
+                    and marker.get('candidate_binding_sha256') == digest(snapshot.get('binding', {}))
+                    and replacement.get('replaces_reservation_id') == reservation_id
+                    and replacement.get('candidate_binding_sha256') == marker.get('candidate_binding_sha256')
+                    and (consumed_by is None or consumed_by == current_reservation_id
+                         or (current_reservation_id is None and consumed_by in state.get('reservations', {})))
+                    and marker.get('restored_funding_by_bucket') == replacement.get('funding_by_bucket'))
+                if not exact_replacement:
+                    raise FinancialError('financial_amendment_batch_consumed')
+            continue
         existing_runs = set(record.get('child_identities', {}).values())
-        if candidate_runs & existing_runs:
+        if reservation_id != current_reservation_id and candidate_runs & existing_runs:
             raise FinancialError('financial_scope_mismatch')
 
 
@@ -3863,14 +3906,16 @@ def derive_record_exposures_eur(state: Mapping[str, Any], *, scope_id: str,
     return rows
 
 
-def check_shared_finances(state: dict, snapshot: dict, *, remaining_usd: Decimal) -> None:
+def check_shared_finances(state: dict, snapshot: dict, *, remaining_usd: Decimal,
+                          current_reservation_id: str | None = None) -> None:
     """Called under the SAME exclusive ledger lock as the USD reservation."""
     records = list(state['reservations'].values())
     exposures = derive_record_exposures_eur(state, scope_id=state['scope_id'], rate=amount(snapshot['rate']))
     all_prior = [r['financial'] for r in records]
     _validate_o2_batch_identity(all_prior, snapshot)
     if snapshot.get('cal_approval') is not None:
-        _validate_cal_history(state, snapshot)
+        _validate_cal_history(state, snapshot,
+            current_reservation_id=current_reservation_id)
     if snapshot.get('continuation_authorization') is not None:
         _validate_o3_continuation_history(state, snapshot)
     caps = Caps.model_validate(snapshot['caps'])
@@ -4146,7 +4191,8 @@ def revalidate_financial_record(record: dict, *, state: dict, now: datetime, end
         # Existing records already include this reservation: add no new exposure.
         check_shared_finances(state, {**financial, 'gross_eur':'0', 'cash_eur':'0',
             'providers_eur':dict.fromkeys(financial['providers_eur'], '0')},
-            remaining_usd=sum((amount(v) for v in state['funding_remaining'].values()), Decimal(0)))
+            remaining_usd=sum((amount(v) for v in state['funding_remaining'].values()), Decimal(0)),
+            current_reservation_id=record.get('reservation_id'))
         require_transfer_capability(record['plan']['cost_envelopes'])
     except FinancialError:
         raise

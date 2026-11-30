@@ -7,9 +7,64 @@ from pathlib import Path
 
 import pytest
 
-from cloud_network_benchmark.admission import BudgetLedger, load_cost_inputs
+from cloud_network_benchmark.admission import (BudgetLedger, CALUnusedAllocationReplacement,
+    load_cost_inputs)
 from cloud_network_benchmark.financial_controls import financial_binding
 from tests.integration import test_campaign_admission as campaign_fixtures
+
+
+def test_cal_unused_replacement_public_cancel_rejects_unpinned_delegated_source(
+        tmp_path, monkeypatch):
+    import cloud_network_benchmark.admission as admission
+
+    def source_ref(name, raw):
+        path = tmp_path / name
+        path.write_bytes(raw)
+        return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+
+    original = source_ref("synthetic-original.txt",
+        b"Then prepare and start the calibration. I authorize u to do that yourself.")
+    # Keep every expected phrase but deliberately give this caller-authored source
+    # a digest different from the pinned genuine continuation Source.
+    delegated = source_ref("synthetic-delegation.txt",
+        b"Please fix this and continue with calibration, make a decision yourself, even if it is not perfect.")
+    monkeypatch.setattr(admission, "_CAL_CURRENT_HISTORY_FUNDING_SOURCE_SHA256", original["sha256"])
+    refs = {name: source_ref(f"{name}.bin", f"synthetic {name}".encode()) for name in (
+        "paid_card", "draft", "config", "runtime", "parent_manifest", "recovery",
+        "terminal_journal", "lifecycle_result", "controller_quiescence")}
+    body = {"schema_version": 1, "kind": "cal-unused-allocation-replacement-v1",
+        "prior": {"reservation_id": "SYNTHETIC-RID", "authority_source": original,
+            "delegated_user_source": delegated, **{name: refs[name] for name in (
+                "paid_card", "draft", "config", "runtime", "parent_manifest", "recovery",
+                "terminal_journal", "lifecycle_result")}},
+        "closure": {"ledger_path": str(tmp_path / "ledger.json"), "scope_id": "synthetic",
+            "controller_session_id": "synthetic-session", "expected_revision": 0,
+            "expected_ledger_sha256": "0" * 64,
+            "reconcile_events": {p: f"event-{p}" for p in ("aws", "azure", "gcp")},
+            "absence_receipts": {p: refs["controller_quiescence"] for p in ("aws", "azure", "gcp")},
+            "controller_quiescence": refs["controller_quiescence"],
+            "campaign_driver_lock": {}, "campaign_journal_lock": {}, "external_calls": 0,
+            "creation_claims": [], "expiry_registration_count": 0, "incurred_usd": "0",
+            "released_usd": "0", "provider_billing": {p: {} for p in ("aws", "azure", "gcp")},
+            "restored_funding_by_bucket": {}},
+        "replacement": {"replaces_reservation_id": "SYNTHETIC-RID",
+            "candidate_binding_sha256": "a" * 64, "draft": refs["draft"], "config": refs["config"],
+            "runtime": refs["runtime"], "parent_manifest": refs["parent_manifest"],
+            "cost_input": refs["draft"], "stage_id": "synthetic-stage", "entry_id": "CAL-S1",
+            "workflow_profile": "all_cloud_calibration_v1", "cap_seconds": 5100,
+            "run_ids": {p: f"synthetic-{p}" for p in ("aws", "azure", "gcp")},
+            "namespaces": {p: f"synthetic-{p}-ns" for p in ("aws", "azure", "gcp")},
+            "funding_by_bucket": {}}}
+    source_path = tmp_path / "synthetic-replacement.json"
+    source_path.write_text(json.dumps(body, sort_keys=True))
+    proof = CALUnusedAllocationReplacement(str(source_path),
+        hashlib.sha256(source_path.read_bytes()).hexdigest())
+    book = BudgetLedger(tmp_path / "ledger.json", scope_id="synthetic",
+        utc_now=lambda: datetime(2026, 11, 30, tzinfo=timezone.utc),
+        monotonic_now=lambda: 1., controller_session_id="SYNTHETIC-SESSION")
+    with pytest.raises(ValueError, match="does not bind both human authorization records"):
+        book.cancel_proven_unlaunched(proof)
+    assert not (tmp_path / "ledger.json").exists()
 
 
 def _setup(tmp_path, repository_root, monkeypatch, request, *, primary="6.8142"):
@@ -157,6 +212,28 @@ def test_cal_current_history_funding_reconciles_once_with_locked_finance_check(
     replay = book.reconcile_cost_source(inputs, review, cal_financial_amendment=bundle,
         financial_plans=[plan_request])
     assert book.path.read_bytes() == written
+
+
+def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, monkeypatch, request):
+    """Linux integration for one closed, proven-unused CAL allocation replacement."""
+    import dataclasses
+    import cloud_network_benchmark.admission as admission
+    book, inputs, review, bundle, plan_request, now, _before, _card, _approval = _setup(
+        tmp_path, repository_root, monkeypatch, request, primary="1.0000")
+    plan, reservation_request = plan_request
+    book.reconcile_cost_source(inputs, review, cal_financial_amendment=bundle,
+        financial_plans=[(plan, reservation_request)])
+    prerequisites = dict(plan.prerequisites)
+    for key in ("f10_offline", "quota_review", "paid_acceptance", "calibration_authorized"):
+        prerequisites[key] = {"evidence_id": "SYNTHETIC-TEST-ONLY", "status": "synthetic only"}
+    plan = dataclasses.replace(plan, prerequisites=prerequisites)
+    monkeypatch.setattr(admission.BudgetLedger, "_validate_gate_evidence", staticmethod(lambda *_a, **_k: None))
+    monkeypatch.setattr("cloud_network_benchmark.admission._validate_paid_acceptance_evidence",
+        lambda *_a, **_k: None)
+    reserved = book.reserve(reservation_request, plan=plan)
+    assert reserved.newly_reserved
+    if not Path("/proc/self/stat").is_file():
+        pytest.skip("replacement cancellation/claim continuation requires Linux /proc")
     assert replay["revision"] == result["revision"]
 
     # A second distinct typed approval cannot reuse this one-use source.
