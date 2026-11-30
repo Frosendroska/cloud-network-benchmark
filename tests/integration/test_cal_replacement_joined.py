@@ -456,7 +456,9 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
     monkeypatch.setattr(lifecycle_cli, "load_runtime_config", runtime_loader)
     from cloud_network_benchmark.providers.aws import AwsProviderDriver
     aws_creation_errors = []
+    aws_cleanup_results = []
     original_aws_provision = AwsProviderDriver.provision
+    original_aws_cleanup = AwsProviderDriver.cleanup
 
     def capture_aws_provision_error(driver, deployment):
         try:
@@ -467,7 +469,26 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
                 "action_id": getattr(exc, "action_id", None), "message": str(exc)})
             raise
 
+    def capture_aws_cleanup_result(driver, deployment):
+        try:
+            cleanup = original_aws_cleanup(driver, deployment)
+        except Exception as exc:
+            aws_cleanup_results.append({"type": type(exc).__name__,
+                "category": getattr(exc, "category", None),
+                "action_id": getattr(exc, "action_id", None), "message": str(exc)})
+            raise
+        failure = getattr(cleanup, "cleanup_failure", None)
+        secondary = getattr(cleanup, "secondary_failures", ())
+        aws_cleanup_results.append({"state": str(getattr(cleanup, "cleanup_state", None)),
+            "failure": (None if failure is None else {"category": getattr(failure, "category", None),
+                "action_id": getattr(failure, "action_id", None), "message": getattr(failure, "message", None)}),
+            "secondary": [{"category": getattr(row, "category", None),
+                "action_id": getattr(row, "action_id", None), "message": getattr(row, "message", None)}
+                for row in secondary]})
+        return cleanup
+
     monkeypatch.setattr(AwsProviderDriver, "provision", capture_aws_provision_error)
+    monkeypatch.setattr(AwsProviderDriver, "cleanup", capture_aws_cleanup_result)
     def forbidden_review(*_args, **_kwargs):
         raise AssertionError("CAL replacement called manual plan review")
     monkeypatch.setattr(terraform_plan, "await_review", forbidden_review)
@@ -483,6 +504,10 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
     cli_boundary.join_all(timeout=180.0)
     if aws_creation_errors:
         raise AssertionError(f"actual AWS provision failed: {aws_creation_errors}")
+    if any(row.get("type") or row.get("failure") or row.get("secondary")
+            or row.get("state") not in {"CleanupState.SUCCEEDED", "succeeded", "CleanupState.SUCCEEDED"}
+            for row in aws_cleanup_results):
+        raise AssertionError(f"actual AWS cleanup result failed: {aws_cleanup_results}")
     if scenario == "altered-plan":
         assert len(rejected_plan_scopes) == 1, (
             "the actual GCP saved-plan validator did not inspect/reject the injected resource")

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import base64
+from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 
 from cloud_network_benchmark.contracts.execution import BOUNDED_COPY_EOF_MARKER, CommandResult
@@ -40,6 +41,15 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
         self._archive_helpers: dict[str, Path] | None = None
         self._selected_bundle_key: tuple[str, str] | None = None
         self._selected_bundle_data: dict | None = None
+        self.guest_finished_at = None
+
+    def _producer_closure_time(self, *, second_precision: bool = False):
+        observed = self._now()
+        if self.guest_finished_at is not None:
+            observed = max(observed, self.guest_finished_at)
+        if second_precision and observed.microsecond:
+            observed = observed.replace(microsecond=0) + timedelta(seconds=1)
+        return observed
 
     def _selected_bundle_manifest(self):
         config = getattr(self, "cal_bootstrap_config", None)
@@ -278,6 +288,29 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
             self.actions.append(action)
             return self._command_result(request,
                 stdout=self._selected_process_identity(request, process_match.group(1)))
+        if action.startswith("f09-guest-run-"):
+            result = super().run(request)
+            if result.outcome == "succeeded" and self.guest_outcome:
+                payload = json.loads(self.guest_outcome)
+                self.guest_finished_at = datetime.fromisoformat(
+                    payload["guest_finished_at"].replace("Z", "+00:00"))
+            return result
+        if action.startswith("f09-diagnostics-stop-"):
+            self.actions.append(action)
+            closed_at = self._producer_closure_time()
+            return CommandResult(action_id=action, outcome="succeeded",
+                started_at=closed_at, finished_at=closed_at, duration_seconds=0,
+                exit_code=0, stdout=json.dumps({"state": "stopped",
+                    "closed_at_utc": closed_at.isoformat()}), stderr="")
+        if action.startswith("f09-listener-exit-"):
+            self.actions.append(action)
+            stamp = self._producer_closure_time(second_precision=True).strftime(
+                "%a %Y-%m-%d %H:%M:%S UTC")
+            now = self._now()
+            return CommandResult(action_id=action, outcome="succeeded",
+                started_at=now, finished_at=now, duration_seconds=0, exit_code=0,
+                stdout=("LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+                    f"InactiveEnterTimestamp={stamp}\n"), stderr="")
         if action == "f02r-vm_b-cloud-init" and self.azure_recoverable_cloud_init is not None:
             state = self.azure_recoverable_cloud_init
             with state["lock"]:
