@@ -59,7 +59,7 @@ class AwsLeafProtocol:
         self._plans: dict[str, tuple[Path, str, dict]] = {}
         self._pair_variables_binding: tuple[Path, str] | None = None
         self._expiry_starts: dict[str, dict] = {}
-        self._expiry_role_boundaries: dict[str, tuple[str, str | None]] = {}
+        self._expiry_role_boundaries: dict[str, tuple[str, str | None, str]] = {}
 
     @staticmethod
     def _plan_for(root: Path, variables: dict) -> dict:
@@ -170,13 +170,14 @@ class AwsLeafProtocol:
                 "document_version": argument("--document-version"),
                 "parameters": parameters}
             return result
-        if request.action_id == "aws-iam-get-role":
+        if (len(request.argv) >= 3 and Path(request.argv[0]).name == "aws"
+                and request.argv[1:3] == ["iam", "get-role"]):
             argv = request.argv
             if (len(argv) < 4 or argv[1:3] != ["iam", "get-role"]
                     or "--role-name" not in argv):
                 raise ValueError("AWS IAM boundary readback request is malformed")
             role_name = argv[argv.index("--role-name") + 1]
-            matches = [boundary for expected_name, boundary in
+            matches = [boundary for expected_name, boundary, _account_id in
                 self._expiry_role_boundaries.values() if expected_name == role_name]
             if len(matches) != 1 or matches[0] is None:
                 raise ValueError("AWS IAM boundary readback has no matching reviewed safety plan")
@@ -186,6 +187,24 @@ class AwsLeafProtocol:
                 stdout=json.dumps({"Role": {"RoleName": role_name,
                     "PermissionsBoundary": {"PermissionsBoundaryArn": matches[0]}}}, sort_keys=True),
                 stderr="")
+        if request.action_id.startswith("aws-safety-output-"):
+            region = request.action_id.removeprefix("aws-safety-output-")
+            reviewed_role = self._expiry_role_boundaries.get(region)
+            if reviewed_role is None:
+                raise ValueError("AWS safety output has no matching reviewed safety plan")
+            result = self._source.run(request)
+            if result.exit_code != 0:
+                return self._source_result(result)
+            try:
+                output = json.loads(result.stdout)
+                role_arn = f"arn:aws:iam::{reviewed_role[2]}:role/{reviewed_role[0]}"
+                output["role_arn"]["value"] = role_arn
+            except (ValueError, KeyError, TypeError) as exc:
+                raise ValueError("AWS safety output fixture is malformed") from exc
+            now = self.context.clock()
+            return CommandResult(action_id=request.action_id, outcome="succeeded",
+                started_at=now, finished_at=now, duration_seconds=0.0, exit_code=0,
+                stdout=json.dumps(output, sort_keys=True), stderr="")
         if (request.action_id.startswith("aws-expiry-confirm-")
                 and not request.action_id.startswith("aws-expiry-confirm-cancel-")):
             region = request.action_id.removeprefix("aws-expiry-confirm-")
@@ -236,7 +255,8 @@ class AwsLeafProtocol:
                     if row["address"] == "aws_iam_role.expiry")
                 region = str(variables["region"])
                 self._expiry_role_boundaries[region] = (str(role["name"]),
-                    variables.get("expiry_role_permissions_boundary_arn"))
+                    variables.get("expiry_role_permissions_boundary_arn"),
+                    str(variables["account_id"]))
             if root.name == "pair" and request.action_id == "aws-pair-apply-plan":
                 self._pair_variables_binding = (variables_path.resolve(), hashlib.sha256(variables_bytes).hexdigest())
             source_hashes = []
