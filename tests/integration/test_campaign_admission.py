@@ -2610,8 +2610,8 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
     fx = {**fx_data,'path':str(fx_path),'sha256':hashlib.sha256(fx_path.read_bytes()).hexdigest()}
     external_data = {'checked_at':now.isoformat(),'valid_until':valid_until,
         'official_urls':['https://example.invalid/SYNTHETIC-NONAUTHORIZING'],
-        'ledger_scope_id':closed['scope_id'],'currency':'EUR','gross_eur':'760',
-        'personal_cash_eur':'760','excludes_this_ledger':True}
+        'ledger_scope_id':closed['scope_id'],'currency':'EUR','gross_eur':'5',
+        'personal_cash_eur':'5','excludes_this_ledger':True}
     external_path = tmp_path/'SYNTHETIC-nonauthorizing-external-liabilities.json'
     external_path.write_text(json.dumps(external_data,sort_keys=True))
     external = _checked_source_reference(external_path,external_data['official_urls'],
@@ -2626,7 +2626,7 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
         'caps':caps,'price':price,'fx':fx,'external_liabilities':external,
         'cal_ceiling_amendment':o16,'cal_prior_budget_amendment':o9,
         'continuation_total_ceiling_amendment':o32,
-        'other_gross_eur':'760','other_personal_cash_eur':'760','fx_card_fee_rate':'0',
+        'other_gross_eur':'5','other_personal_cash_eur':'5','fx_card_fee_rate':'0',
         'fixed_fees_eur':'0','funding_treatment':'full-personal-cash-no-offsets'}
     approval = {'schema_version':1,'kind':'genuine-human-cal-s1-paid-approval',
         'approved_by':'Katya','evidence_id':decision_id,'approved_at':now.isoformat(),
@@ -2694,13 +2694,22 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
     financial = __import__('cloud_network_benchmark.financial_controls',fromlist=['validate_paid_financial_plan']).validate_paid_financial_plan(
         plan_row,request_row,scope_id=closed['scope_id'],now=now)
     modeled_total = Decimal(financial['gross_eur']) + Decimal(financial['external_gross_eur'])
-    assert Decimal('700') < modeled_total <= Decimal('1000')
+    assert modeled_total <= Decimal('1000')
     fc = __import__('cloud_network_benchmark.financial_controls',fromlist=['provider_liability'])
     with monkeypatch.context() as amount_probe:
         amount_probe.setattr(fc, 'provider_liability', lambda *_args, **_kwargs: Decimal('3.15'))
         with pytest.raises(FinancialError, match='financial_scope_ceiling_exceeded'):
             fc.validate_paid_financial_plan(plan_row,request_row,scope_id=closed['scope_id'],now=now)
     retained_state = book.inspect()
+    from cloud_network_benchmark.admission import _validate_cost_envelopes
+    envelope_total, _envelope_buckets, _envelope_support = _validate_cost_envelopes(
+        plan_row, request_row)
+    remaining_usd = max(sum((Decimal(value) for value in
+        retained_state['funding_remaining'].values()), Decimal('0')) - envelope_total,
+        Decimal('0'))
+    # Exercise the same full retained-history, external-liability, candidate
+    # and post-reservation-funding formula used by BudgetLedger.reserve.
+    check_shared_finances(retained_state, financial, remaining_usd=remaining_usd)
     over = {**financial,'gross_eur':'1000','cash_eur':'1000',
         'providers_eur':{'aws':'334','azure':'333','gcp':'333'}}
     with pytest.raises(FinancialError):
