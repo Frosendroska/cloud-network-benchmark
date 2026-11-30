@@ -52,9 +52,10 @@ def _source_ref(path: Path, expected_sha256: str) -> dict[str, str]:
     return ref
 
 
-@pytest.mark.parametrize("tampered_plan", [False, True], ids=["healthy-plan", "altered-plan"])
+@pytest.mark.parametrize("scenario", ["healthy", "altered-plan", "failed-peer"],
+    ids=["healthy-plan", "altered-plan", "failed-peer"])
 def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkeypatch,
-        tampered_plan):
+        scenario):
     """Generate a TEMP fixed-batch DRAFT and typed replacement card.
 
     The actual lifecycle router is installed in the remainder of this test;
@@ -162,7 +163,7 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
             + candidate_additions[bucket]) for bucket in funding_buckets})
     settings_path = temp_root / "operator-settings.yaml"
     settings_path.write_text(yaml.safe_dump(settings, sort_keys=False), encoding="utf-8")
-    draft_path = temp_root / "replacement-draft.json"
+    draft_path = state_root / "replacement-draft.json"
     stage = campaign_inputs.prepare_stage({"stage": "calibration"}, settings,
         repository_root, state_root, results_root, lifecycle_clock, draft=True)
     cal_plan_path = repository_root / "plans/calibration.yaml"
@@ -289,9 +290,19 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
 
     router = ReducedCommandRouter(remote_root=temp_root / "native-guest-fixtures",
         repository_root=repository_root, clock=lifecycle_clock)
+    if scenario == "failed-peer":
+        original_remote_for = router._remote_for
+
+        def one_peer_fails_after_a_real_measurement(provider, run_id, deployment_id):
+            responder = original_remote_for(provider, run_id, deployment_id)
+            if provider == "aws":
+                responder.partial_after_first_unit = True
+            return responder
+
+        router._remote_for = one_peer_fails_after_a_real_measurement
     router.install_hook_observers(monkeypatch, lifecycle_adapters)
     plan_protocol = ReducedPlanProtocol(repository_root)
-    if tampered_plan:
+    if scenario == "altered-plan":
         original_document = plan_protocol._document
 
         def document_with_unsafe_resource(provider, root, variables):
@@ -345,7 +356,7 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
     except BaseException as exc:
         activation_error = exc
     cli_boundary.join_all(timeout=180.0)
-    if tampered_plan:
+    if scenario == "altered-plan":
         if activation_error is None and not any(
                 process.returncode not in (None, 0) for process in cli_boundary.processes):
             raise AssertionError("altered Terraform plan was not rejected")
@@ -353,6 +364,31 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
             if request.action_id.startswith("gcp-") and "apply" in request.argv]
         if gcp_apply:
             raise AssertionError("altered GCP saved plan reached provider apply")
+        assert _sha(closed_path) == closed_sha and closed_path.read_bytes() == closed_bytes
+        return
+    if scenario == "failed-peer":
+        if activation_error is not None:
+            raise activation_error
+        assert result.get("status") in {"dispatched", "failed"}
+        journal = json.loads(Path(result["journal"]).read_bytes())
+        entry_result = journal["entries"]["CAL-S1"]["result"]
+        assert entry_result.get("cleanup_open") is False
+        from cloud_network_benchmark.campaign import _last_json_object
+        lifecycle_report = _last_json_object(Path(entry_result["log"]))
+        provider_rows = lifecycle_report.get("providers", {})
+        assert set(provider_rows) == {"aws", "azure", "gcp"}
+        assert provider_rows["aws"].get("execution_state") == "failed"
+        assert provider_rows["aws"].get("cleanup_state") == "succeeded"
+        assert provider_rows["aws"].get("measurement_failure_evidence")
+        for provider in ("azure", "gcp"):
+            row = provider_rows[provider]
+            assert row.get("execution_state") == "succeeded"
+            assert row.get("cleanup_state") == "succeeded"
+            assert row.get("archive_status", {}).get("status") == "verified"
+            responder = next(value for (name, _key), value in router._remotes.items()
+                if name == provider)
+            assert any(action.startswith("f09-guest-run-") for action in responder.actions)
+        assert fake_gcs.objects and fake_gcs.downloaded
         assert _sha(closed_path) == closed_sha and closed_path.read_bytes() == closed_bytes
         return
     if activation_error is not None:
