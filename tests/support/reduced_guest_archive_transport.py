@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import base64
 from pathlib import Path, PurePosixPath
 
 from cloud_network_benchmark.contracts.execution import BOUNDED_COPY_EOF_MARKER, CommandResult
@@ -76,6 +77,71 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
         return CommandResult(action_id=request.action_id, outcome="succeeded",
             started_at=self._now(), finished_at=self._now(), duration_seconds=0,
             exit_code=0, stdout=stdout, stderr="")
+
+    def _prebuilt_install_response(self, request, role: str) -> str:
+        """Build the fake guest receipt from the selected bundle and real installer argv."""
+        config = getattr(self, "cal_bootstrap_config", None)
+        bundle = getattr(config, "prebuilt_bundle", None) if config is not None else None
+        if bundle is None:
+            raise ValueError("prebuilt install response has no frozen selected bundle")
+        from cloud_network_benchmark.bootstrap import _required_capabilities
+        from cloud_network_benchmark.build_bundle import inspect_bundle
+        from cloud_network_benchmark.build_bundle import linux_installer_script
+        manifest = inspect_bundle(Path(bundle.path), bundle.sha256, config.sources)
+        caps = {source.tool: _required_capabilities(source.tool) for source in config.sources}
+        pins = {source.tool: {"source_reference": source.source_reference,
+            "source_sha256": source.source_sha256, "upstream_commit": source.upstream_commit,
+            "patch_path": source.observation_patch_path,
+            "patch_sha256": source.observation_patch_sha256} for source in config.sources}
+        remote_bundle = f"{config.workspace}/prebuilt-{bundle.sha256}.tar.gz"
+        script = linux_installer_script(remote_bundle, bundle.sha256,
+            config.install_prefix, role, caps, pins)
+        expected = ["python3", "-c", f"exec(bytes.fromhex('{script.encode().hex()}'))"]
+        if shlex.split(request.argv[-1]) != expected:
+            raise ValueError("prebuilt install request differs from the frozen bundle and source pins")
+
+        rows = {}
+        for tool in ("sockperf", "iperf3"):
+            receipt = manifest["tools"][tool]
+            version = str(receipt["binary_version"]).strip()
+            compiler = receipt["c_compiler_version"]
+            build_configuration = (f"CC=${{CC:-cc}}; compiler={compiler}; "
+                + " ".join(receipt["configure_flags"]) + "; make -j2")
+            b64 = lambda value: base64.b64encode(value.encode()).decode()
+            identity = "\n".join(("CNB_BUILD_V1", f"tool={tool}",
+                f"source_reference={receipt['source_reference']}",
+                f"source_sha256={receipt['source_sha256']}",
+                f"upstream_commit={receipt['upstream_commit']}",
+                f"patch_path={receipt['patch_path']}",
+                f"patch_sha256={receipt['patch_sha256']}",
+                f"compiler_version_b64={b64(compiler)}",
+                f"build_configuration_b64={b64(build_configuration)}",
+                f"binary_path={config.install_prefix}/bin/{tool}",
+                f"binary_version_b64={b64(version)}",
+                f"binary_sha256={receipt['binary_sha256']}",
+                "observation_capability=CNB_ACQ_V1",
+                "observation_semantics=" + ("sockperf-3.10-enabled-v1" if tool == "sockperf"
+                    else "iperf-3.17.1-stats-v1"),
+                "capabilities=" + ",".join(receipt["capabilities"]), ""))
+            origin = {"schema": "CNB_PREBUILT_V1", "origin": "controller-prebuilt",
+                "tool": tool, "role": role, "binary_sha256": receipt["binary_sha256"],
+                "bundle_sha256": bundle.sha256,
+                "bundle_artifact_id": "f02r-controller-prebuilt-bundle",
+                "controller_receipt": receipt,
+                "guest_verification": {"binary_sha256": receipt["binary_sha256"],
+                    "binary_version": version,
+                    "binary_path": f"{config.install_prefix}/bin/{tool}"}}
+            modes = ({"server": "Usage: sockperf server -i -p",
+                "under-load": "Usage: sockperf under-load -i -p --full-rtt --no-rdtsc --full-log"}
+                if tool == "sockperf" else {})
+            rows[tool] = {"binary_version": version,
+                "binary_sha256": receipt["binary_sha256"],
+                "binary_path": f"{config.install_prefix}/bin/{tool}",
+                "identity_bytes": identity,
+                "origin_proof_bytes": json.dumps(origin, sort_keys=True) + "\n",
+                "help_outputs": {"main": "Usage: tool " + " ".join(caps[tool]),
+                    "modes": modes}}
+        return json.dumps(rows, sort_keys=True)
 
     def _copy_to_guest(self, request, role: str) -> CommandResult:
         source = Path(request.argv[-2])
@@ -174,6 +240,13 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
                 else "missing")
             self.actions.append(action)
             return self._command_result(request, stdout=stdout)
+        if action.startswith("f02r-vm_") and action.endswith("-prebuilt-verify-install"):
+            match = re.fullmatch(r"f02r-(vm_[ab])-prebuilt-verify-install", action)
+            if match is None:
+                raise ValueError("prebuilt installer response has an unexpected action identity")
+            self.actions.append(action)
+            return self._command_result(request,
+                stdout=self._prebuilt_install_response(request, match.group(1)))
         if action == "f02r-vm_b-cloud-init" and self.azure_recoverable_cloud_init is not None:
             state = self.azure_recoverable_cloud_init
             with state["lock"]:

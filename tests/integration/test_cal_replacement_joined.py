@@ -402,7 +402,7 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
 
         def document_with_unsafe_resource(provider, root, variables):
             document = original_document(provider, root, variables)
-            if provider == "gcp":
+            if provider == "gcp" and Path(root).name == "pair":
                 if not document.get("resource_changes"):
                     raise AssertionError("GCP plan fixture has no source-shaped resource change")
                 extra = copy.deepcopy(document["resource_changes"][0])
