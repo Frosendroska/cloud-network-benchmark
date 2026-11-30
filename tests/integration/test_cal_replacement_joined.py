@@ -286,7 +286,8 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
     )
     import subprocess
 
-    if runtime.get("archive_sink") != settings["archive_sink"]:
+    runtime_archive_sink = json.loads(json.dumps(runtime.get("archive_sink"), default=str))
+    if runtime_archive_sink != settings["archive_sink"]:
         raise AssertionError("frozen CAL runtime does not bind the pre-DRAFT synthetic archive sink")
     temp_ledger = _install_exact_temp_ledger_snapshot(closed_path, ledger_path,
         scope_id=cal_stage["scope_id"])
