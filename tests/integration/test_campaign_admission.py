@@ -23,8 +23,8 @@ from cloud_network_benchmark.scheduling import load_schedule
 
 
 class Clock:
-    def __init__(self):
-        self.now = datetime.now(timezone.utc).replace(microsecond=0)
+    def __init__(self, now=None):
+        self.now = now or datetime.now(timezone.utc).replace(microsecond=0)
 
     def utc_now(self):
         return self.now
@@ -33,8 +33,9 @@ class Clock:
         return 100.0
 
 
-def operator_settings(tmp_path, root, monkeypatch):
+def operator_settings(tmp_path, root, monkeypatch, *, clock_now=None):
     import cloud_network_benchmark.campaign_inputs as inputs
+    settings_now = clock_now or datetime.now(timezone.utc)
     # Common-N selection is separately tested from saved real DTO fixtures; this
     # generator test isolates propagation of an already-reviewed selected value.
     monkeypatch.setattr(inputs, "_common_n", lambda _: {"state": "frozen", "common_n": 4,
@@ -54,7 +55,7 @@ def operator_settings(tmp_path, root, monkeypatch):
         "results_root": str(tmp_path / "results"), "minimum_free_bytes": 4096,
         "ledger": {"path": str(tmp_path / "private" / "ledger.json"), "scope_id": "offline-generated-shared"},
         "credential_refresh": {"confirmed": True, "source": str(source),
-            "valid_through_utc": (datetime.now(timezone.utc) + timedelta(days=40)).isoformat()},
+            "valid_through_utc": (settings_now + timedelta(days=40)).isoformat()},
         "providers": {
             "aws": {**keys, "account_id": "123456789012", "ami_ids": {"eu-central-1": "ami-0123456789abcdef0"}, "public_key_path": str(key)},
             "azure": {**keys, "subscription_id": "11111111-1111-1111-1111-111111111111",
@@ -64,7 +65,7 @@ def operator_settings(tmp_path, root, monkeypatch):
         "approvals": {name: {"confirmed": True, "source": str(source)} for name in
             ("f10_offline", "paid_authorization", "quota_review", "paid_acceptance", "common_n", "study_window", "calibration_authorized")},
         "pricing": {"reviewed": True, "id": "offline-generated-test-prices", "source": str(source),
-            "checked_on": datetime.now(timezone.utc).date().isoformat(),
+            "checked_on": settings_now.date().isoformat(),
             "funding": {"primary": "100", "replacements": "0", "tax": "20", "uncertainty": "25"},
             "expiry": {"aws": {"automation_step_price": ".001", "script_second_price": ".00001"},
                 "azure": {"automation_rate_per_job_minute": ".001", "job_minutes_bound": "5"},
@@ -78,7 +79,7 @@ def operator_settings(tmp_path, root, monkeypatch):
         settings["pricing"]["result_transfer"][category] = {provider: {
             "payload_limit_bytes": 1000, "protocol_overhead_allowance_bytes": 1000,
             "protocol_overhead_priced_usd": ".001"} for provider in ("aws", "azure", "gcp")}
-    tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).date().isoformat()
+    tomorrow = (settings_now + timedelta(days=1)).date().isoformat()
     settings["approvals"]["weekly_concurrency"] = {"confirmed": True, "source": str(source),
         "fields": {"mode": "paired_s1_s3", "max_parallel_entries": 2}}
     settings["approvals"]["paired_acceptance"] = {"confirmed": True, "source": str(source),
@@ -2489,8 +2490,27 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
     from cloud_network_benchmark.campaign_draft import create_draft_bundle
     from cloud_network_benchmark.financial_controls import financial_binding
     from cloud_network_benchmark.validation_profiles import CALIBRATION_PROFILE, PROFILE_SPECS
-    now = datetime.now(timezone.utc).replace(microsecond=0)
-    settings = operator_settings(tmp_path, repository_root, monkeypatch)
+    import cloud_network_benchmark.campaign_inputs as campaign_inputs_module
+    recorded_checked_at = source_quote.get('checked_at')
+    if recorded_checked_at is None:
+        # A timestamp-free historical source contributes only its accepted
+        # date; midnight UTC is a deterministic, explicitly synthetic clock.
+        now = datetime.fromisoformat(f"{accepted['prices_checked_on']}T00:00:00+00:00")
+    else:
+        now = datetime.fromisoformat(recorded_checked_at.replace('Z', '+00:00'))
+        if now.tzinfo is None:
+            raise AssertionError('source checked_at must retain its explicit UTC offset')
+        now = now.astimezone(timezone.utc)
+        assert accepted['prices_checked_on'] == now.date().isoformat()
+    settings = operator_settings(tmp_path, repository_root, monkeypatch, clock_now=now)
+    fixture_now = now
+    class HistoricalFixtureDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixture_now.replace(tzinfo=None)
+            return fixture_now.astimezone(tz)
+    monkeypatch.setattr(campaign_inputs_module, 'datetime', HistoricalFixtureDateTime)
     provider_calls = []
     def no_provider(name):
         return lambda *_args, **_kwargs: provider_calls.append(name)
@@ -2501,7 +2521,6 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
     monkeypatch.setattr(gcp_driver.GcpProviderDriver, 'provision', no_provider('gcp'))
     monkeypatch.setattr(azure_driver, 'provision', no_provider('azure'))
     settings['ledger']['scope_id'] = closed['scope_id']
-    now = datetime.now(timezone.utc).replace(microsecond=0)
     start = now + timedelta(minutes=3)
     window = {'not_before_utc': start.isoformat(),
         'not_after_utc': (start + timedelta(hours=5)).isoformat()}
@@ -2547,7 +2566,7 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
         for bucket, value in native_funding_totals.items()})
     settings['pricing']['funding'].update(total_limit='300',working_limit='250',protected_buffer='50')
     stage = prepare_stage({'stage':'calibration'}, settings, repository_root,
-        Path(settings['state_root']), Path(settings['results_root']), Clock(), draft=True)
+        Path(settings['state_root']), Path(settings['results_root']), Clock(now), draft=True)
     register_generated_cleanup(stage, request)
     assert stage['status'] == 'DRAFT_UNAPPROVED'
     assert len(stage['entries']) == 1 and stage['entries'][0]['entry_id'] == 'CAL-S1'
@@ -2557,18 +2576,7 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
     assert generated_config['admission']['lifetime_cap_seconds'] == PROFILE_SPECS[
         CALIBRATION_PROFILE]['cap_seconds']
     cost_input = load_cost_inputs(Path(stage['cost_input_path']))
-    source_checked_at = source_quote.get('checked_at')
-    if source_checked_at is None:
-        # Historical price sources omit observation time. This synthetic card
-        # is non-authorizing; midnight binds its date without claiming a quote
-        # timestamp or refreshing the source.
-        source_checked_at = datetime.fromisoformat(
-            f"{accepted['prices_checked_on']}T00:00:00+00:00").isoformat()
-    else:
-        source_checked_at = datetime.fromisoformat(
-            source_checked_at.replace('Z', '+00:00')).isoformat()
-        assert accepted['prices_checked_on'] == datetime.fromisoformat(
-            source_checked_at).date().isoformat()
+    source_checked_at = now.isoformat()
     assert cost_input.prices_checked_on == accepted['prices_checked_on']
     assert {key: Decimal(value) for key, value in cost_input.payload['funding'].items()
         if key in funding_buckets} == native_funding_totals
@@ -2645,7 +2653,7 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
         'sha256':hashlib.sha256(card_path.read_bytes()).hexdigest()}
 
     ledger_path = Path(stage['ledger_path'])
-    clock = Clock()
+    clock = Clock(now)
     book = BudgetLedger(ledger_path, scope_id=closed['scope_id'], utc_now=lambda:now,
         monotonic_now=clock.monotonic, controller_session_id=stage['controller_session_id'])
     _copy_snapshot_to_initialized_temp_ledger(book, cost_input, closed_raw)
@@ -2756,18 +2764,21 @@ def test_cal_s1_shared_protected_tail_with_synthetic_closed_snapshot(
     from cloud_network_benchmark.admission import BudgetLedger, load_cost_inputs
     from cloud_network_benchmark.campaign_inputs import _support_payloads
 
-    settings = operator_settings(tmp_path, repository_root, monkeypatch)
+    synthetic_wall_now = datetime.now(timezone.utc).replace(microsecond=0)
+    synthetic_source_date = synthetic_wall_now.date() - timedelta(days=2)
+    if with_observation_timestamp:
+        synthetic_checked_at = datetime.fromisoformat(
+            f"{synthetic_source_date.isoformat()}T12:00:00+00:00").isoformat()
+        synthetic_checked_on = datetime.fromisoformat(synthetic_checked_at).date().isoformat()
+        synthetic_now = datetime.fromisoformat(synthetic_checked_at)
+    else:
+        synthetic_checked_at = None
+        synthetic_checked_on = synthetic_source_date.isoformat()
+        synthetic_now = datetime.fromisoformat(f"{synthetic_checked_on}T00:00:00+00:00")
+    settings = operator_settings(tmp_path, repository_root, monkeypatch, clock_now=synthetic_now)
     settings['ledger']['scope_id'] = 'SYNTHETIC-CLOSED-SCOPE'
     settings['pricing']['source'] = str(tmp_path / 'SYNTHETIC-price-source.json')
     price_path = Path(settings['pricing']['source'])
-    synthetic_now = datetime.now(timezone.utc).replace(microsecond=0)
-    if with_observation_timestamp:
-        synthetic_checked_at = (synthetic_now.replace(hour=23, minute=59, second=59, microsecond=999999)
-            - timedelta(days=1)).isoformat()
-        synthetic_checked_on = datetime.fromisoformat(synthetic_checked_at).date().isoformat()
-    else:
-        synthetic_checked_at = None
-        synthetic_checked_on = synthetic_now.date().isoformat()
     synthetic_valid_until = (synthetic_now + timedelta(hours=8)).isoformat()
     synthetic_price = {'official_urls':['https://example.invalid/SYNTHETIC'],
         'valid_until':synthetic_valid_until}
@@ -2779,7 +2790,9 @@ def test_cal_s1_shared_protected_tail_with_synthetic_closed_snapshot(
         uncertainty='25')
     settings['pricing']['checked_on'] = synthetic_checked_on
     if with_observation_timestamp:
-        assert settings['pricing']['checked_on'] != synthetic_now.date().isoformat()
+        assert settings['pricing']['checked_on'] != synthetic_wall_now.date().isoformat()
+    assert (synthetic_wall_now.date() - datetime.fromisoformat(
+        settings['pricing']['checked_on']).date()).days >= 2
     o16_path, o9_path = tmp_path/'SYNTHETIC-O16.json', tmp_path/'SYNTHETIC-O9.json'
     o16_path.write_text('{"synthetic_only":true}')
     o9_path.write_text('{"synthetic_only":true}')
@@ -2799,7 +2812,7 @@ def test_cal_s1_shared_protected_tail_with_synthetic_closed_snapshot(
 
     baseline = load_cost_inputs(repository_root/'tests/fixtures/f11/cost-inputs.json')
     source_book = BudgetLedger(tmp_path/'SYNTHETIC-closed-source.json',
-        scope_id=settings['ledger']['scope_id'], utc_now=lambda:datetime.now(timezone.utc),
+        scope_id=settings['ledger']['scope_id'], utc_now=lambda:synthetic_now,
         monotonic_now=lambda:100.0, controller_session_id='SYNTHETIC-CLOSED-SNAPSHOT')
     source_book.initialize(baseline)
     closed_path = tmp_path/'SYNTHETIC-closed-ledger.json'
