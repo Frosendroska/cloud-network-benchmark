@@ -271,7 +271,7 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
     card_data.update(batch_id=batch_id, stage_id=cal_stage["stage_id"],
         ledger_scope_id=cal_stage["scope_id"], approved_run_count=3,
         entries=[binding], cal_approval=None)
-    now = datetime.now(timezone.utc).replace(microsecond=0)
+    now = lifecycle_clock.utc_now().replace(microsecond=0)
     card_data.update(evidence_id=f"SYNTHETIC-CAL-REPLACEMENT-{os.urandom(4).hex()}",
         approved_by="SYNTHETIC-OFFLINE-TEST", approved_at=now.isoformat(),
         valid_from=(now - timedelta(minutes=1)).isoformat(),
