@@ -477,6 +477,14 @@ def _parser() -> argparse.ArgumentParser:
     recommendation = commands.add_parser("recommend-common-n")
     recommendation.add_argument("--validation-results", required=True, type=Path,
         help="JSON array of saved F08 calibration ValidationResult objects")
+    recommendation.add_argument("--cal-quality-policy-source", type=Path,
+        help="opt-in pinned Source 2b3 for bounded CAL receiver-tail revalidation")
+    recommendation.add_argument("--cal-quality-policy-sha256",
+        help="SHA-256 for --cal-quality-policy-source")
+    recommendation.add_argument("--quality-validator-inputs", type=Path,
+        help="JSON array of source-bound ValidatorInput objects for the CAL quality opt-in")
+    recommendation.add_argument("--quality-output-root", type=Path,
+        help="new isolated root for revised CAL evidence; originals are never overwritten")
     recommendation.add_argument("--format", choices=("human", "json"), default="human")
     replay = commands.add_parser("replay-archives")
     replay.add_argument("--capsule", required=True, type=Path)
@@ -714,7 +722,30 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
             payload = json.loads(args.validation_results.read_text(encoding="utf-8"))
             if not isinstance(payload, list):
                 raise ValueError("validation results must be a JSON array")
-            recommendation = recommend_calibration_common_n(payload)
+            quality_fields = (args.cal_quality_policy_source, args.cal_quality_policy_sha256,
+                args.quality_validator_inputs, args.quality_output_root)
+            if any(item is not None for item in quality_fields):
+                if any(item is None for item in quality_fields):
+                    raise ValueError("CAL quality revalidation requires policy Source, SHA, ValidatorInputs and output root")
+                if (not args.cal_quality_policy_source.is_file()
+                        or args.cal_quality_policy_source.is_symlink()
+                        or not args.quality_validator_inputs.is_file()
+                        or args.quality_validator_inputs.is_symlink()):
+                    raise ValueError("CAL quality Source and ValidatorInputs must be regular non-symlink files")
+                quality_inputs_payload = json.loads(
+                    args.quality_validator_inputs.read_text(encoding="utf-8"))
+                if not isinstance(quality_inputs_payload, list):
+                    raise ValueError("CAL quality ValidatorInputs must be a JSON array")
+                from .contracts.validation import ValidatorInput
+                quality_inputs = [ValidatorInput.model_validate(item) for item in quality_inputs_payload]
+                quality_source = {"path": str(args.cal_quality_policy_source.resolve()),
+                    "sha256": args.cal_quality_policy_sha256}
+                recommendation = recommend_calibration_common_n(payload,
+                    validator_inputs=quality_inputs,
+                    cal_quality_policy_source=quality_source,
+                    quality_output_root=args.quality_output_root)
+            else:
+                recommendation = recommend_calibration_common_n(payload)
             report = {"status": "recommended" if recommendation.common_n.value is not None else "pending",
                 "common_n": recommendation.common_n.model_dump(mode="json"),
                 "plateau_found": recommendation.plateau_found.model_dump(mode="json"),

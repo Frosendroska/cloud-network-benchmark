@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import pytest
 
 from cloud_network_benchmark.calibration import select_common_n
 from cloud_network_benchmark.contracts.common import ComparisonEligibility, DataValidity, ValidationStatus
 from cloud_network_benchmark.contracts.validation import ValidationResult
+from cloud_network_benchmark.contracts.validation import ValidationFinding
 
 
 ORDERS = {provider: [1,4,2,8,8,2,4,1,2,8,1,4] for provider in ("aws", "azure", "gcp")}
@@ -78,3 +81,71 @@ def test_zero_trial_is_valid_when_best_median_is_positive_and_digest_binds_deplo
     assert recommendation.source_sha256.value
     values[0].metrics.value["units"][0]["deployment_id"] = "another-deployment"
     assert select_common_n(values).common_n.value is None
+
+
+def _quality_partial_result(provider="azure", *, policy_sha="a" * 64, change=None):
+    value = result(provider, provider, valid=False)
+    payload = value.model_dump(mode="python")
+    payload["metrics"]["value"]["provenance"] = {"cal_quality_policy_sha256": policy_sha}
+    for unit in payload["metrics"]["value"]["units"]:
+        unit["tcp"] = {"throughput_gbps":{"value":8.0},
+            "received_bytes":{"value":60_000_000_000}, "measured_seconds":{"value":59.998}}
+        unit["coverage"] = {"requested_seconds":60.0}
+        unit["receiver_interval_count"] = 60
+        unit["valid_bounds"] = {"start_seconds":0.0,"end_seconds":59.998,
+            "source_artifact_id":f"{provider}-receiver-{unit['trial_index']}"}
+        unit["sources"] = [{"artifact_id":f"{provider}-receiver-{unit['trial_index']}",
+            "path":f"{provider}/trial-{unit['trial_index']}.json","sha256":f"{unit['trial_index']:064x}"}]
+    payload["findings"] = [ValidationFinding(code="calibration.receiver_terminal_zero_tail_omitted",
+        severity="warning", message="unsupported terminal all-stream zero-byte receiver tail excluded from coverage (6500 us)",
+        unit_id="trial-1").model_dump(mode="python")]
+    if change == "unrelated_warning":
+        payload["findings"].append(ValidationFinding(code="provenance.incomplete", severity="warning",
+            message="provenance is incomplete").model_dump(mode="python"))
+    if change == "no_source":
+        payload["metrics"]["value"]["units"][0]["sources"] = []
+    if change == "short_coverage":
+        payload["metrics"]["value"]["units"][0]["tcp"]["measured_seconds"]["value"] = 58.0
+    if change == "no_intervals":
+        payload["metrics"]["value"]["units"][0]["receiver_interval_count"] = 0
+    return ValidationResult.model_validate(payload)
+
+
+def test_source_bound_partial_cal_quality_consumes_only_verified_receiver_rows(tmp_path, monkeypatch):
+    from cloud_network_benchmark import acceptance_review
+    policy = tmp_path / "policy.json"
+    policy.write_text("{}", encoding="utf-8")
+    digest = hashlib.sha256(policy.read_bytes()).hexdigest()
+    monkeypatch.setattr(acceptance_review, "_cal_quality_policy",
+        lambda reference: ({"sha256": digest} if reference == {"path": str(policy), "sha256": digest}
+            else (_ for _ in ()).throw(ValueError("wrong policy source"))))
+    source = {"path": str(policy), "sha256": digest}
+    rows = [result("aws", "aws-run"), _quality_partial_result(policy_sha=digest), result("gcp", "gcp-run")]
+    assert select_common_n(rows, cal_quality_policy_source=source).common_n.value == 4
+    rows[1].findings.append(ValidationFinding(code="provenance.incomplete", severity="warning",
+        message="unrelated provenance warning"))
+    assert select_common_n(rows, cal_quality_policy_source=source).common_n.value is None
+
+
+@pytest.mark.parametrize("change", ["no_source", "short_coverage", "no_intervals"])
+def test_source_bound_partial_cal_quality_rejects_unproven_receiver_rows(tmp_path, monkeypatch, change):
+    from cloud_network_benchmark import acceptance_review
+    policy = tmp_path / "policy.json"
+    policy.write_text("{}", encoding="utf-8")
+    digest = hashlib.sha256(policy.read_bytes()).hexdigest()
+    monkeypatch.setattr(acceptance_review, "_cal_quality_policy", lambda _reference: {"sha256": digest})
+    source = {"path": str(policy), "sha256": digest}
+    rows = [result("aws", "aws-run"), _quality_partial_result(policy_sha=digest, change=change),
+        result("gcp", "gcp-run")]
+    assert select_common_n(rows, cal_quality_policy_source=source).common_n.value is None
+
+
+def test_source_bound_partial_cal_quality_rejects_wrong_source_digest(tmp_path, monkeypatch):
+    from cloud_network_benchmark import acceptance_review
+    policy = tmp_path / "policy.json"
+    policy.write_text("{}", encoding="utf-8")
+    digest = hashlib.sha256(policy.read_bytes()).hexdigest()
+    monkeypatch.setattr(acceptance_review, "_cal_quality_policy", lambda ref: {"sha256": digest})
+    rows = [result("aws", "aws-run"), _quality_partial_result(policy_sha=digest), result("gcp", "gcp-run")]
+    wrong = {"path": str(policy), "sha256": "b" * 64}
+    assert select_common_n(rows, cal_quality_policy_source=wrong).common_n.value is None

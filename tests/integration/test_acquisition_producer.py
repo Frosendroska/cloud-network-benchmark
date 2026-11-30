@@ -534,6 +534,61 @@ def test_iperf_native_reporter_accepts_per_stream_skew_on_terminal_zero_tail(tmp
     assert len(windows) == 4
 
 
+def test_iperf_terminal_zero_tail_policy_preserves_prefix_and_marks_only_bounded_tail(tmp_path):
+    source, records, commands, builds = _bind_two_stream_iperf_fixture(
+        tmp_path, final_duration_us=6_500)
+    windows = list(iter_source_windows(tmp_path, source, records, commands, builds,
+        max_terminal_zero_tail_us=600_000))
+    supported = [window for window in windows if window.supported]
+    omitted = [window for window in windows if not window.supported]
+    assert len(supported) == 4
+    assert all(window.has_positive_inner_support or window.omitted is True for window in supported)
+    assert len(omitted) == 2
+    assert all(window.kind == "receiver_terminal_zero_tail_unsupported"
+        and window.bytes == 0 and window.omitted is False
+        and window.end_earliest_ns - window.start_earliest_ns == 6_500_000
+        for window in omitted)
+    # The opt-in never promotes a tail into support when its measured duration
+    # exceeds the Source 2b3 cap.
+    with pytest.raises(ValueError, match="duration remains unsupported"):
+        list(iter_source_windows(tmp_path, source, records, commands, builds,
+            max_terminal_zero_tail_us=6_499))
+
+
+def test_validation_helper_uses_only_pinned_cal_quality_policy_for_bounded_tail(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from cloud_network_benchmark import acceptance_review
+    from cloud_network_benchmark.contracts import ClockMapping, Evidence
+    from cloud_network_benchmark.contracts.measurements import CommandEvidence
+    from cloud_network_benchmark.validation import _acquisition_windows
+
+    policy = {"path": str(tmp_path / "policy.json"), "sha256": "a" * 64}
+    monkeypatch.setattr(acceptance_review, "_cal_quality_policy", lambda reference:
+        {"sha256": policy["sha256"]} if reference == policy else (_ for _ in ()).throw(ValueError("wrong source")))
+    source, records, commands, builds = _bind_two_stream_iperf_fixture(
+        tmp_path, final_duration_us=6_500)
+    commands = [CommandEvidence(schema_version=2, request=command.request,
+        result=command.result, producer=command.producer, deployment_id=command.deployment_id,
+        unit_id=command.unit_id, binary_version={"value":builds[0].binary_version},
+        source_identity={"value":builds[0].source_reference},
+        monotonic_started={"unavailable_reason":"fixture"},
+        monotonic_finished={"unavailable_reason":"fixture"}) for command in commands]
+    mapping = ClockMapping(vm_role=VmRole.VM_B, monotonic_seconds=0,
+        utc_timestamp=datetime(2026, 10, 21, tzinfo=timezone.utc),
+        estimated_error_ms={"value": 0}, synchronization_source={"value": "fixture"})
+    timing = SimpleNamespace(unit_id="short-multiflow",
+        acquisition_sources=Evidence(value=[source]), clock_mappings=[mapping])
+    unit = SimpleNamespace(unit_id="short-multiflow", measured_seconds=60)
+    value = SimpleNamespace(child_result_root=str(tmp_path), artifact_records=records,
+        commands=commands, cal_quality_policy_source=policy, mode="calibration",
+        measurement_units=[unit])
+    notes = []
+    windows, errors = _acquisition_windows(value, timing, bounded_tail_notes=notes)
+    assert not errors
+    assert len(windows) == 2
+    assert notes == [(source.log_artifact_id, 6_500), (source.log_artifact_id, 6_500)]
+
+
 @pytest.mark.parametrize(("duration", "byte_counts"), [
     (1_000, (0, 1)),  # a positive stream prevents all-stream suppression
     (1_000_000, (0, 0)),  # normal one-second zero-byte intervals are reported

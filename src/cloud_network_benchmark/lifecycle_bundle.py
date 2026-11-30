@@ -490,18 +490,210 @@ def persist_validation(*, root: Path, validator_input_path: Path, value: Validat
     return result, summary
 
 
-def recommend_calibration_common_n(results: Sequence[Any]):
-    """Expose the existing F08 evidence recommendation without editing config."""
+def _quality_snapshot_paths(value: ValidatorInput, child_root: Path,
+        records: Sequence[ArtifactRecord]) -> dict[str, Any]:
+    """Point relocated CAL inputs at their exact copied snapshot artifacts."""
+    by_id: dict[str, list[ArtifactRecord]] = {}
+    for record in records:
+        by_id.setdefault(record.artifact_id, []).append(record)
+
+    def snapshot_path(artifact_id: str) -> str:
+        matches = by_id.get(artifact_id, [])
+        if len(matches) != 1:
+            raise ValueError(f"derived CAL input requires one exact {artifact_id} artifact record")
+        record = matches[0]
+        if record.retrieval_state != "verified":
+            raise ValueError(f"derived CAL {artifact_id} artifact is not verified")
+        return str(resolve_artifact_path(child_root, record.path))
+
+    updates: dict[str, Any] = {
+        "config_snapshot_path": snapshot_path("config_snapshot"),
+        "resolved_snapshot_path": snapshot_path("resolved_snapshot"),
+    }
+    if value.schedule_snapshot_path.value is not None:
+        updates["schedule_snapshot_path"] = Evidence[str](
+            value=snapshot_path("schedule_snapshot"))
+    return updates
+
+
+def recommend_calibration_common_n(results: Sequence[Any], *,
+        validator_inputs: Sequence[ValidatorInput] = (),
+        cal_quality_policy_source: Mapping[str, str] | None = None,
+        quality_output_root: Path | None = None):
+    """Recommend N; optionally revalidate CAL inputs into a separate evidence root."""
     from .calibration import select_common_n
     from .contracts.validation import ValidationResult
+    from .validation import validate_bundle
     validated = [ValidationResult.model_validate(item) for item in results]
-    return select_common_n(validated)
+    if cal_quality_policy_source is not None:
+        if not validator_inputs or quality_output_root is None:
+            raise ValueError("CAL quality revalidation requires ValidatorInputs and a new output root")
+        from .acceptance_review import _cal_quality_policy
+        _cal_quality_policy(cal_quality_policy_source)
+        by_run = {item.identity.run_id: item for item in validator_inputs}
+        if len(by_run) != len(validator_inputs) or not set(by_run) <= {item.run_id for item in validated}:
+            raise ValueError("CAL quality ValidatorInputs must uniquely match supplied result identities")
+        partial_run_ids = {str(item.run_id) for item in validated
+            if str(item.validation_status.data_validity) != "valid"}
+        if not partial_run_ids <= set(by_run):
+            raise ValueError("every partial CAL result requires its materialized ValidatorInput")
+        requested_output_root = Path(quality_output_root).expanduser()
+        if requested_output_root.name in {"", ".", ".."}:
+            raise ValueError("CAL quality output root must name a new directory")
+        output_parent = requested_output_root.parent.resolve(strict=True)
+        output_root = output_parent / requested_output_root.name
+        if output_root.exists() or output_root.is_symlink():
+            raise FileExistsError("CAL quality output root must be a new path")
+        source_roots = [Path(item.child_result_root).resolve(strict=True) for item in by_run.values()]
+        for source_root in source_roots:
+            if (output_root == source_root or output_root.is_relative_to(source_root)
+                    or source_root.is_relative_to(output_root)):
+                raise ValueError("CAL quality output must be isolated from every original child result root")
+        output_root.mkdir(parents=True, mode=0o700)
+        from .bootstrap import BuildObservation
+        from .acquisition import _parse_build_identity
+        from .contracts.common import VmRole
+        from .paths import atomic_write_json
+        from .manifests import ChildRunManifest
+        from .contracts.artifacts import ArtifactRecord
+        import shutil
+        from datetime import datetime, timezone
+        for index, result in enumerate(validated):
+            value = by_run.get(result.run_id)
+            if value is None:
+                if str(result.validation_status.data_validity) != "valid":
+                    raise ValueError("a partial CAL result requires its materialized ValidatorInput")
+                continue
+            if value.mode != "calibration" or value.identity.run_id != result.run_id:
+                raise ValueError("CAL quality ValidatorInput differs from the saved calibration result")
+            builds = []
+            for record in value.artifact_records:
+                if record.kind != "build-identity":
+                    continue
+                record.verify_materialized_file(Path(value.child_result_root))
+                raw = resolve_artifact_path(Path(value.child_result_root), record.path).read_bytes()
+                identity = _parse_build_identity(raw)
+                builds.append(BuildObservation(role=str(record.producer), tool=str(identity["tool"]),
+                    source_reference=str(identity["source_reference"]), source_sha256=str(identity["source_sha256"]),
+                    compiler_version=str(identity["compiler_version"]), binary_path=str(identity["binary_path"]),
+                    binary_version=str(identity["binary_version"]), binary_sha256=str(identity["binary_sha256"]),
+                    capabilities=str(identity["capabilities"]).split(","), artifact_id=record.artifact_id,
+                    upstream_commit=str(identity["upstream_commit"]), patch_path=str(identity["patch_path"]),
+                    patch_sha256=str(identity["patch_sha256"]), build_configuration=str(identity["build_configuration"]),
+                    observation_capability=str(identity["observation_capability"]),
+                    observation_semantics=str(identity["observation_semantics"]), identity_bytes=raw.decode("utf-8")))
+            mappings = []
+            for timing in value.timings:
+                for mapping in timing.clock_mappings:
+                    if mapping not in mappings:
+                        mappings.append(mapping)
+            bound, _sources, unavailable = bind_retrieved_acquisition_sources(value=value,
+                child_root=Path(value.child_result_root), source_artifact_records=value.artifact_records,
+                build_evidence=builds,
+                receiver_command_evidence=[command for command in value.commands if command.producer == VmRole.VM_B],
+                clock_mappings=mappings, cal_quality_policy_source=cal_quality_policy_source)
+            if any(not message.startswith(
+                    "bounded all-stream zero-byte terminal tail excluded from support: ")
+                    for message in unavailable.values()):
+                raise ValueError("CAL quality source replay has an unrelated or unsupported acquisition gap")
+            source_root = Path(value.child_result_root).resolve(strict=True)
+            run_root = output_root / "runs" / result.run_id
+            if (run_root == source_root or run_root.is_relative_to(source_root)
+                    or source_root.is_relative_to(run_root)):
+                raise ValueError("CAL quality output must be isolated from the original child result root")
+            for current, dirs, files in os.walk(source_root, followlinks=False):
+                for name in [*dirs, *files]:
+                    if (Path(current) / name).is_symlink():
+                        raise ValueError("source child result root contains a symlink")
+            run_root.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            def omit_prior_validation(directory: str, names: list[str]) -> set[str]:
+                return {"validation"} if Path(directory) == source_root and "validation" in names else set()
+            shutil.copytree(source_root, run_root,
+                ignore=omit_prior_validation, symlinks=False)
+            copied_child = output_root / "manifests" / f"{result.run_id}.json"
+            copied_child.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            original_child_input = Path(value.child_manifest_path).expanduser()
+            if original_child_input.is_symlink():
+                raise ValueError("source child manifest must not be a symlink")
+            original_child = original_child_input.resolve(strict=True)
+            shutil.copyfile(original_child, copied_child)
+            copied_child.chmod(0o600)
+            prior_child = ChildRunManifest.model_validate_json(copied_child.read_text(encoding="utf-8"))
+            projected_records = {(item.artifact_id, item.path, item.unit_id): item
+                for item in bound.artifact_records}
+            changed_timing_records = []
+            from .contracts.common import Evidence, StringEvidence
+            for timing in bound.timings:
+                previous = next((item for item in value.timings if item.unit_id == timing.unit_id), None)
+                if previous == timing:
+                    continue
+                record = next((item for item in value.artifact_records
+                    if item.kind == "measurement_timing" and item.unit_id == timing.unit_id
+                    and item.retrieval_state == "verified"), None)
+                if record is None:
+                    raise ValueError("quality-projected timing lacks a verified saved timing artifact")
+                record.verify_materialized_file(source_root)
+                timing_path = resolve_artifact_path(run_root, record.path)
+                atomic_write_json(timing_path, [timing.model_dump(mode="json")])
+                size, digest = _sha256(timing_path)
+                updated = record.model_copy(update={"size_bytes": Evidence[int](value=size),
+                    "sha256": StringEvidence(value=digest)})
+                updated = ArtifactRecord.model_validate(updated.model_dump(mode="python"))
+                projected_records[(record.artifact_id, record.path, record.unit_id)] = updated
+                changed_timing_records.append(updated)
+            snapshot_paths = _quality_snapshot_paths(bound, run_root,
+                list(projected_records.values()))
+            bound = ValidatorInput.model_validate({**bound.model_dump(mode="python"),
+                "child_manifest_path": str(copied_child), "child_result_root": str(run_root),
+                **snapshot_paths,
+                "artifact_records": [item.model_dump(mode="python") for item in projected_records.values()]})
+            manifest_units = {unit.unit_id for unit in prior_child.measurement_units}
+            manifest_timings = [timing for timing in bound.timings if timing.unit_id in manifest_units]
+            manifest_records = [record for record in bound.artifact_records
+                if record.unit_id is None or record.unit_id in manifest_units]
+            # This is a derived validation projection, not an update to the
+            # immutable lifecycle child. Validate and write a fresh typed view;
+            # the canonical runtime updater correctly refuses to replace its
+            # already-bound timing sources.
+            derived_child = ChildRunManifest.model_validate({
+                **prior_child.model_dump(mode="python"),
+                "timings": [item.model_dump(mode="python") for item in manifest_timings],
+                "artifact_records": [item.model_dump(mode="python") for item in manifest_records],
+                "updated_at": max(datetime.now(timezone.utc), prior_child.updated_at),
+            })
+            atomic_write_json(copied_child, derived_child.model_dump(mode="json"))
+            source_manifest_sha = hashlib.sha256(original_child.read_bytes()).hexdigest()
+            source_input_sha = hashlib.sha256(json.dumps(value.model_dump(mode="json"),
+                sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+            projection_path = run_root / "quality-revalidation.json"
+            validator_path = run_root / "validation" / "input.json"
+            revised, _summary = persist_validation(root=run_root, validator_input_path=validator_path,
+                value=bound, evaluated_at=result.evaluated_at)
+            from .paths import write_exclusive
+            revised_result_path = run_root / "validation" / "result.json"
+            write_exclusive(projection_path, (json.dumps({
+                "schema_version": 1,
+                "policy_source": dict(cal_quality_policy_source),
+                "source_child_manifest_sha256": source_manifest_sha,
+                "source_validator_input_sha256": source_input_sha,
+                "source_validation_result_sha256": hashlib.sha256(json.dumps(
+                    result.model_dump(mode="json"), sort_keys=True,
+                    separators=(",", ":")).encode("utf-8")).hexdigest(),
+                "derived_child_manifest_sha256": hashlib.sha256(copied_child.read_bytes()).hexdigest(),
+                "derived_validator_input_sha256": hashlib.sha256(validator_path.read_bytes()).hexdigest(),
+                "derived_validation_result_sha256": hashlib.sha256(revised_result_path.read_bytes()).hexdigest(),
+                "derived_artifact_records": [item.model_dump(mode="json") for item in changed_timing_records],
+            }, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            validated[index] = revised
+    return select_common_n(validated, cal_quality_policy_source=cal_quality_policy_source)
 
 
 def bind_retrieved_acquisition_sources(*, value: ValidatorInput,
         child_root: Path, source_artifact_records: Sequence[ArtifactRecord],
         build_evidence: Sequence[Any], receiver_command_evidence: Sequence[Any],
-        clock_mappings: Sequence[Any]) -> tuple[ValidatorInput, tuple[Any, ...], dict[str, str]]:
+        clock_mappings: Sequence[Any],
+        cal_quality_policy_source: Mapping[str, str] | None = None
+        ) -> tuple[ValidatorInput, tuple[Any, ...], dict[str, str]]:
     """Bind verified raw sources and the nearest actual producer clock map.
 
     Clock anchors come from the retrieved observation stream; the selected
@@ -512,6 +704,14 @@ def bind_retrieved_acquisition_sources(*, value: ValidatorInput,
     from .acquisition import bind_acquisition_sources, iter_source_windows, parse_observation_stream
     from .contracts.common import Evidence
     from .contracts.measurements import AcquisitionSource, MeasurementTiming
+
+    quality_tail_limits: dict[str, int] = {}
+    if cal_quality_policy_source is not None:
+        if value.mode != "calibration":
+            raise ValueError("CAL quality tail policy is only valid for calibration acquisition replay")
+        from .acceptance_review import cal_quality_tail_limit_us
+        quality_tail_limits = {unit.unit_id: cal_quality_tail_limit_us(
+            cal_quality_policy_source, unit.measured_seconds) for unit in value.measurement_units}
 
     records = list(source_artifact_records)
     by_key = {(record.artifact_id, record.path, record.unit_id): record for record in records}
@@ -576,7 +776,14 @@ def bind_retrieved_acquisition_sources(*, value: ValidatorInput,
                     raise ValueError("duplicate acquisition command identity has contradictory evidence")
                 replay_commands[key] = command
             windows = list(iter_source_windows(child_root, source, records,
-                tuple(replay_commands.values()), build_evidence, clock_mappings=clock_mappings))
+                tuple(replay_commands.values()), build_evidence, clock_mappings=clock_mappings,
+                max_terminal_zero_tail_us=(quality_tail_limits.get(unit_id)
+                    if source.tool == "iperf3" else None)))
+            for window in windows:
+                if window.kind == "receiver_terminal_zero_tail_unsupported":
+                    unavailable[source.log_artifact_id] = (
+                        f"bounded all-stream zero-byte terminal tail excluded from support: "
+                        f"{max(0, window.end_earliest_ns - window.start_earliest_ns) // 1000} us")
         except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
             unavailable[source.log_artifact_id] = f"verified acquisition replay failed: {exc}"
             continue
@@ -698,7 +905,9 @@ def bind_retrieved_acquisition_sources(*, value: ValidatorInput,
         merged_records[key] = record
     validated = ValidatorInput.model_validate({**value.model_dump(mode="python"),
         "artifact_records": [item.model_dump(mode="python") for item in merged_records.values()],
-        "timings": [item.model_dump(mode="python") for item in timings]})
+        "timings": [item.model_dump(mode="python") for item in timings],
+        "cal_quality_policy_source": (dict(cal_quality_policy_source)
+            if cal_quality_policy_source is not None else value.cal_quality_policy_source)})
     return validated, sources, unavailable
 
 

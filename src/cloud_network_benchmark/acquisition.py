@@ -50,6 +50,8 @@ class SourceWindow:
     omitted: bool | None
     source_byte_offset: int
     source_byte_length: int
+    supported: bool = True
+    bytes: int | None = None
 
     def __post_init__(self) -> None:
         vals = (self.start_earliest_ns, self.start_latest_ns, self.end_earliest_ns, self.end_latest_ns)
@@ -60,7 +62,7 @@ class SourceWindow:
 
     @property
     def has_positive_inner_support(self) -> bool:
-        return self.omitted is not True and self.start_latest_ns < self.end_earliest_ns
+        return self.supported and self.omitted is not True and self.start_latest_ns < self.end_earliest_ns
 
 
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -264,7 +266,8 @@ def _iperf_windows(records: Iterator[ParsedRecord], source: AcquisitionSource,
         raise ValueError("native iperf receiver JSONL has an unknown session tail")
     if native is not None and native.get("native_tail"):
         raise ValueError("native iperf receiver JSONL has an unknown truncated tail")
-    if native is not None and native.get("filtered_tail"):
+    if (native is not None and native.get("filtered_tail")
+            and not native.get("bounded_filtered_tail")):
         filtered = native["filtered_tail"]
         bounds = ", ".join(f"stream {stream} [{item['start_us']}, {item['end_us']}) us "
             f"({item['duration_us']} us)" for stream, item in sorted(filtered["streams"].items()))
@@ -342,7 +345,8 @@ def _check_iperf_settings(settings: Mapping[str, object], native: Mapping[str, o
 
 
 def _preflight_iperf_source(records_factory, source: AcquisitionSource,
-                            native: Mapping[str, object], outcome: object) -> None:
+                            native: Mapping[str, object], outcome: object,
+                            max_terminal_zero_tail_us: int | None = None) -> None:
     """Check shared session proof and interval/native correspondence before any yield."""
     settings: Mapping[str, object] | None = None
     origins: dict[tuple[str, str], int] = {}
@@ -446,7 +450,9 @@ def _preflight_iperf_source(records_factory, source: AcquisitionSource,
                         and duration * 10 < int(settings["interval_us"]))
                     if eligible:
                         filtered_streams[stream] = {"start_us": start, "end_us": end,
-                            "duration_us": duration, "bytes": byte_count}
+                            "duration_us": duration, "bytes": byte_count,
+                            "source_byte_offset": record.byte_offset,
+                            "source_byte_length": record.byte_length}
                     else:
                         # Positive bytes, omitted data or an ineligible short
                         # interval disproves this stream's terminal candidate.
@@ -474,8 +480,14 @@ def _preflight_iperf_source(records_factory, source: AcquisitionSource,
     filtered_tail = (len(expected_streams) == settings["num_streams"]
         and set(filtered_streams) == expected_streams
         and all(item["bytes"] == 0 for item in filtered_streams.values()))
+    bounded_filtered_tail = False
     if filtered_tail:
         partial_allowed = True
+        bounded_filtered_tail = (isinstance(max_terminal_zero_tail_us, int)
+            and not isinstance(max_terminal_zero_tail_us, bool)
+            and max_terminal_zero_tail_us >= 0
+            and all(0 < item["duration_us"] <= max_terminal_zero_tail_us
+                for item in filtered_streams.values()))
     if missing_native_row and not partial_allowed:
         raise ValueError("native iperf receiver output ends before the observed interval")
     try:
@@ -496,6 +508,7 @@ def _preflight_iperf_source(records_factory, source: AcquisitionSource,
     native["validated_interval_count"] = matched_count
     native["native_tail"] = native_tail
     native["filtered_tail"] = ({"streams": filtered_streams} if filtered_tail else None)
+    native["bounded_filtered_tail"] = bounded_filtered_tail
     native["_preflight_complete"] = True
 
 
@@ -542,7 +555,8 @@ def _parse_build_identity(raw: bytes) -> dict[str, object]:
 
 def iter_source_windows(child_root: Path, source: AcquisitionSource,
                         artifact_records: Sequence[ArtifactRecord], commands: Sequence[CommandEvidence],
-                        build_evidence: Sequence[object], clock_mappings: Sequence[ClockMapping] = ()) -> Iterator[SourceWindow]:
+                        build_evidence: Sequence[object], clock_mappings: Sequence[ClockMapping] = (), *,
+                        max_terminal_zero_tail_us: int | None = None) -> Iterator[SourceWindow]:
     """Verify source references and stream raw-derived windows; never trust declared totals."""
     by_id: dict[str, list[ArtifactRecord]] = {}
     for item in artifact_records:
@@ -727,8 +741,18 @@ def iter_source_windows(child_root: Path, source: AcquisitionSource,
         if not found_session_anchor:
             raise ValueError("iperf session clock anchor is missing")
     if native_metadata is not None:
-        _preflight_iperf_source(iperf_records, source, native_metadata, outcome)
+        _preflight_iperf_source(iperf_records, source, native_metadata, outcome,
+            max_terminal_zero_tail_us=max_terminal_zero_tail_us)
     yield from _iperf_windows(iperf_records(), source, native_metadata)
+    if native_metadata is not None and native_metadata.get("filtered_tail"):
+        filtered = native_metadata["filtered_tail"]["streams"]
+        for stream, item in sorted(filtered.items()):
+            yield SourceWindow("receiver_terminal_zero_tail_unsupported", "iperf3",
+                str(source.producer), source.boot_id, source.clock_domain, source.session_id,
+                str(stream), item["start_us"] * 1000, item["start_us"] * 1000,
+                item["end_us"] * 1000, item["end_us"] * 1000, False,
+                item["source_byte_offset"], item["source_byte_length"], supported=False,
+                bytes=item["bytes"])
     if outcome not in {None, "succeeded"}:
         raise ValueError(f"acquisition producer command outcome {outcome!r} leaves an unknown tail")
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import copy
+import math
 from pathlib import Path
 import subprocess
 from typing import Any, Mapping
@@ -33,6 +34,15 @@ def _cal_quality_policy(reference: Mapping[str, Any]) -> dict[str, Any]:
     if policy.get("funding_or_dispatch_by_this_record") is not False or policy.get("new_spending_ceiling_or_reserve_release") is not False:
         raise ValueError("CAL quality policy cannot authorize spending or dispatch")
     return policy
+
+
+def cal_quality_tail_limit_us(reference: Mapping[str, Any], requested_seconds: float) -> int:
+    """Return the delegated 1%-capped-at-one-second receiver tail bound."""
+    _cal_quality_policy(reference)
+    if (isinstance(requested_seconds, bool) or not isinstance(requested_seconds, (int, float))
+            or not math.isfinite(requested_seconds) or requested_seconds <= 0):
+        raise ValueError("CAL quality tail bound requires a positive requested duration")
+    return int(min(float(requested_seconds) * .01, 1.0) * 1_000_000)
 
 
 def _cal_cleanup_closeout(reference: Mapping[str, Any], original: Any, child: Any) -> None:

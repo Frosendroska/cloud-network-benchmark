@@ -29,18 +29,30 @@ from .native import NativeParse, SourceRef, parse_iperf3, parse_sockperf, receiv
 
 
 def _acquisition_windows(value: ValidatorInput, timing: MeasurementTiming, *,
-                         verified_iperf_origins: dict[str, dict[str, Any]] | None = None
+                         verified_iperf_origins: dict[str, dict[str, Any]] | None = None,
+                         max_terminal_zero_tail_us: int | None = None,
+                         bounded_tail_notes: list[tuple[str, int]] | None = None
                          ) -> tuple[list[Any], list[str]]:
     """Replay producer-declared acquisition sources against their materialized F01R bytes."""
     sources = timing.acquisition_sources.value
     if not sources:
         return [], []
+    if max_terminal_zero_tail_us is None and value.cal_quality_policy_source is not None:
+        if value.mode != ExperimentMode.CALIBRATION:
+            raise ValueError("CAL quality tail policy is only valid for calibration acquisition replay")
+        unit = next((item for item in value.measurement_units if item.unit_id == timing.unit_id), None)
+        if unit is None:
+            raise ValueError("CAL quality tail policy requires the timing's declared measurement unit")
+        from .acceptance_review import cal_quality_tail_limit_us
+        max_terminal_zero_tail_us = cal_quality_tail_limit_us(
+            value.cal_quality_policy_source, unit.measured_seconds)
     from .acquisition import iter_source_windows
     from .bootstrap import BuildObservation
 
     root = Path(value.child_result_root)
     windows: list[tuple[str, float, float]] = []
     errors: list[str] = []
+    local_tail_notes: list[tuple[str, int]] = []
     for source in sources:
         referenced = {source.log_artifact_id, source.build_artifact_id, *source.native_artifact_ids}
         candidates = [record for record in value.artifact_records if record.artifact_id in referenced]
@@ -86,8 +98,14 @@ def _acquisition_windows(value: ValidatorInput, timing: MeasurementTiming, *,
                 raise ValueError("source clock domain lacks one bounded clock mapping")
             mapping = mappings[0]
             uncertainty = mapping.estimated_error_ms.value / 1000
-            replayed_windows = list(iter_source_windows(root, source, candidates, value.commands, [build], timing.clock_mappings))
+            replayed_windows = list(iter_source_windows(root, source, candidates, value.commands,
+                [build], timing.clock_mappings,
+                max_terminal_zero_tail_us=(max_terminal_zero_tail_us if source.tool == "iperf3" else None)))
             for window in replayed_windows:
+                if window.kind == "receiver_terminal_zero_tail_unsupported":
+                    local_tail_notes.append((source.log_artifact_id,
+                        max(0, window.end_earliest_ns - window.start_earliest_ns) // 1000))
+                    continue
                 start = mapping.utc_timestamp.timestamp() + window.start_latest_ns / 1_000_000_000 - mapping.monotonic_seconds + uncertainty
                 end = mapping.utc_timestamp.timestamp() + window.end_earliest_ns / 1_000_000_000 - mapping.monotonic_seconds - uncertainty
                 if window.has_positive_inner_support and end > start:
@@ -162,6 +180,8 @@ def _acquisition_windows(value: ValidatorInput, timing: MeasurementTiming, *,
                 verified_iperf_origins[source.session_id] = observed
         except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
             errors.append(f"{source.tool} acquisition replay failed: {type(exc).__name__}: {exc}")
+    if bounded_tail_notes is not None:
+        bounded_tail_notes.extend(local_tail_notes)
     return windows, errors
 
 
@@ -314,6 +334,8 @@ def _validate_artifacts(value: ValidatorInput) -> tuple[list[ValidationFinding],
         "implementation_git": value.implementation_git.model_dump(mode="json"),
         "design_git": value.design_git.model_dump(mode="json"),
         "tool_versions": value.tool_versions.model_dump(mode="json"),
+        "cal_quality_policy_sha256": (value.cal_quality_policy_source.get("sha256")
+            if value.cal_quality_policy_source is not None else None),
         "source_refs": [
             {"artifact_id": r.artifact_id, "path": r.path, "sha256": r.sha256.value,
              "unit_id": r.unit_id, "producer": str(r.producer)}
@@ -1826,6 +1848,13 @@ def validate_bundle(value: ValidatorInput, *, evaluated_at: datetime) -> Validat
     findings.extend(_validate_manifests(value))
     findings.extend(_finding("provenance.prebuilt_origin_invalid", "error", error)
         for error in _prebuilt_origin_errors(value))
+    quality_tail_limits: dict[str, int] = {}
+    if value.cal_quality_policy_source is not None:
+        if value.mode != ExperimentMode.CALIBRATION:
+            raise ValueError("CAL quality tail policy is only valid for calibration replay")
+        from .acceptance_review import cal_quality_tail_limit_us
+        quality_tail_limits = {unit.unit_id: cal_quality_tail_limit_us(
+            value.cal_quality_policy_source, unit.measured_seconds) for unit in value.measurement_units}
     resolved_findings, resolved_obj = _resolved_snapshot_findings(value)
     findings.extend(resolved_findings)
     findings.extend(_command_findings(value))
@@ -1833,11 +1862,19 @@ def validate_bundle(value: ValidatorInput, *, evaluated_at: datetime) -> Validat
     verified_origins_by_unit: dict[str, dict[str, dict[str, Any]]] = {}
     for timing in value.timings:
         verified_origins: dict[str, dict[str, Any]] = {}
-        windows, errors = _acquisition_windows(value, timing, verified_iperf_origins=verified_origins)
+        tail_notes: list[tuple[str, int]] = []
+        windows, errors = _acquisition_windows(value, timing,
+            verified_iperf_origins=verified_origins,
+            max_terminal_zero_tail_us=quality_tail_limits.get(timing.unit_id),
+            bounded_tail_notes=tail_notes)
         verified_origins_by_unit[timing.unit_id] = verified_origins
         acquisition[timing.unit_id] = (windows, errors)
         findings.extend(_finding("provenance.acquisition_source_invalid", "error", error,
                                  unit=timing.unit_id) for error in errors)
+        findings.extend(_finding("calibration.receiver_terminal_zero_tail_omitted", "warning",
+            f"unsupported terminal all-stream zero-byte receiver tail excluded from coverage ({duration_us} us)",
+            unit=timing.unit_id, artifact=artifact_id)
+            for artifact_id, duration_us in tail_notes)
     listener_origins = _listener_session_origins(acquisition, verified_origins_by_unit)
     if value.retrieval_failure is not None:
         findings.append(_finding("retrieval.failed", "warning", "artifact retrieval failure is recorded; bundle cannot be complete"))

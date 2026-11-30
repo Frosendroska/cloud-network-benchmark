@@ -99,6 +99,32 @@ def test_empty_materialized_bundle_is_unavailable_and_explains_missing_evidence(
     assert len(result.metrics.value["units"]) == 3
 
 
+def test_derived_cal_quality_input_rebinds_snapshot_paths_to_copied_artifacts(repository_root, tmp_path):
+    from cloud_network_benchmark.lifecycle_bundle import _quality_snapshot_paths
+
+    value = make_input(repository_root)
+    copied_root = tmp_path / "derived" / value.identity.run_id
+    records = []
+    for artifact_id in ("config_snapshot", "resolved_snapshot"):
+        declaration = value.artifacts[artifact_id]
+        digest = value.config_sha256 if artifact_id == "config_snapshot" else (
+            value.resolved_sha256.value or "a" * 64)
+        records.append(ArtifactRecord(artifact_id=artifact_id, path=declaration.path,
+            kind=declaration.kind, producer=declaration.producer, unit_id=None,
+            deployment_id=value.identity.deployment_id, closed=True,
+            size_bytes={"value":0}, sha256={"value":digest}, retrieval_state="verified"))
+    updates = _quality_snapshot_paths(value, copied_root, records)
+    copied = ValidatorInput.model_validate({**value.model_dump(mode="python"),
+        "child_result_root":str(copied_root), "artifact_records":records,
+        "config_snapshot_path":updates["config_snapshot_path"],
+        "resolved_snapshot_path":updates["resolved_snapshot_path"]})
+    assert copied.config_snapshot_path == str(copied_root / records[0].path)
+    assert copied.resolved_snapshot_path == str(copied_root / records[1].path)
+    with pytest.raises(ValueError, match="config_snapshot path must match artifact declaration"):
+        ValidatorInput.model_validate({**value.model_dump(mode="python"),
+            "child_result_root":str(copied_root), "artifact_records":records})
+
+
 def test_f08_intersects_materialized_loaded_sockperf_and_receiver_sources(repository_root, tmp_path):
     from cloud_network_benchmark.acquisition import bind_acquisition_sources
     from cloud_network_benchmark.bootstrap import materialize_build_identity_artifacts

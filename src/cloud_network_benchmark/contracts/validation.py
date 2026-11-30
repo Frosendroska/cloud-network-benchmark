@@ -4,7 +4,7 @@ from typing import Dict, List, Optional
 from typing import Literal
 from datetime import datetime
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from pydantic import Field, model_validator
 
@@ -70,6 +70,7 @@ class ValidatorInput(StrictModel):
     failure: Optional[FailureEvidence]
     cleanup_failure: Optional[FailureEvidence]
     retrieval_failure: Optional[FailureEvidence] = None
+    cal_quality_policy_source: Optional[Dict[str, str]] = None
     vm_metadata: StructuredEvidence
     provider_metadata: StructuredEvidence
     tool_versions: StructuredEvidence
@@ -83,6 +84,15 @@ class ValidatorInput(StrictModel):
 
     @model_validator(mode="after")
     def canonical_roles(self) -> "ValidatorInput":
+        if self.cal_quality_policy_source is not None:
+            if (ExperimentMode(self.mode) != ExperimentMode.CALIBRATION
+                    or not isinstance(self.cal_quality_policy_source, dict)
+                    or set(self.cal_quality_policy_source) != {"path", "sha256"}
+                    or not isinstance(self.cal_quality_policy_source.get("path"), str)
+                    or not isinstance(self.cal_quality_policy_source.get("sha256"), str)
+                    or not Path(self.cal_quality_policy_source["path"]).is_absolute()
+                    or re.fullmatch(r"[a-f0-9]{64}", self.cal_quality_policy_source["sha256"]) is None):
+                raise ValueError("CAL quality policy source requires a pinned absolute path on calibration input")
         if self.expected_vm_roles != [VmRole.VM_A.value, VmRole.VM_B.value]:
             raise ValueError("expected_vm_roles must be [vm_a, vm_b]")
         if len(set(self.enabled_phases)) != len(self.enabled_phases):
