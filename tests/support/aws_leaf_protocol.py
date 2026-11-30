@@ -97,6 +97,16 @@ class AwsLeafProtocol:
                      "ec2:ResourceTag/cnb_deployment_id": variables["deployment_id"]}}}]}
             resources["aws_iam_role.expiry"]["assume_role_policy"] = json.dumps(trust)
             resources["aws_iam_role_policy.expiry"]["policy"] = json.dumps(stop_policy)
+            # Bind the optional boundary from the exact production tfvars.
+            # The generic scope fixture predates this source-bound setting;
+            # omitting it would make the fake saved plan differ from the
+            # approved AWS expiry configuration.
+            if "expiry_role_permissions_boundary_arn" in variables:
+                boundary = variables["expiry_role_permissions_boundary_arn"]
+                resources["aws_iam_role.expiry"]["permissions_boundary"] = boundary
+                resources["aws_iam_role.expiry"]["tags"] = ({} if boundary is None else {
+                    "cnb_run_id": variables["run_id"],
+                    "cnb_deployment_id": variables["deployment_id"]})
             digest = hashlib.sha256(
                 f"{variables['run_id']}:{variables['deployment_id']}:{variables['region']}".encode()
             ).hexdigest()[:24]
