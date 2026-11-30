@@ -50,6 +50,7 @@ class AwsLeafProtocol:
         self._source.complete_cleanup = True
         self._source.driver = context.driver
         self._source.deployment = context.deployment
+        self._account_id = str(context.driver.settings.account_id)
         self._source.clock = type("ClockView", (), {"utc_now": staticmethod(context.clock)})()
         # The existing low-level responder defaults to Frankfurt. Bind its
         # provider readbacks to this actual observed deployment instead.
@@ -135,6 +136,12 @@ class AwsLeafProtocol:
 
     def run(self, request: CommandRequest) -> CommandResult:
         executable = Path(request.argv[0]).name if request.argv else ""
+        if (executable == "aws" and len(request.argv) >= 3
+                and request.argv[1:3] == ["sts", "get-caller-identity"]):
+            now = self.context.clock()
+            return CommandResult(action_id=request.action_id, outcome="succeeded",
+                started_at=now, finished_at=now, duration_seconds=0.0, exit_code=0,
+                stdout=json.dumps({"Account": self._account_id}, sort_keys=True), stderr="")
         aws_control = (request.action_id.startswith("aws-") and (
             (executable == "aws" and not any(Path(token).name == "terraform" for token in request.argv))
             or (request.action_id.startswith("aws-host-keyscan-") and executable == "ssh-keyscan")
@@ -199,6 +206,7 @@ class AwsLeafProtocol:
                 output = json.loads(result.stdout)
                 role_arn = f"arn:aws:iam::{reviewed_role[2]}:role/{reviewed_role[0]}"
                 output["role_arn"]["value"] = role_arn
+                output["document_name"]["value"] = reviewed_role[0]
             except (ValueError, KeyError, TypeError) as exc:
                 raise ValueError("AWS safety output fixture is malformed") from exc
             now = self.context.clock()
