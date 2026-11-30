@@ -138,6 +138,8 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
     ledger_path = state_root / "replacement-ledger.json"
     state_root.mkdir(mode=0o700)
     results_root.mkdir(mode=0o700)
+    settings["backup_destination"] = str(temp_root / "exports")
+    settings.pop("notification_hook", None)
     from tests.support.reduced_archive_protocol import synthetic_archive_sink_settings
     settings["archive_sink"] = synthetic_archive_sink_settings(temp_root / "archive-inputs")
     settings["archive_sink"]["restore_path"] = str(temp_root / "archive-restore")
