@@ -641,7 +641,7 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
             or capsule.get("status") != "archive_pending_replay"
             or set(capsule.get("providers", [])) != {"aws", "azure", "gcp"}):
         raise AssertionError("CAL lifecycle did not persist the actual three-provider replay capsule")
-    parent_manifest = json.loads(Path(capsule["parent_manifest_path"]).read_bytes())
+    parent_manifest = json.loads(Path(entry["parent_manifest_path"]).read_bytes())
     replay_campaign_id = str(parent_manifest.get("campaign_id", ""))
     if not replay_campaign_id:
         raise AssertionError("replay capsule parent manifest has no campaign identity")
