@@ -136,10 +136,23 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
         raise AssertionError("base settings must be a mapping")
     temp_root = tmp_path.resolve()
     state_root = temp_root / "private"
-    results_root = temp_root / "results"
+    configured_results_root = os.environ.get("CAL_JOINED_RESULTS_ROOT", "")
+    if not configured_results_root:
+        raise AssertionError("CAL_JOINED_RESULTS_ROOT must name a pre-created repository-owned result directory")
+    results_root = Path(configured_results_root).absolute()
+    owning_repository = Path(repository_root).resolve(strict=True)
+    if (results_root == owning_repository or not results_root.is_relative_to(owning_repository)
+            or not results_root.is_dir()):
+        raise AssertionError("CAL joined results root must be a pre-created directory inside the owning repository")
+    cursor = owning_repository
+    for part in results_root.relative_to(owning_repository).parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise AssertionError("CAL joined results root must not traverse repository symlinks")
+    if any(results_root.iterdir()):
+        raise AssertionError("CAL joined results root must be empty before this generated run")
     ledger_path = state_root / "replacement-ledger.json"
     state_root.mkdir(mode=0o700)
-    results_root.mkdir(mode=0o700)
     settings["backup_destination"] = str(temp_root / "exports")
     settings.pop("notification_hook", None)
     from tests.support.reduced_archive_protocol import synthetic_archive_sink_settings
@@ -544,7 +557,7 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
             assert row.get("execution_state") == "succeeded"
             assert row.get("cleanup_state") == "succeeded"
             assert row.get("archive_status", {}).get("status") == "verified"
-            responder = next(value for (name, _key), value in router._remotes.items()
+            responder = next(value for (name, _run_id, _deployment_id), value in router._remotes.items()
                 if name == provider)
             assert any(action.startswith("f09-guest-run-") for action in responder.actions)
         assert fake_gcs.objects and fake_gcs.downloaded
