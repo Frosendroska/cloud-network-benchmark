@@ -295,6 +295,8 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
             "valid_until": external_payload.get("valid_until")}
         card_data["external_liabilities"] = CheckedSource.model_validate(
             external_reference).model_dump(mode="json")
+        card_data["other_gross_eur"] = str(external_payload["gross_eur"])
+        card_data["other_personal_cash_eur"] = str(external_payload["personal_cash_eur"])
     card_data["cal_replacement_decision"] = {
         "schema_version": 1,
         "kind": "cal-replacement-financial-decision-v1",
