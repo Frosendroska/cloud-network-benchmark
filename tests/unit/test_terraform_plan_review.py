@@ -476,6 +476,47 @@ def test_receipt_after_finite_review_cutoff_never_reaches_apply(tmp_path, monkey
     assert not next(tmp_path.glob("*-review-*")).joinpath("accepted-review.json").exists()
 
 
+def test_machine_authority_ignores_human_review_timeout_but_keeps_request_deadline(tmp_path, monkeypatch):
+    elapsed = [100.0]
+    monkeypatch.setattr(tp.time, "monotonic", lambda: elapsed[0])
+    req, runner = request(tmp_path)
+    req = req.model_copy(update={"timeout_seconds": 240})
+    private_root = tmp_path / "private"
+    private_root.mkdir()
+    authority = {"authority_ref": {"path": "unused", "sha256": "a" * 64},
+        "entry_id": "V-S1", "stage_id": "stage", "draft_sha256": "b" * 64,
+        "scope_sha256": "c" * 64, "implementation_source_sha256": "d" * 64,
+        "config_sha256": "e" * 64, "runtime_sha256": "f" * 64,
+        "private_root": str(private_root), "reservation_expires_at": "2026-12-01T00:00:00Z"}
+
+    def decide(**_kwargs):
+        elapsed[0] = 200.0  # Past review_seconds=50, before the request deadline at 340.
+        return {"decision": "approved", "decision_type": "fixture"}
+
+    monkeypatch.setattr("cloud_network_benchmark.acceptance_plan_authority.machine_decision", decide)
+    result = tp.reviewed_apply(req, runner.run, review_seconds=50, machine_authority=authority)
+    assert result.outcome == "succeeded"
+    assert [row.argv[2] for row in runner.requests] == ["plan", "show", "apply"]
+
+    elapsed[0] = 100.0
+    deadline_root = tmp_path / "deadline"
+    deadline_root.mkdir()
+    req, runner = request(deadline_root)
+    req = req.model_copy(update={"timeout_seconds": 240})
+    private_root = tmp_path / "deadline-private"
+    private_root.mkdir()
+    authority["private_root"] = str(private_root)
+
+    def expire(**_kwargs):
+        elapsed[0] = 341.0
+        return {"decision": "approved", "decision_type": "fixture"}
+
+    monkeypatch.setattr("cloud_network_benchmark.acceptance_plan_authority.machine_decision", expire)
+    with pytest.raises(tp.PlanReviewError, match="original apply deadline"):
+        tp.reviewed_apply(req, runner.run, review_seconds=50, machine_authority=authority)
+    assert not any(row.argv[2] == "apply" for row in runner.requests)
+
+
 @pytest.mark.parametrize("condition", ["late", "cancelled", "request_mutated"])
 def test_manual_receipt_helper_rejects_late_cancelled_or_mutated_review(
         tmp_path, monkeypatch, condition):

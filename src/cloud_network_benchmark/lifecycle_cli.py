@@ -456,6 +456,8 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--acceptance-runtime-sha256")
             command.add_argument("--acceptance-schedule-sha256")
             command.add_argument("--acceptance-scheduled-start")
+            command.add_argument("--calibration-plan-authority", type=Path)
+            command.add_argument("--calibration-plan-authority-sha256")
     cleanup = commands.add_parser("cleanup")
     cleanup.add_argument("--recovery", required=True, type=Path)
     cleanup.add_argument("--runtime-config", type=Path,
@@ -546,6 +548,32 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                         "schedule_sha256": args.acceptance_schedule_sha256,
                         "scheduled_start": args.acceptance_scheduled_start or None,
                         "repository_root": str(Path.cwd()), "private_root": str(args.private_root)}
+                cal_args = (args.calibration_plan_authority,
+                    args.calibration_plan_authority_sha256)
+                if any(value is not None for value in cal_args):
+                    if any(value is None for value in cal_args):
+                        raise ValueError("CAL plan authority command binding is incomplete")
+                    if runtime.get("workflow_profile") != "all_cloud_calibration_v1":
+                        raise ValueError("CAL plan authority is limited to the all-cloud CAL profile")
+                    from .calibration_plan_authority import _digest, AUTHORITY_TYPE
+                    authority_path = Path(args.calibration_plan_authority)
+                    if _digest(authority_path) != args.calibration_plan_authority_sha256:
+                        raise ValueError("CAL plan authority changed before lifecycle start")
+                    authority = json.loads(authority_path.read_text(encoding="utf-8"))
+                    if authority.get("source_ref") != runtime.get("calibration_plan_authority_source"):
+                        raise ValueError("CAL plan authority Source differs from the frozen runtime Source")
+                    if (authority.get("config_sha256") != _digest(args.config)
+                            or authority.get("runtime_sha256") != _digest(args.runtime_config)
+                            or authority.get("entry_id") != "CAL-S1"
+                            or authority.get("stage_id") != runtime.get("observer", {}).get("stage_id")):
+                        raise ValueError("CAL plan authority differs from the launched config, runtime or stage")
+                    runtime["calibration_plan_authority"] = {
+                        "authority_type": AUTHORITY_TYPE,
+                        "authority_ref": {"path": str(authority_path),
+                            "sha256": args.calibration_plan_authority_sha256}}
+                elif (runtime.get("calibration_plan_authority_source") is not None
+                        or runtime.get("measurement_start_barrier", {}).get("start_policy") == "independent_ready"):
+                    raise ValueError("source-bound automatic CAL must not fall back to manual plan review")
             report = preview_lifecycle(config_path=args.config, repository_root=Path.cwd(),
                 schedule_path=args.schedule, row_id=args.row_id, cost_inputs_path=args.cost_inputs,
                 now=datetime.now(timezone.utc))

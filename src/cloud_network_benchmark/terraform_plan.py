@@ -503,27 +503,35 @@ def reviewed_apply(request: CommandRequest, run: Callable[[CommandRequest], Comm
         persisted_machine_decision_path = None
         persisted_machine_decision_sha256 = None
         if machine_authority is not None:
-            review_window = review_seconds if review_seconds > 0 else request.timeout_seconds
-            review_deadline = min(deadline, time.monotonic() + review_window)
+            # Deterministic plan admission is bounded by the real request/stage
+            # deadline. A human-review duration is not an authority for this path.
+            review_window = request.timeout_seconds
+            review_deadline = deadline
             if time.monotonic() >= review_deadline:
                 raise PlanReviewError("machine saved-plan admission window expired before decision")
             binding.update(review_window_seconds=review_window,
                 review_deadline_utc_epoch=_deadline_epoch(review_deadline),
                 review_published_at_utc_epoch=time.time())
-            from .acceptance_plan_authority import machine_decision
-            receipt = machine_decision(authority_ref=machine_authority["authority_ref"],
-                binding=binding, variables=json.loads(variables.read_bytes()), provider=provider,
-                entry_id=machine_authority["entry_id"], stage_id=machine_authority["stage_id"],
-                draft_sha256=machine_authority["draft_sha256"],
-                scope_sha256=machine_authority["scope_sha256"],
-                implementation_source_sha256=machine_authority["implementation_source_sha256"],
-                config_sha256=machine_authority["config_sha256"],
-                runtime_sha256=machine_authority["runtime_sha256"],
-                schedule_sha256=machine_authority.get("schedule_sha256"),
-                scheduled_start=machine_authority.get("scheduled_start"),
-                private_root=Path(machine_authority["private_root"]),
-                reservation_expires_at=machine_authority["reservation_expires_at"],
-                now=datetime.now(timezone.utc))
+            common = {"authority_ref": machine_authority["authority_ref"],
+                "binding": binding, "variables": json.loads(variables.read_bytes()),
+                "provider": provider, "entry_id": machine_authority["entry_id"],
+                "stage_id": machine_authority["stage_id"],
+                "draft_sha256": machine_authority["draft_sha256"],
+                "scope_sha256": machine_authority["scope_sha256"],
+                "implementation_source_sha256": machine_authority["implementation_source_sha256"],
+                "config_sha256": machine_authority["config_sha256"],
+                "runtime_sha256": machine_authority["runtime_sha256"],
+                "schedule_sha256": machine_authority.get("schedule_sha256"),
+                "scheduled_start": machine_authority.get("scheduled_start"),
+                "now": datetime.now(timezone.utc)}
+            if machine_authority.get("authority_type") == "cal-replacement-saved-plan-v1":
+                from .calibration_plan_authority import machine_decision
+                receipt = machine_decision(**common, private_root=Path(machine_authority["private_root"]))
+            else:
+                from .acceptance_plan_authority import machine_decision
+                receipt = machine_decision(**common,
+                    private_root=Path(machine_authority["private_root"]),
+                    reservation_expires_at=machine_authority["reservation_expires_at"])
             machine_decision_path = directory / "machine-plan-decision.json"
             _private(machine_decision_path, _json(receipt))
             machine_decision_sha256 = _hash(machine_decision_path)
@@ -550,7 +558,9 @@ def reviewed_apply(request: CommandRequest, run: Callable[[CommandRequest], Comm
             if review_seconds > 0 and time.time() >= original_review_cutoff(directory, binding):
                 raise PlanReviewError("original review cutoff elapsed before request publication completed")
             receipt = await_review(directory, binding, review_deadline)
-        if time.monotonic() >= review_deadline or time.monotonic() >= deadline:
+        if machine_authority is None and time.monotonic() >= review_deadline:
+            raise PlanReviewError("saved-plan review cutoff elapsed before acceptance")
+        if time.monotonic() >= deadline:
             raise PlanReviewError("original apply deadline elapsed before saved-plan admission")
         if machine_authority is None:
             if _review_is_closed(directory):
@@ -558,7 +568,8 @@ def reviewed_apply(request: CommandRequest, run: Callable[[CommandRequest], Comm
             _review_request_matches(directory, binding)
         _same((_hash(binary), _hash(json_path), _hash(variables), source_hash(root), _hash(state) if state.exists() or state.is_symlink() else None),
               (binary_hash, binding["json_sha256"], inputs_hash, sources_hash, state_hash), "reviewed artifact hashes")
-        if time.monotonic() >= review_deadline or time.monotonic() >= deadline or _review_is_closed(directory):
+        if (time.monotonic() >= deadline or (machine_authority is None
+                and (time.monotonic() >= review_deadline or _review_is_closed(directory)))):
             raise PlanReviewError("original apply deadline elapsed or review cutoff/cancellation before acceptance")
         if machine_authority is not None:
             _recheck_machine_decision(machine_decision_path, machine_decision_sha256, receipt)

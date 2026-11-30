@@ -214,6 +214,169 @@ def test_cal_current_history_funding_reconciles_once_with_locked_finance_check(
     assert book.path.read_bytes() == written
 
 
+def test_cal_replacement_financial_decision_binds_source_closed_baseline_and_new_child_scope(
+        repository_root, tmp_path, monkeypatch, request):
+    import cloud_network_benchmark.admission as admission
+    import cloud_network_benchmark.financial_controls as financial
+
+    book, inputs, review, _bundle, plan_request, now, _before, card_path, _old_approval = _setup(
+        tmp_path, repository_root, monkeypatch, request)
+    plan, reservation_request = plan_request
+    binding = financial_binding(plan, reservation_request)
+    human_source = {
+        "authority": "direct-human-user-message",
+        "kind": "genuine-human-CAL-replacement-automatic-plan-and-independent-start-decision",
+        "schema_version": 1,
+        "does_not_apply_funding_or_launch": True,
+        "source_message": {"role": "user", "raw_line_sha256":
+            "821896a7da27fcdcb1f567d510d6c8285d1e980b82c6196967d7c42d2eb4aeb8"},
+        "standing_review_policy_source_message": {"role": "user", "raw_line_sha256":
+            "cd5daa699b96b779473afbd5cfa3d0be81358e4c0afe2f5cd2384909eb99a1db"},
+        "bounded_operator_interpretation": {
+            "replacement_paid_CAL_executions": 1, "same_all_cloud_S1_profile": True,
+            "resource_lifetime_seconds": 5100, "provider_case_max_eur": "8",
+            "new_archive_max_eur": "1.44", "complete_case_max_eur": "9.44",
+            "new_reserve_release_eur": "0", "total_and_cumulative_cash_ceiling_eur": "1000",
+            "prior_CAL09_liabilities_remain_unknown_and_retained": True,
+            "working_funding_only_actual_shortfall_within_case_guard": True}}
+    source_path = tmp_path / "SYNTHETIC-genuine-CAL-replacement-instruction.json"
+    source_path.write_text(json.dumps(human_source, sort_keys=True))
+    source_ref = {"path": str(source_path),
+        "sha256": hashlib.sha256(source_path.read_bytes()).hexdigest()}
+    monkeypatch.setattr(financial, "_CAL_REPLACEMENT_SOURCE_SHA256", source_ref["sha256"])
+    monkeypatch.setattr(admission, "_CAL_REPLACEMENT_SOURCE_SHA256", source_ref["sha256"])
+
+    runtime_path = Path(plan.financial_binding["runtime_source"]["path"])
+    runtime_document = json.loads(runtime_path.read_text())
+    runtime_document["calibration_plan_authority_source"] = source_ref
+    runtime_document["calibration_manual_review_fallback"] = False
+    runtime_document["measurement_start_barrier"]["start_policy"] = "independent_ready"
+    runtime_document["measurement_start_barrier"].pop("ready_window_seconds", None)
+    runtime_path.write_text(json.dumps(runtime_document, sort_keys=True))
+    runtime_ref = {"path": str(runtime_path),
+        "sha256": hashlib.sha256(runtime_path.read_bytes()).hexdigest()}
+    runtime_binding = copy.deepcopy(plan.financial_binding)
+    runtime_binding["runtime_source"] = runtime_ref
+    runtime_binding["sources"] = [runtime_ref if row["path"] == runtime_ref["path"] else row
+        for row in runtime_binding["sources"]]
+    runtime_binding["effective_runtime_sha256"] = financial.digest(runtime_document)
+    plan = __import__("dataclasses").replace(plan, financial_binding=runtime_binding)
+    binding = financial_binding(plan, reservation_request)
+
+    card = json.loads(card_path.read_text())
+    card["entries"] = [binding]
+    card["cal_approval"] = None
+    baseline = {"revision": 1148, "sha256": "a" * 64}
+    decision = {"schema_version": 1, "kind": "cal-replacement-financial-decision-v1",
+        "source": source_ref, "predecessor_reservation_id": "SYNTHETIC-CAL09-RID",
+        "closed_ledger_revision": baseline["revision"],
+        "closed_ledger_sha256": baseline["sha256"], "batch_id": card["batch_id"],
+        "stage_id": card["stage_id"], "run_ids": binding["run_ids"],
+        "normalized_cost_sha256": inputs.payload_sha256}
+    card["cal_replacement_decision"] = decision
+    card_path.write_text(json.dumps(card, sort_keys=True))
+    card_sha = hashlib.sha256(card_path.read_bytes()).hexdigest()
+    plan = __import__("dataclasses").replace(plan, prerequisites={
+        **plan.prerequisites, "paid_authorization": {"source_path": str(card_path),
+            "source_sha256": card_sha}})
+    replacement_bundle = {"source": source_ref, "expected_closed_ledger": baseline,
+        "prior_reservation_id": "SYNTHETIC-CAL09-RID",
+        "financial_authorization_sha256": card_sha,
+        "normalized_cost_sha256": inputs.payload_sha256}
+
+    validated = admission._validated_cal_replacement_funding(replacement_bundle,
+        [(plan, reservation_request)], inputs, "thesis-primary", now)
+    assert validated[0].sha256 == source_ref["sha256"]
+    assert validated[1] == baseline
+    assert validated[2].run_ids == binding["run_ids"]
+    assert validated[3].sha256 == card_sha
+
+    # A replacement follows the real shape of the retained two-step unused
+    # restoration chain. The predecessor terminal check is isolated here; its
+    # full native source/evidence checks remain covered by the lifecycle path.
+    authority = financial.Source.model_validate(validated[3].model_dump())
+    bindings = {
+        "CAL09-A": {"run": "a"}, "CAL09-B": {"run": "b"},
+        "SYNTHETIC-CAL09-RID": {"run": "paid"}}
+    chain_rows = {}
+    chain_events = {}
+    for rid, successor in (("CAL09-A", "CAL09-B"), ("CAL09-B", "SYNTHETIC-CAL09-RID")):
+        payload = {"replacement": {"replaces_reservation_id": rid,
+            "candidate_binding_sha256": financial.digest(bindings[successor]),
+            "funding_by_bucket": {"primary": "0"}}}
+        ancestor_path = tmp_path / f"{rid}-restoration-source.json"
+        ancestor_path.write_text(json.dumps(payload, sort_keys=True))
+        ancestor_sha = hashlib.sha256(ancestor_path.read_bytes()).hexdigest()
+        chain_rows[rid] = {"reservation_id": rid, "financial_terminal_state": "cancelled_unused",
+            "financial": {"cal_approval": {"synthetic": rid}, "binding": bindings[rid]}}
+        chain_events[f"cancel-unused:{rid}"] = {"payload": {"cal_unused_replacement": {
+            "source_path": str(ancestor_path), "source_sha256": ancestor_sha,
+            "candidate_binding_sha256": financial.digest(bindings[successor]),
+            "restored_funding_by_bucket": {"primary": "0"}, "consumed_by": successor}}}
+    chain_rows["SYNTHETIC-CAL09-RID"] = {"reservation_id": "SYNTHETIC-CAL09-RID",
+        "financial_terminal_state": None,
+        "financial": {"cal_approval": {"synthetic": "paid"},
+            "binding": bindings["SYNTHETIC-CAL09-RID"]}}
+    chain_state = {"reservations": chain_rows, "events": chain_events,
+        "source_history": [{"cal_replacement_funding": {
+            "intent": {"authority_sha256": authority.sha256,
+                "predecessor_reservation_id": "SYNTHETIC-CAL09-RID",
+                "closed_ledger_revision": baseline["revision"],
+                "closed_ledger_sha256": baseline["sha256"]},
+            "source": source_ref, "financial_authorization_sha256": authority.sha256,
+            "normalized_cost_sha256": inputs.payload_sha256}}]}
+    monkeypatch.setattr(financial, "_o3_predecessor_cleanup_event_index", lambda *_a, **_k: {})
+    monkeypatch.setattr(financial, "_validate_o3_predecessor_terminal", lambda *_a, **_k: None)
+    financial._validate_cal_history(chain_state, {"authority": authority.model_dump(),
+        "cal_approval": None, "cal_replacement_decision": decision,
+        "binding": binding, "scope_id": "thesis-primary"})
+
+    stored_financial = {"authority": authority.model_dump(), "cal_approval": None,
+        "cal_replacement_decision": decision,
+        "cal_ceiling_amendment": card["cal_ceiling_amendment"],
+        "cal_prior_budget_amendment": card["cal_prior_budget_amendment"],
+        "caps": card["caps"], "scope_id": "thesis-primary", "providers_eur": {},
+        "rate": "1", "cash_eur": "0", "gross_eur": "0",
+        "external_cash_eur": "0", "external_gross_eur": "0"}
+    financial.validate_stored_commitment({"financial": stored_financial,
+        "plan": {"providers": []}, "reserved_cost_usd": "0"},
+        scope_id="thesis-primary")
+
+    changed = {**replacement_bundle, "normalized_cost_sha256": "0" * 64}
+    with pytest.raises(ValueError, match="exact typed CAL replacement validation failed"):
+        admission._validated_cal_replacement_funding(changed,
+            [(plan, reservation_request)], inputs, "thesis-primary", now)
+
+    # A validly rebound card cannot opt back into the cohort/manual route.
+    ledger_before = book.path.read_bytes()
+    runtime_document["measurement_start_barrier"]["start_policy"] = "all_ready"
+    runtime_document["measurement_start_barrier"]["ready_window_seconds"] = 600
+    runtime_path.write_text(json.dumps(runtime_document, sort_keys=True))
+    runtime_ref = {"path": str(runtime_path),
+        "sha256": hashlib.sha256(runtime_path.read_bytes()).hexdigest()}
+    runtime_binding = copy.deepcopy(plan.financial_binding)
+    runtime_binding["runtime_source"] = runtime_ref
+    runtime_binding["sources"] = [runtime_ref if row["path"] == runtime_ref["path"] else row
+        for row in runtime_binding["sources"]]
+    runtime_binding["effective_runtime_sha256"] = financial.digest({
+        key: value for key, value in runtime_document.items()
+        if key not in {"runtime_source", "calibration_plan_authority_source"}})
+    plan = __import__("dataclasses").replace(plan, financial_binding=runtime_binding)
+    rebound = financial_binding(plan, reservation_request)
+    card["entries"] = [rebound]
+    card_path.write_text(json.dumps(card, sort_keys=True))
+    card_sha = hashlib.sha256(card_path.read_bytes()).hexdigest()
+    plan = __import__("dataclasses").replace(plan, prerequisites={
+        **plan.prerequisites, "paid_authorization": {"source_path": str(card_path),
+            "source_sha256": card_sha}})
+    blocked_bundle = {**replacement_bundle, "financial_authorization_sha256": card_sha}
+    with pytest.raises(ValueError, match="pinned automatic-plan Source, independent-ready barrier"):
+        book.reconcile_cost_source(inputs, review,
+            cal_replacement_financial_decision=blocked_bundle,
+            financial_plans=[(plan, reservation_request)])
+    assert book.path.read_bytes() == ledger_before
+
+
 def test_cal_unused_replacement_full_public_chain(repository_root, tmp_path, monkeypatch, request):
     """Linux integration for one closed, proven-unused CAL allocation replacement."""
     import dataclasses

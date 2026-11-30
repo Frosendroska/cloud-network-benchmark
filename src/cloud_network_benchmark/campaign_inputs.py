@@ -1608,6 +1608,16 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
                 "bootstrap": _bootstrap(settings.get("prebuilt_bundle")), "guest_remote_root": "/var/lib/cnb/work",
                 "diagnostic_interfaces": {p: settings["providers"][p]["diagnostic_interfaces"] for p in providers}},
             "providers": provider_runtime, "approval_refs": approvals}
+        if stage == "calibration" and settings.get("calibration_plan_authority_source") is not None:
+            from .calibration_plan_authority import validate_instruction_source
+            source_ref = settings["calibration_plan_authority_source"]
+            if not isinstance(source_ref, dict) or set(source_ref) != {"path", "sha256"}:
+                raise ValueError("calibration_plan_authority_source must contain exactly path and sha256")
+            source_ref = {"path": str(_path(source_ref["path"],
+                "calibration_plan_authority_source.path", file=True)), "sha256": source_ref["sha256"]}
+            validate_instruction_source(source_ref)
+            runtime["calibration_plan_authority_source"] = dict(source_ref)
+            runtime["calibration_manual_review_fallback"] = False
         if data["admission"].get("workflow_profile"):
             runtime.update(workflow_profile=data["admission"]["workflow_profile"],
                 provider_registration_timeout_seconds=provider_registration,
@@ -1725,12 +1735,24 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
             "barrier_root": str(Path(state_root) / stage_id / "measurement-barriers" / "calibration-start")}
         if runtime.get("workflow_profile") == CALIBRATION_PROFILE:
             execution_window = _profile_execution_window(inputs, "calibration")
-            start_barrier.update(start_policy="all_ready", execution_window=execution_window,
+            source_ref = settings.get("calibration_plan_authority_source")
+            requested_start_policy = settings.get("stage_inputs", {}).get("calibration", {}).get(
+                "start_policy", "independent_ready" if source_ref is not None else "all_ready")
+            if requested_start_policy not in {"all_ready", "independent_ready"}:
+                raise ValueError("calibration start_policy must be all_ready or independent_ready")
+            if requested_start_policy == "independent_ready" and source_ref is None:
+                raise ValueError("independent-ready CAL requires the exact source-bound automatic plan authority")
+            if source_ref is not None and requested_start_policy != "independent_ready":
+                raise ValueError("Source 02 CAL authority requires independent-ready start policy")
+            start_barrier.update(start_policy=requested_start_policy, execution_window=execution_window,
                 dispatch_window_utc=_profile_dispatch_window(inputs, "calibration", execution_window),
-                ready_window_seconds=600)
+                **({"ready_window_seconds": 600} if requested_start_policy == "all_ready" else {}))
         else:
             start_barrier["start_utc"] = _utc(inputs["start_utc"], "calibration.start_utc").isoformat()
         stage_data["measurement_start_barrier"] = start_barrier
+        if runtime.get("calibration_plan_authority_source") is not None:
+            stage_data["calibration_plan_authority_source"] = dict(
+                runtime["calibration_plan_authority_source"])
         if runtime.get("workflow_profile") == CALIBRATION_PROFILE:
             stage_data["dispatch_window_utc"] = start_barrier["dispatch_window_utc"]
         runtime_path = Path(entry["runtime_config_path"])

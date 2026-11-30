@@ -196,7 +196,14 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
     barrier = None
     barrier_participant = None
     barrier_spec = runtime.get("post_measurement_barrier")
-    generated_archive_barrier = barrier_spec is None and archive_sink is not None
+    calibration_automatic = (runtime.get("workflow_profile") == "all_cloud_calibration_v1"
+        and runtime.get("calibration_plan_authority") is not None)
+    # In the one source-bound automatic CAL route, archival is provider-local:
+    # a failed peer must not hold a ready provider's closed results behind a
+    # cohort barrier. Each provider still performs its own close, inventory,
+    # integrity checks, upload/readback, restore and cleanup.
+    generated_archive_barrier = (barrier_spec is None and archive_sink is not None
+        and not calibration_automatic)
     if generated_archive_barrier:
         participants = []
         for selected_provider, selected_child in sorted(children.items()):
@@ -218,26 +225,36 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
     measurement_start_barrier = None
     measurement_start_participant = None
     ready_triggered_start = False
+    independent_ready_start = False
     start_spec = runtime.get("measurement_start_barrier")
     if start_spec is not None:
-        measurement_start_barrier = PostMeasurementBarrier(start_spec)
-        ready_triggered_start = measurement_start_barrier.spec.get("start_policy") == "all_ready"
+        independent_ready_start = start_spec.get("start_policy") == "independent_ready"
+        if not independent_ready_start:
+            measurement_start_barrier = PostMeasurementBarrier(start_spec)
+        start_spec_for_identity = (start_spec if independent_ready_start
+            else measurement_start_barrier.spec)
+        ready_triggered_start = start_spec_for_identity.get("start_policy") == "all_ready"
+        if independent_ready_start and not calibration_automatic:
+            raise ValueError("independent CAL start requires the source-bound automatic CAL plan authority")
         expected_count = 3 if runtime.get("workflow_profile") == "all_cloud_calibration_v1" else 6
-        if len(measurement_start_barrier.spec["participants"]) != expected_count:
+        participant_rows = start_spec_for_identity.get("expected_participants",
+            start_spec_for_identity.get("participants", []))
+        if len(participant_rows) != expected_count:
             raise ValueError("measurement-start barrier has the wrong validation participant count")
         schedule_entry = getattr(observation, "schedule_entry", None)
         schedule_entry = getattr(schedule_entry, "value", None)
         entry_id = getattr(schedule_entry, "entry_id", None)
-        if entry_id is None and ready_triggered_start:
+        if entry_id is None and (ready_triggered_start or independent_ready_start):
             entry_id = runtime.get("observer", {}).get("entry_id")
             expected_entries = {"CAL-S1"} if runtime.get("workflow_profile") == "all_cloud_calibration_v1" else {"V-S1", "V-S3"}
             if entry_id not in expected_entries:
                 raise ValueError("ready-triggered barrier requires exact prepared runtime entry identity")
         entry_id = entry_id or child.run_id
         measurement_start_participant = _exact_barrier_participant(
-            measurement_start_barrier.spec["participants"], entry_id=entry_id,
+            participant_rows, entry_id=entry_id,
             provider=provider, run_id=child.run_id)
-        if not ready_triggered_start and not measurement_start_barrier.spec.get("start_utc"):
+        if (not ready_triggered_start and not independent_ready_start
+                and not measurement_start_barrier.spec.get("start_utc")):
             raise ValueError("measurement-start barrier requires one frozen UTC start")
     revision = child.config_provenance.implementation_git_commit.value
     if not revision:
@@ -437,7 +454,7 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                     measurement_start_barrier.abort("utc_monotonic_start_mapping_was_early",
                         deadline=item.deadline, clock=clock.monotonic, nonblocking=True)
                     raise TimeoutError("monotonic ready-trigger start preceded the persisted UTC release")
-            elif measurement_start_barrier is not None:
+            elif measurement_start_barrier is not None and not independent_ready_start:
                 measurement_start_barrier.signal_terminal(measurement_start_participant,
                     succeeded=True, deadline=item.deadline, clock=clock.monotonic)
                 measurement_start_barrier.wait_released(deadline=item.deadline,
@@ -472,6 +489,33 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                     measurement_start_barrier.abort("utc_monotonic_start_mapping_was_early",
                         deadline=item.deadline, clock=clock.monotonic, nonblocking=True)
                     raise TimeoutError("monotonic start mapping preceded the frozen UTC boundary")
+            elif independent_ready_start:
+                allowance = runtime["allowance"]
+                latest = _latest_common_measurement_start(item.deadline.cap_expires_at,
+                    allowance, provider)
+                now_utc = clock.utc_now().astimezone(timezone.utc)
+                dispatch = runtime.get("dispatch_window_utc")
+                if dispatch is not None:
+                    lower = datetime.fromisoformat(dispatch["not_before_utc"].replace("Z", "+00:00"))
+                    upper = datetime.fromisoformat(dispatch["not_after_utc"].replace("Z", "+00:00"))
+                    if now_utc < lower:
+                        delay = (lower - now_utc).total_seconds()
+                        required_after_start = (float(allowance.measurement_seconds)
+                            + float(allowance.measurement_shutdown_seconds)
+                            + float(allowance.retrieval_seconds) + float(allowance.cleanup_seconds))
+                        if delay + required_after_start > item.deadline.remaining(clock.monotonic):
+                            raise TimeoutError("independent CAL start window cannot fit the original cap")
+                        target = clock.monotonic() + delay
+                        while clock.monotonic() < target:
+                            if cancel_event.is_set():
+                                raise InterruptedError("cancelled while waiting for independent CAL start window")
+                            sleep(min(0.25, target - clock.monotonic()))
+                        now_utc = clock.utc_now().astimezone(timezone.utc)
+                    if now_utc > upper:
+                        raise TimeoutError("independent CAL provider is outside its frozen dispatch window")
+                if now_utc > latest:
+                    raise TimeoutError("independent CAL measurement no longer fits its original cap")
+                item.independent_measurement_start = now_utc
             pair, connection = pair_of(provision), item.connection
             bootstrap = item.prepared.evidence["bootstrap"]
             guest_runtime = item.prepared.evidence["guest_runtime"]

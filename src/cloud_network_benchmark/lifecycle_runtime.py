@@ -173,7 +173,8 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
         "copy_retry_seconds", "access", "providers", "approval_refs"}
     optional_runtime_keys = {key for key in ("archive_sink", "post_measurement_barrier",
         "measurement_start_barrier", "observer", "workflow_profile", "dispatch_window_utc",
-        "provider_registration_timeout_seconds", "plan_review_admission_path", "azure_auxiliary_cleanup") if isinstance(raw, dict) and key in raw}
+        "provider_registration_timeout_seconds", "plan_review_admission_path", "azure_auxiliary_cleanup",
+        "calibration_plan_authority_source", "calibration_manual_review_fallback") if isinstance(raw, dict) and key in raw}
     root = _keys(raw, root_keys | optional_runtime_keys, "runtime config")
     if type(root["schema_version"]) is not int or root["schema_version"] != 1:
         raise ValueError("runtime configuration schema_version must be integer 1")
@@ -187,6 +188,17 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
         raise ValueError("ledger.initialize_if_missing must be boolean")
     if type(root["copy_retry_seconds"]) not in {int, float} or not math.isfinite(root["copy_retry_seconds"]) or root["copy_retry_seconds"] <= 0:
         raise ValueError("copy_retry_seconds must be positive and finite")
+    if "calibration_plan_authority_source" in root:
+        from .calibration_plan_authority import validate_instruction_source
+        source = _keys(root["calibration_plan_authority_source"], {"path", "sha256"},
+            "CAL plan authority Source")
+        source["path"] = str(_source_path(path.parent, source["path"],
+            "calibration_plan_authority_source.path"))
+        validate_instruction_source(source)
+        if root.get("calibration_manual_review_fallback") is not False:
+            raise ValueError("source-bound CAL requires manual plan review fallback to be explicitly disabled")
+    elif root.get("calibration_manual_review_fallback") is not None:
+        raise ValueError("CAL manual-review fallback marker requires the pinned Source 02")
     if "archive_sink" in root:
         sink = _keys(root["archive_sink"], {"bucket", "maximum_staging_bytes", "maximum_archive_bytes",
             "minimum_controller_free_bytes", "minimum_guest_free_bytes", "maximum_capsule_bytes",
@@ -274,9 +286,14 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
     if "measurement_start_barrier" in root:
         raw_barrier = root["measurement_start_barrier"]
         ready_policy = isinstance(raw_barrier, dict) and raw_barrier.get("start_policy") == "all_ready"
+        independent_policy = (isinstance(raw_barrier, dict)
+            and raw_barrier.get("start_policy") == "independent_ready")
         barrier_keys = {"schema_version", "barrier_id", "barrier_root", "expected_participants",
             "start_policy", "execution_window", "ready_window_seconds"} if ready_policy else {
             "schema_version", "barrier_id", "barrier_root", "expected_participants", "start_utc"}
+        if independent_policy and isinstance(raw_barrier, dict):
+            barrier_keys = {"schema_version", "barrier_id", "barrier_root", "expected_participants",
+                "start_policy", "execution_window", "dispatch_window_utc"}
         if ready_policy and isinstance(raw_barrier, dict) and "dispatch_window_utc" in raw_barrier:
             barrier_keys.add("dispatch_window_utc")
         barrier = _keys(raw_barrier, barrier_keys, "measurement start barrier")
@@ -285,8 +302,13 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
             or (isinstance(root.get("observer"), dict)
                 and root["observer"].get("entry_id") == "CAL-S1"))
         expected_count = 3 if calibration_entry else 6
+        if independent_policy and (not calibration_entry
+                or root.get("workflow_profile") != "all_cloud_calibration_v1"
+                or not isinstance(root.get("calibration_plan_authority_source"), dict)
+                or root.get("calibration_manual_review_fallback") is not False):
+            raise ValueError("independent-ready start is limited to source-bound automatic CAL")
         start = None
-        if not ready_policy:
+        if not ready_policy and not independent_policy:
             try:
                 start = datetime.fromisoformat(str(barrier["start_utc"]).replace("Z", "+00:00"))
             except ValueError as exc:
@@ -294,13 +316,15 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
         if (type(barrier["schema_version"]) is not int or barrier["schema_version"] != 1
                 or not isinstance(barrier["barrier_id"], str) or not barrier["barrier_id"]
                 or not isinstance(barrier["barrier_root"], str) or not Path(barrier["barrier_root"]).is_absolute()
-                or (not ready_policy and (start.tzinfo is None or start.utcoffset() is None or start.utcoffset().total_seconds() != 0))
+                or (not ready_policy and not independent_policy and (start.tzinfo is None or start.utcoffset() is None or start.utcoffset().total_seconds() != 0))
                 or not isinstance(participants, list) or len(participants) != expected_count):
             raise ValueError("measurement start barrier participant set or timing policy is invalid")
         if ready_policy and (root.get("workflow_profile") not in {"all_cloud_acceptance_v1", "all_cloud_calibration_v1"}
                 or barrier["ready_window_seconds"] != 600 or barrier["start_policy"] != "all_ready"):
             raise ValueError("ready-triggered measurement barriers require the fixed validation profile window")
-        if ready_policy:
+        if independent_policy and root.get("workflow_profile") != "all_cloud_calibration_v1":
+            raise ValueError("independent-ready measurement start is limited to CAL")
+        if ready_policy or independent_policy:
             window = _keys(barrier["execution_window"], {"not_before_utc", "not_after_utc"},
                 "measurement start execution window")
             try:
@@ -314,6 +338,8 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
                     or window_end.utcoffset().total_seconds() != 0
                     or window_end <= window_start):
                 raise ValueError("ready-triggered barrier execution window is invalid")
+            if independent_policy and "dispatch_window_utc" not in barrier:
+                raise ValueError("independent-ready CAL start must bind its dispatch window")
             has_runtime_dispatch = "dispatch_window_utc" in root
             has_barrier_dispatch = "dispatch_window_utc" in barrier
             if has_runtime_dispatch != has_barrier_dispatch:
@@ -825,7 +851,8 @@ def build_admission_request(*, campaign: Any, parent: Any, children: dict[str, A
 def _effective_financial_runtime(runtime: dict[str, Any]) -> dict[str, Any]:
     """Remove independently source-bound metadata injected after frozen runtime load."""
     return {k: v for k, v in runtime.items()
-        if k not in {"approval_evidence", "runtime_source", "sleep", "acceptance_plan_authority"}}
+        if k not in {"approval_evidence", "runtime_source", "sleep", "acceptance_plan_authority",
+            "calibration_plan_authority"}}
 
 
 def _financial_runtime_binding(runtime, children):
@@ -1052,11 +1079,15 @@ def build_runtime(*, campaign: Any, parent: Any, children: dict[str, Any],
 
     cleanup_references: dict[str, str] = {}
     def workflow_factory(reservation: Any):
-        machine_authority = runtime.get("acceptance_plan_authority")
+        machine_authority = (runtime.get("calibration_plan_authority")
+            or runtime.get("acceptance_plan_authority"))
         if machine_authority is not None:
             machine_authority = {**machine_authority,
                 "reservation_expires_at": reservation.expires_at.value.isoformat(),
                 "private_root": str(Path(private_root).resolve(strict=True))}
+            if machine_authority.get("authority_type") == "cal-replacement-saved-plan-v1":
+                machine_authority["authority_ref"] = {**machine_authority["authority_ref"],
+                    "reservation_expires_at": reservation.expires_at.value.isoformat()}
         actual_stages = stages
         if actual_stages is None:
             from .lifecycle_remote import build_provider_remote_stages
@@ -1144,6 +1175,33 @@ def _provider_machine_authority(authority: dict[str, Any] | None, provider: str)
     """Bind the opt-in authority to one of the exact paired acceptance children."""
     if authority is None:
         return None
+    if authority.get("authority_type") == "cal-replacement-saved-plan-v1":
+        from .calibration_plan_authority import _digest, validate_instruction_source, AUTHORITY_TYPE
+        reference = authority.get("authority_ref")
+        path = Path(reference.get("path", "")) if isinstance(reference, dict) else Path("")
+        if (provider not in {"aws", "azure", "gcp"} or not isinstance(reference, dict)
+                or _digest(path) != reference.get("sha256")):
+            raise ValueError("CAL machine authority is missing or changed before provider setup")
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("CAL machine authority is unreadable before provider setup") from exc
+        validate_instruction_source(payload.get("source_ref"))
+        provider_roots = payload.get("providers", {}).get(provider, {})
+        expected = {"aws": {"safety", "pair"}, "azure": {"expiry", "pair"},
+            "gcp": {"protection", "pair"}}[provider]
+        if (payload.get("authority_type") != AUTHORITY_TYPE
+                or payload.get("entry_id") != "CAL-S1"
+                or not isinstance(provider_roots, dict)
+                or set(provider_roots.get("roots", {})) != expected):
+            raise ValueError("CAL machine authority does not bind this provider's exact root set")
+        return {**payload, "authority_type": AUTHORITY_TYPE,
+            "authority_ref": {**reference, "path": str(path)},
+            "entry_id": "CAL-S1",
+            # These values are bound only after the one F11 admission and must
+            # survive per-provider authority derivation for plan checks.
+            "private_root": authority.get("private_root"),
+            "reservation_expires_at": authority.get("reservation_expires_at")}
     if provider not in {"aws", "azure", "gcp"}:
         raise ValueError("machine saved-plan authority does not permit this provider")
     if authority.get("entry_id") not in {"V-S1", "V-S3"}:

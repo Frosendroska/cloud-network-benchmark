@@ -767,6 +767,74 @@ def test_ready_triggered_calibration_runtime_binds_all_factory_stages(repository
         assert callable(stages.measure)
 
 
+def test_source_bound_calibration_independent_ready_disables_peer_archive_barrier(
+        repository_root, tmp_path, monkeypatch, request):
+    """The opted-in CAL route keeps archive work local to each provider."""
+    import cloud_network_benchmark.calibration_plan_authority as cal_authority
+    from cloud_network_benchmark.lifecycle_remote import build_provider_remote_stages
+    from cloud_network_benchmark.validation_profiles import CALIBRATION_PROFILE
+
+    source = {"kind": "genuine-human-CAL-replacement-automatic-plan-and-independent-start-decision",
+        "does_not_apply_funding_or_launch": True,
+        "bounded_operator_interpretation": {"replacement_paid_CAL_executions": 1,
+            "same_all_cloud_S1_profile": True, "resource_lifetime_seconds": 5100,
+            "provider_case_max_eur": "8", "new_archive_max_eur": "1.44",
+            "complete_case_max_eur": "9.44", "total_and_cumulative_cash_ceiling_eur": "1000",
+            "new_reserve_release_eur": "0", "automatic_saved_plan_checks_for_exact_CAL_scope": True,
+            "deterministic_saved_plan_checks_required_for_future_launches": True,
+            "manual_or_chat_review_fallback_allowed": False,
+            "independently_ready_protected_CAL_clouds_may_start": True,
+            "prior_CAL09_liabilities_remain_unknown_and_retained": True}}
+    source_path = tmp_path / "genuine-CAL-instruction-fixture.json"
+    source_path.write_text(json.dumps(source, sort_keys=True), encoding="utf-8")
+    source_sha = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    monkeypatch.setattr(cal_authority, "SOURCE_SHA256", source_sha)
+    settings = operator_settings(tmp_path, repository_root, monkeypatch)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    lower = (now + timedelta(days=2)).isoformat()
+    window = {"not_before_utc": lower,
+        "not_after_utc": (datetime.fromisoformat(lower) + timedelta(hours=5)).isoformat()}
+    settings["stage_inputs"]["calibration"].update(workflow_profile=CALIBRATION_PROFILE,
+        execution_window_utc=window, dispatch_window_utc=dict(window),
+        start_policy="independent_ready")
+    settings["stage_inputs"]["calibration"].pop("allowance", None)
+    settings["pricing"]["workflow_profiles"] = [CALIBRATION_PROFILE]
+    settings["calibration_plan_authority_source"] = {"path": str(source_path), "sha256": source_sha}
+    stage = prepare_stage({"stage": "calibration"}, settings, repository_root,
+        Path(settings["state_root"]), Path(settings["results_root"]), Clock(), draft=True)
+    register_generated_cleanup(stage, request)
+    entry = stage["entries"][0]
+    runtime = load_runtime_config(Path(entry["runtime_config_path"]),
+        allow_missing_approval_evidence=True)
+    assert runtime["measurement_start_barrier"]["start_policy"] == "independent_ready"
+    assert runtime["calibration_manual_review_fallback"] is False
+    assert runtime["calibration_plan_authority_source"] == settings["calibration_plan_authority_source"]
+    runtime_path = Path(entry["runtime_config_path"])
+    frozen_runtime = runtime_path.read_text(encoding="utf-8")
+    changed_runtime = json.loads(frozen_runtime)
+    changed_runtime["calibration_manual_review_fallback"] = True
+    runtime_path.write_text(json.dumps(changed_runtime), encoding="utf-8")
+    with pytest.raises(ValueError, match="fallback to be explicitly disabled"):
+        load_runtime_config(runtime_path, allow_missing_approval_evidence=True)
+    runtime_path.write_text(frozen_runtime, encoding="utf-8")
+
+    parent, children = load_initialized_campaign(Path(entry["parent_manifest_path"]),
+        repository_root=repository_root, config_path=Path(entry["config_path"]))
+    campaign, _ = resolve_campaign(Path(entry["config_path"]), repository_root)
+    import cloud_network_benchmark.post_measurement_barrier as barriers
+    def forbidden_cross_cloud_barrier(_spec):
+        raise AssertionError("CAL replacement created a cross-cloud start/archive barrier")
+    monkeypatch.setattr(barriers, "PostMeasurementBarrier", forbidden_cross_cloud_barrier)
+    runtime["calibration_plan_authority"] = {"authority_type": cal_authority.AUTHORITY_TYPE}
+    for provider in children:
+        stages = build_provider_remote_stages(provider=provider, campaign=campaign,
+            parent=parent, children=children, runtime=runtime, ledger=None,
+            reservation=None, runner=None, clock=Clock(), repository_root=repository_root,
+            recovery_path=tmp_path / f"replacement-{provider}-recovery.json",
+            archive_sink={"archive_root": str(tmp_path / "replacement-archive")})
+        assert callable(stages.measure) and callable(stages.close) and callable(stages.retrieve)
+
+
 def test_production_measure_to_close_handles_prebuilt_identity_and_terminal_listener_states(
         repository_root, tmp_path, monkeypatch, request):
     """Run the real F09 stage callbacks through bounded synthetic SSH replies."""

@@ -555,6 +555,21 @@ class CampaignDriver:
                 raise ValueError("production activation hook must return the activated frozen stage")
             stage = activated
             verify_activation(draft, stage_id, stage)
+            source_ref = stage.get("calibration_plan_authority_source")
+            start_barrier = stage.get("measurement_start_barrier", {})
+            if start_barrier.get("start_policy") == "independent_ready" and source_ref is None:
+                raise ValueError("independent-ready CAL dispatch requires the source-bound automatic plan path")
+            if source_ref is not None:
+                if stage.get("stage") != "calibration":
+                    raise ValueError("CAL plan authority is limited to the calibration stage")
+                from .calibration_plan_authority import build_authority_payload
+                payload = build_authority_payload(draft=draft, stage=stage,
+                    repository_root=root, source_ref=source_ref)
+                authority_path = Path(stage["entries"][0]["private_root"]) / "calibration-plan-authority.json"
+                _write_json(authority_path, payload)
+                authority_path.chmod(0o600)
+                stage["calibration_plan_authority_ref"] = {"path": str(authority_path),
+                    "sha256": _digest(authority_path)}
             if draft.get("expected_dispatch_policies", {}).get(stage_id) is not None:
                 _validate_acceptance_dispatch_policy(stage.get("dispatch_policy"))
             finance = preflight_result
@@ -1711,6 +1726,10 @@ class CampaignDriver:
                 "--acceptance-scheduled-start", str(entry.get("scheduled_start") or "")]
         if machine_authority is not None and entry.get("schedule_path"):
             command += ["--acceptance-schedule-sha256", str(_digest(entry["schedule_path"]))]
+        cal_authority = stage.get("calibration_plan_authority_ref")
+        if cal_authority is not None:
+            command += ["--calibration-plan-authority", cal_authority["path"],
+                "--calibration-plan-authority-sha256", cal_authority["sha256"]]
         run_log = Path(stage["state_root"]) / stage["stage_id"] / f"{entry['entry_id']}.log"
         run_log.parent.mkdir(parents=True, exist_ok=True)
         free_start = _free_bytes(stage.get("results_root"))

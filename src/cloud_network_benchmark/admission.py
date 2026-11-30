@@ -35,7 +35,9 @@ from .financial_controls import (FinancialError, legacy_usd_budget_exceeded,
     validate_paid_financial_plan, check_shared_finances, revalidate_financial_record,
     validate_stored_commitment, transfer_terms, _begin_ledger_source_validation_scope,
     _end_ledger_source_validation_scope, validate_partial_revaluation_sources,
-    partial_revaluation_identity_sha256, Source, FinancialAuthorization)
+    partial_revaluation_identity_sha256, Source, FinancialAuthorization,
+    CALReplacementFinancialDecision, _CAL_REPLACEMENT_SOURCE_SHA256,
+    _o3_predecessor_cleanup_event_index, _validate_o3_predecessor_terminal)
 from .validation_profiles import PROFILE_SPECS, validate_profile_allowance
 
 
@@ -113,6 +115,92 @@ def _validated_cal_current_history_funding(
         return source, dict(baseline), authority, card, dict(snapshot), plan, request
     except Exception as exc:
         raise ValueError("financial_amendment_invalid: exact typed CAL funding validation failed") from exc
+
+
+def _validated_cal_replacement_funding(
+        bundle: Mapping[str, Any] | None, financial_plans: Sequence[tuple[Any, Any]] | None,
+        inputs: Any, scope_id: str, now: datetime):
+    """Validate one replacement CAL decision against the direct human Source and typed card."""
+    expected_keys = {"source", "expected_closed_ledger", "prior_reservation_id",
+        "financial_authorization_sha256", "normalized_cost_sha256"}
+    if not isinstance(bundle, Mapping) or set(bundle) != expected_keys:
+        raise ValueError("financial_amendment_invalid: exact CAL replacement decision required")
+    if not isinstance(financial_plans, Sequence) or len(financial_plans) != 1:
+        raise ValueError("financial_amendment_invalid: exactly one generated replacement CAL plan/request is required")
+    try:
+        source = Source.model_validate(bundle["source"])
+        source.json()
+        if source.sha256 != _CAL_REPLACEMENT_SOURCE_SHA256:
+            raise ValueError("wrong CAL replacement instruction Source")
+        baseline = bundle["expected_closed_ledger"]
+        if (not isinstance(baseline, Mapping) or set(baseline) != {"revision", "sha256"}
+                or type(baseline["revision"]) is not int or baseline["revision"] < 0
+                or not isinstance(baseline["sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", baseline["sha256"])):
+            raise ValueError("invalid closed-ledger identity")
+        plan, request = financial_plans[0]
+        if (getattr(plan, "costs", None) is None
+                or plan.costs.payload_sha256 != inputs.payload_sha256
+                or plan.costs.source_path != inputs.source_path
+                or bundle["normalized_cost_sha256"] != inputs.payload_sha256):
+            raise ValueError("replacement CAL plan does not use the reconciled cost Source")
+        auth = plan.prerequisites.get("paid_authorization", {})
+        if (not isinstance(auth, Mapping)
+                or auth.get("source_sha256") != bundle["financial_authorization_sha256"]
+                or not re.fullmatch(r"[0-9a-f]{64}", str(bundle["financial_authorization_sha256"]))):
+            raise ValueError("replacement CAL decision does not bind the typed financial card")
+        snapshot = validate_paid_financial_plan(plan, request, scope_id=scope_id, now=now)
+        if not isinstance(snapshot, Mapping):
+            raise ValueError("replacement CAL plan did not produce a canonical financial snapshot")
+        authority = Source.model_validate(snapshot["authority"])
+        card = FinancialAuthorization.model_validate(authority.json())
+        binding = snapshot["binding"]
+        decision = card.cal_replacement_decision
+        runtime_ref = Source.model_validate(binding.get("runtime", {}).get("runtime_source", {}))
+        runtime = runtime_ref.json()
+        runtime_authority = Source.model_validate(runtime.get("calibration_plan_authority_source", {}))
+        barrier = runtime.get("measurement_start_barrier", {})
+        if (runtime_authority != source
+                or runtime.get("workflow_profile") != "all_cloud_calibration_v1"
+                or not isinstance(barrier, Mapping)
+                or barrier.get("start_policy") != "independent_ready"
+                or runtime.get("calibration_manual_review_fallback") is not False):
+            raise ValueError("CAL replacement needs the pinned automatic-plan Source, independent-ready barrier, and disabled manual fallback")
+        if (decision is None or card.cal_approval is not None
+                or decision.source != source
+                or decision.predecessor_reservation_id != bundle["prior_reservation_id"]
+                or decision.closed_ledger_revision != baseline["revision"]
+                or decision.closed_ledger_sha256 != baseline["sha256"]
+                or decision.batch_id != card.batch_id
+                or decision.stage_id != card.stage_id
+                or decision.run_ids != binding.get("run_ids")
+                or decision.normalized_cost_sha256 != inputs.payload_sha256
+                or authority.sha256 != bundle["financial_authorization_sha256"]
+                or snapshot.get("scope_id") != scope_id
+                or card.ledger_scope_id != scope_id
+                or card.price.path != inputs.source_path
+                or card.price.sha256 != inputs.payload_sha256
+                or card.continuation_authorization is not None
+                or binding.get("mode") != "calibration"
+                or binding.get("config_id") != "exp-001-calibration"
+                or binding.get("workflow_profile") != "all_cloud_calibration_v1"
+                or binding.get("lifetime_cap_seconds") != 5100
+                or len(card.entries) != 1 or card.approved_run_count != 3
+                or set(binding.get("run_ids", {})) != {"aws", "azure", "gcp"}
+                or len(set(binding.get("run_ids", {}).values())) != 3
+                or set(binding.get("resources", {})) != {"aws", "azure", "gcp"}
+                or any(binding["resources"][provider].get("vms") != 2
+                       for provider in ("aws", "azure", "gcp"))
+                or card.batch_id != snapshot.get("batch_id")
+                or card.stage_id != snapshot.get("stage_id")):
+            raise ValueError("CAL replacement Source/card/plan scope mismatch")
+        return source, dict(baseline), decision, authority, card, dict(snapshot), plan, request
+    except ValueError as exc:
+        if str(exc).startswith("CAL replacement needs the pinned automatic-plan Source"):
+            raise
+        raise ValueError("financial_amendment_invalid: exact typed CAL replacement validation failed") from exc
+    except Exception as exc:
+        raise ValueError("financial_amendment_invalid: exact typed CAL replacement validation failed") from exc
 
 
 def _decimal(value: Any, name: str = "money") -> Decimal:
@@ -3870,13 +3958,14 @@ class BudgetLedger:
                               o32_financial_amendment: Mapping[str, Any] | None = None,
                               continuation_working_allocation_amendment: Mapping[str, Any] | None = None,
                               cal_financial_amendment: Mapping[str, Any] | None = None,
+                              cal_replacement_financial_decision: Mapping[str, Any] | None = None,
                               financial_plans: Sequence[tuple[Any, Any]] | None = None) -> Mapping[str, Any]:
         """Switch dated cost inputs only with a durable, source-linked human review record.
 
         O32 may bound only the positive incremental funding delta derived while
         this ledger is locked. The source's full declared funding totals include
         preserved historical allocations and are never treated as new money.
-        CAL has one separate exact source-bound route for its three-provider parent.
+        CAL first use and the one paid replacement are separate source-bound routes.
         """
         inputs = _validated_cost_inputs(inputs)
         self._validate_gate_evidence(review_evidence)
@@ -3886,6 +3975,15 @@ class BudgetLedger:
             raise ValueError("source_mismatch: cost source review does not cover this payload and scope")
         working_source = working_card = working_pair_snapshot = None
         cal_context = None
+        cal_replacement_context = None
+        if cal_replacement_financial_decision is not None:
+            if (o32_financial_amendment is not None
+                    or continuation_working_allocation_amendment is not None
+                    or cal_financial_amendment is not None):
+                raise ValueError("financial_amendment_invalid: CAL replacement is a separate exact funding path")
+            cal_replacement_context = _validated_cal_replacement_funding(
+                cal_replacement_financial_decision, financial_plans, inputs,
+                self.scope_id, self.utc_now())
         if cal_financial_amendment is not None:
             if (o32_financial_amendment is not None
                     or continuation_working_allocation_amendment is not None):
@@ -3914,6 +4012,10 @@ class BudgetLedger:
             raw_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
             cal_source = cal_authority = cal_snapshot = cal_plan = cal_request = None
             cal_card = cal_baseline = None
+            replacement_source = replacement_baseline = replacement_decision = None
+            replacement_authority = replacement_card = replacement_snapshot = None
+            replacement_plan = replacement_request = None
+            cal_replacement_record = None
             if cal_financial_amendment is not None:
                 cal_context = _validated_cal_current_history_funding(
                     cal_financial_amendment, financial_plans, inputs, self.scope_id, self.utc_now())
@@ -3935,6 +4037,52 @@ class BudgetLedger:
                         or state.get("revision") != cal_baseline["revision"]
                         or raw_sha != cal_baseline["sha256"]):
                     raise ValueError("ledger snapshot changed; refresh CAL funding reconciliation")
+            replacement_history_prepared = False
+            if cal_replacement_financial_decision is not None:
+                cal_replacement_context = _validated_cal_replacement_funding(
+                    cal_replacement_financial_decision, financial_plans, inputs,
+                    self.scope_id, self.utc_now())
+                (replacement_source, replacement_baseline, replacement_decision,
+                 replacement_authority, replacement_card, replacement_snapshot,
+                 replacement_plan, replacement_request) = cal_replacement_context
+                intent = {"authority_sha256": replacement_authority.sha256,
+                    "predecessor_reservation_id": replacement_decision.predecessor_reservation_id,
+                    "closed_ledger_revision": replacement_baseline["revision"],
+                    "closed_ledger_sha256": replacement_baseline["sha256"]}
+                replacement_rows = [row.get("cal_replacement_funding")
+                    for row in state.get("source_history", []) if isinstance(row, Mapping)
+                    and isinstance(row.get("cal_replacement_funding"), Mapping)]
+                if replacement_rows:
+                    record = replacement_rows[0]
+                    if (len(replacement_rows) == 1 and record.get("intent") == intent
+                            and record.get("source") == replacement_source.model_dump(mode="json")
+                            and record.get("normalized_cost_sha256") == inputs.payload_sha256
+                            and record.get("financial_authorization_sha256") == replacement_authority.sha256
+                            and current and current.get("sha256") == inputs.payload_sha256
+                            and current.get("cal_replacement_funding") == record):
+                        return state
+                    raise ValueError("financial_amendment_invalid: CAL replacement funding intent is already consumed")
+                if (state.get("scope_id") != "thesis-primary"
+                        or state.get("revision") != replacement_baseline["revision"]
+                        or raw_sha != replacement_baseline["sha256"]):
+                    raise ValueError("ledger snapshot changed; refresh the CAL replacement decision")
+                prior_cal = {rid: row for rid, row in state.get("reservations", {}).items()
+                    if row.get("financial", {}).get("cal_approval") is not None
+                    or row.get("financial", {}).get("cal_replacement_decision") is not None}
+                predecessor_id = replacement_decision.predecessor_reservation_id
+                predecessor = prior_cal.get(predecessor_id)
+                if (len(prior_cal) != 1 or predecessor is None
+                        or predecessor.get("financial", {}).get("cal_replacement_decision") is not None
+                        or predecessor.get("financial_terminal_state") is not None
+                        or predecessor.get("financial_cancellation") is not None):
+                    raise ValueError("financial_amendment_invalid: replacement must name the sole prior CAL parent")
+                cleanup_index = _o3_predecessor_cleanup_event_index(
+                    state.get("events", {}), {predecessor_id: {"aws", "azure", "gcp"}})
+                try:
+                    _validate_o3_predecessor_terminal(state, predecessor_id,
+                        predecessor, cleanup_index)
+                except FinancialError as exc:
+                    raise ValueError("financial_outstanding_liability: prior CAL cleanup/absence is not terminal") from exc
             if working_source is not None:
                 working_source, working_card, working_pair_snapshot = _validated_continuation_working_allocation(
                     financial_plans, inputs, self.scope_id, self.utc_now())
@@ -4000,6 +4148,52 @@ class BudgetLedger:
                             updated[bucket] = str(prior_free)
                     elif _decimal(updated.get(bucket, "0")) < prior_free:
                         raise ValueError("financial_amendment_invalid: CAL cannot withdraw existing free funding")
+            if cal_replacement_financial_decision is not None:
+                # Preserve every old free bucket and add only the exact USD
+                # shortfall required by the new three-provider cost envelope.
+                planned_by_bucket: dict[str, Decimal] = {}
+                for plan, request in financial_plans:
+                    _rounded_total, exact_buckets, _support = _validate_cost_envelopes(plan, request)
+                    for bucket, value in exact_buckets.items():
+                        planned_by_bucket[bucket] = planned_by_bucket.get(bucket, Decimal("0")) + value
+                current_free = {bucket: _decimal(state.get("funding_remaining", {}).get(bucket, "0"))
+                    for bucket in ("primary", "replacements", "tax", "uncertainty", "optional")}
+                expected_shortfall = {bucket: max(planned_by_bucket.get(bucket, Decimal("0"))
+                    - current_free[bucket], Decimal("0")) for bucket in current_free}
+                if incremental_funding != expected_shortfall:
+                    raise ValueError("financial_amendment_invalid: CAL replacement may fund only the actual cost shortfall")
+                for bucket in current_free:
+                    if bucket not in new_funding:
+                        if current_free[bucket]:
+                            updated[bucket] = str(current_free[bucket])
+                    elif _decimal(updated.get(bucket, "0")) < current_free[bucket]:
+                        raise ValueError("financial_amendment_invalid: CAL replacement cannot withdraw existing free funding")
+                remaining_after_replacement = _funding_remaining_after_pair(updated, planned_by_bucket)
+                decision_intent = {"authority_sha256": replacement_authority.sha256,
+                    "predecessor_reservation_id": replacement_decision.predecessor_reservation_id,
+                    "closed_ledger_revision": replacement_baseline["revision"],
+                    "closed_ledger_sha256": replacement_baseline["sha256"]}
+                cal_replacement_record = {"source": replacement_source.model_dump(mode="json"),
+                    "intent": decision_intent,
+                    "financial_authorization_sha256": replacement_authority.sha256,
+                    "normalized_cost_sha256": inputs.payload_sha256,
+                    "incremental_funding_usd": {key: str(value)
+                        for key, value in incremental_funding.items()},
+                    "required_cost_usd": {key: str(planned_by_bucket.get(key, Decimal("0")))
+                        for key in current_free},
+                    "no_reserve_release_or_hold_reset": True}
+                # Check the new typed decision with the normal high-water finance
+                # calculation. The old CAL09 exposure remains in this state.
+                probe_source = {"path": inputs.source_path, "sha256": inputs.payload_sha256,
+                    "source_sha256": inputs.source_sha256,
+                    "cal_replacement_funding": cal_replacement_record}
+                probe_history = {**probe_source, "review_evidence_id": review_evidence["evidence_id"]}
+                probe_state = {**state, "funding_remaining": {key: str(value)
+                    for key, value in updated.items()},
+                    "active_cost_source": probe_source,
+                    "source_history": [*state.get("source_history", []), probe_history]}
+                check_shared_finances(probe_state, replacement_snapshot,
+                    remaining_usd=sum(remaining_after_replacement.values(), Decimal("0")))
             if working_source is not None:
                 from .financial_controls import validate_continuation_working_allocation_funding
                 try:
@@ -4106,6 +4300,9 @@ class BudgetLedger:
                     "no_reserve_release_or_hold_reset": True}
                 source_record["cal_current_history_funding"] = cal_record
                 history_record["cal_current_history_funding"] = cal_record
+            if cal_replacement_financial_decision is not None:
+                source_record["cal_replacement_funding"] = cal_replacement_record
+                history_record["cal_replacement_funding"] = cal_replacement_record
             state["active_cost_source"] = source_record
             state["source_history"].append(history_record)
             self._write(state)

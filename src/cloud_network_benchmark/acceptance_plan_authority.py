@@ -166,7 +166,8 @@ def _plan_identity_bindings(row: dict[str, Any], runtime: dict[str, Any]) -> dic
     campaign_id = parent.get("campaign_id")
     if not isinstance(campaign_id, str) or not campaign_id:
         raise ValueError("acceptance parent manifest lacks its frozen campaign identity")
-    scenario = {"P0": "same_zone", "P1": "placement_optimization"}[row["priority"]]
+    scenario = ("same_zone" if row.get("entry_id") == "CAL-S1"
+        else {"P0": "same_zone", "P1": "placement_optimization"}[row["priority"]])
     lifetime = config.get("admission", {}).get("lifetime_cap_seconds")
     if type(lifetime) is not int or lifetime <= 0:
         raise ValueError("acceptance config lacks a strict workflow lifetime")
