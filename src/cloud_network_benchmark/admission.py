@@ -4235,11 +4235,13 @@ class BudgetLedger:
                 # commitments while the source and ledger locks are both active.
                 check_shared_finances(state, cal_snapshot,
                     remaining_usd=sum(remaining_after_cal.values(), Decimal("0")))
-            elif (working_source is None and raw_sha in {"3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21",
+            elif (working_source is None and cal_replacement_context is None
+                    and raw_sha in {"3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21",
                               "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"}
                     and any(value > 0 for value in incremental_funding.values())):
                 raise ValueError("financial_amendment_invalid: source-bound O32/standing allocation Source required")
-            elif (working_source is None and any(value > 0 for value in incremental_funding.values())
+            elif (working_source is None and cal_replacement_context is None
+                    and any(value > 0 for value in incremental_funding.values())
                     and any(isinstance(row, Mapping)
                         and isinstance(row.get("o32_financial_amendment"), Mapping)
                         for row in state.get("source_history", []))):

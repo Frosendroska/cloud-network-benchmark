@@ -227,6 +227,8 @@ def test_cal_replacement_financial_decision_binds_source_closed_baseline_and_new
     # but no replacement marker in source_history.
     book.reconcile_cost_source(inputs, review, cal_financial_amendment=_bundle,
         financial_plans=[plan_request])
+    assert any(isinstance(row, dict) and isinstance(row.get("o32_financial_amendment"), dict)
+        for row in book.inspect()["source_history"])
     binding = financial_binding(plan, reservation_request)
     human_source = {
         "authority": "direct-human-user-message",
