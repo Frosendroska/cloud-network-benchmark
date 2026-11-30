@@ -192,6 +192,22 @@ def test_cal_authority_binds_o32_1000_caps_and_rejects_changed_ceiling_or_cost(t
         fc._validate_cal_approval(over_card, over_binding, now=NOW, end=NOW)
 
 
+@pytest.mark.parametrize('provider_cap,accepted', [('1000', True), ('1000.01', False)])
+def test_cal_provider_caps_are_cumulative_project_caps(tmp_path, monkeypatch, provider_cap, accepted):
+    import cloud_network_benchmark.financial_controls as fc
+    from tests.financial_helpers import NOW
+    monkeypatch.setattr(fc, 'validate_o16_ceiling_amendment_source', lambda *_a, **_k: None)
+    monkeypatch.setattr(fc, 'validate_o32_total_ceiling_amendment_source', lambda *_a, **_k: None)
+    source, binding = _synthetic_cal_authority(tmp_path,
+        caps_override={'providers_eur': {'aws': provider_cap, 'azure': '1000', 'gcp': '1000'}})
+    card = fc.FinancialAuthorization.model_validate(source.json())
+    if accepted:
+        fc._validate_cal_approval(card, binding, now=NOW, end=NOW)
+    else:
+        with pytest.raises(fc.FinancialError, match='financial_scope_mismatch'):
+            fc._validate_cal_approval(card, binding, now=NOW, end=NOW)
+
+
 def test_eur_conversion_covers_the_usd_amount_f11_actually_reserves():
     from cloud_network_benchmark.financial_controls import provider_liability
     # Source dollars round up to0.0100 in F11. At1.01EUR/USD that is0.0101EUR,

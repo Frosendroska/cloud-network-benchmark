@@ -2305,7 +2305,7 @@ def _validate_cal_approval(card: FinancialAuthorization, binding: Mapping[str, A
             or ceiling(card.caps.stage_eur) > Decimal('9.44')
             or ceiling(card.caps.protected_eur) > 700
             or set(card.caps.providers_eur) != {'aws', 'azure', 'gcp'}
-            or any(ceiling(value) > Decimal('8') for value in card.caps.providers_eur.values())
+            or any(ceiling(value) > Decimal('1000') for value in card.caps.providers_eur.values())
             or dispatch_start > execution_start or dispatch_end > execution_end
             or stamp(card.valid_from) > dispatch_start
             or stamp(card.valid_until) < dispatch_end + timedelta(seconds=5100)

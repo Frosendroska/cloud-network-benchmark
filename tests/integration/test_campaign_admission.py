@@ -2596,7 +2596,7 @@ def _exercise_cal_s1_retained_fixture(repository_root, tmp_path, monkeypatch, re
 
     caps = {'project_eur':'1000','working_eur':'1000','protected_eur':'0',
         'personal_cash_eur':'1000','run_eur':'8','batch_eur':'9.44','stage_eur':'9.44',
-        'providers_eur':{'aws':'8','azure':'8','gcp':'8'}}
+        'providers_eur':{'aws':'1000','azure':'1000','gcp':'1000'}}
     valid_until = (now + timedelta(hours=8)).isoformat()
     official_urls = source_quote.get('official_urls') or ['https://example.invalid/SYNTHETIC-NONAUTHORIZING']
     price = {'path':entry['cost_inputs_path'],'sha256':binding['cost_sha256'],
