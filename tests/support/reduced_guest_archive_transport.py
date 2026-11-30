@@ -38,6 +38,21 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
         self.azure_recoverable_cloud_init = None
         self._archive_roots: dict[str, Path] | None = None
         self._archive_helpers: dict[str, Path] | None = None
+        self._selected_bundle_key: tuple[str, str] | None = None
+        self._selected_bundle_data: dict | None = None
+
+    def _selected_bundle_manifest(self):
+        config = getattr(self, "cal_bootstrap_config", None)
+        bundle = getattr(config, "prebuilt_bundle", None) if config is not None else None
+        if bundle is None:
+            raise ValueError("fake guest tool identity has no frozen selected bundle")
+        key = (bundle.path, bundle.sha256)
+        if self._selected_bundle_key != key:
+            from cloud_network_benchmark.build_bundle import inspect_bundle
+            self._selected_bundle_data = inspect_bundle(Path(bundle.path), bundle.sha256,
+                config.sources)
+            self._selected_bundle_key = key
+        return config, bundle, self._selected_bundle_data
 
     def _archive_paths(self) -> tuple[dict[str, Path], dict[str, Path]]:
         if self._archive_roots is None or self._archive_helpers is None:
@@ -80,14 +95,9 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
 
     def _prebuilt_install_response(self, request, role: str) -> str:
         """Build the fake guest receipt from the selected bundle and real installer argv."""
-        config = getattr(self, "cal_bootstrap_config", None)
-        bundle = getattr(config, "prebuilt_bundle", None) if config is not None else None
-        if bundle is None:
-            raise ValueError("prebuilt install response has no frozen selected bundle")
+        config, bundle, manifest = self._selected_bundle_manifest()
         from cloud_network_benchmark.bootstrap import _required_capabilities
-        from cloud_network_benchmark.build_bundle import inspect_bundle
         from cloud_network_benchmark.build_bundle import linux_installer_script
-        manifest = inspect_bundle(Path(bundle.path), bundle.sha256, config.sources)
         caps = {source.tool: _required_capabilities(source.tool) for source in config.sources}
         pins = {source.tool: {"source_reference": source.source_reference,
             "source_sha256": source.source_sha256, "upstream_commit": source.upstream_commit,
@@ -142,6 +152,21 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
                 "help_outputs": {"main": "Usage: tool " + " ".join(caps[tool]),
                     "modes": modes}}
         return json.dumps(rows, sort_keys=True)
+
+    def _selected_process_identity(self, request, tool: str) -> str:
+        from cloud_network_benchmark.bootstrap import _process_identity_command
+        config, _bundle, manifest = self._selected_bundle_manifest()
+        unit = f"cnb-{self.deployment_id}-{tool}"
+        binary = f"{config.install_prefix}/bin/{tool}"
+        expected = _process_identity_command(unit, binary)
+        if shlex.split(request.argv[-1]) != expected:
+            raise ValueError("guest process identity request differs from the selected installed tool")
+        receipt = manifest["tools"][tool]
+        pid = 20 if tool == "sockperf" else 21
+        boot_id = "12345678-1234-4234-8234-123456789abc"
+        return (f"{binary}\n{receipt['binary_sha256']} /proc/{pid}/exe\n"
+            + json.dumps({"pid": pid, "boot_id": boot_id,
+                "start_ticks": 100 + pid}, sort_keys=True))
 
     def _copy_to_guest(self, request, role: str) -> CommandResult:
         source = Path(request.argv[-2])
@@ -247,6 +272,12 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
             self.actions.append(action)
             return self._command_result(request,
                 stdout=self._prebuilt_install_response(request, match.group(1)))
+        process_match = re.fullmatch(
+            r"f02r-(?:vm_b-listener-process|ready-process)-(sockperf|iperf3)(?:-[0-9]+)?", action)
+        if process_match is not None:
+            self.actions.append(action)
+            return self._command_result(request,
+                stdout=self._selected_process_identity(request, process_match.group(1)))
         if action == "f02r-vm_b-cloud-init" and self.azure_recoverable_cloud_init is not None:
             state = self.azure_recoverable_cloud_init
             with state["lock"]:
