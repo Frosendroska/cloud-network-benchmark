@@ -536,9 +536,7 @@ def validate_stage_inputs(plan: dict, settings: dict, root: Path, *, local_prepa
             except (TypeError, ValueError) as exc:
                 raise ValueError("prebuilt_bundle path, digest or production source pins are invalid") from exc
             timeouts = settings.get("timeouts", {})
-            if (timeouts.get("command_seconds", 90) != 90
-                    or timeouts.get("transfer_seconds", 45) != 45):
-                raise ValueError("prebuilt bundle profile must preserve the accepted 90s command and 45s transfer limits")
+            _validate_prebuilt_bundle_timeouts(timeouts)
         minimum = settings.get("minimum_free_bytes")
         if type(minimum) is not int or minimum <= 0:
             raise ValueError("set positive minimum_free_bytes from measured stage storage needs")
@@ -575,6 +573,13 @@ def validate_stage_inputs(plan: dict, settings: dict, root: Path, *, local_prepa
     except (ValueError, KeyError, OSError, TypeError) as exc:
         errors.append(str(exc) if not isinstance(exc, KeyError) else f"missing operator setting: {exc.args[0]}")
     return errors
+
+
+def _validate_prebuilt_bundle_timeouts(timeouts: dict) -> None:
+    """Keep the ordinary command limit, with one explicit longer prep option."""
+    if (timeouts.get("command_seconds", 90) not in (90, 300)
+            or timeouts.get("transfer_seconds", 45) != 45):
+        raise ValueError("prebuilt bundle profile must use a 90s or 300s command limit and preserve the accepted 45s transfer limit")
 
 
 _EUR_RESERVE_RELEASE_REQUEST = {"status": "pending", "currency": "EUR", "release_eur": "14"}

@@ -78,6 +78,205 @@ def test_materialized_native_acceptance_and_exact_failure_sources_cover_matching
     _validate_paid_acceptance_evidence(evidence, campaign)
 
 
+def test_public_cal_admission_requires_archived_replay_mapping_for_opt_in_policy(repository_root, tmp_path,
+        frozen_clock, deterministic_token, fake_git_commits, request, monkeypatch):
+    from cloud_network_benchmark.admission import _validate_paid_acceptance_evidence
+    import cloud_network_benchmark.acceptance_review as review
+
+    campaign, evidence, _ = _materialize_review(repository_root, tmp_path, frozen_clock,
+        deterministic_token, fake_git_commits, request)
+    # The public consumer still executes native validation/replay from materialized DTOs.
+    # This test substitutes only the known policy digest so the genuine user record remains external.
+    policy = {"kind": "genuine-human-engineering-quality-and-CAL-delegation", "schema_version": 1,
+        "source_message": {"message_id": "01a229ec-e017-78a1-9f5c-9300280cf7f3",
+            "raw_line_sha256": "b16d198a189fe28c59569e6855734a9e183425869a0f8f18c304643133a57b9f"},
+        "funding_or_dispatch_by_this_record": False, "new_spending_ceiling_or_reserve_release": False}
+    source = tmp_path / "synthetic-policy.json"
+    source.write_text(json.dumps(policy))
+    digest = _sha(source)
+    monkeypatch.setattr(review, "_HUMAN_CAL_POLICY_SHA256", digest)
+    evidence["cal_quality_policy"] = {"path": str(source), "sha256": digest}
+    with pytest.raises(ValueError, match="lacks historical validation source binding"):
+        _validate_paid_acceptance_evidence(evidence, campaign)
+
+
+def test_cal_quality_disposition_rejects_unusable_or_nonwhitelisted_replay():
+    from types import SimpleNamespace
+    from cloud_network_benchmark.acceptance_review import _cal_replay_disposition
+
+    metrics = {"units": [
+        {"phase": "idle_latency", "unit_id": "idle", "sample_count": 1,
+            "rtt": {"median_us": {"value": 95}},
+            "coverage": {"requested_seconds": 10, "active_probe_seconds": {"value": 9.9}}},
+        {"phase": "single_flow", "unit_id": "single", "sample_count": 1, "receiver_interval_count": 1,
+            "rtt": {"median_us": {"value": 1900}},
+                "tcp": {"throughput_gbps": {"value": .1}, "received_bytes": {"value": 100},
+                    "measured_seconds": {"value": 9.9}},
+            "coverage": {"requested_seconds": 10, "observed_receiver_seconds": {"value": 9.9}}},
+        {"phase": "multi_flow", "unit_id": "multi", "sample_count": 0, "receiver_interval_count": 1,
+            "rtt": {"median_us": {"value": None}}, "tcp": {}}]}
+    candidate = SimpleNamespace(metrics=SimpleNamespace(value=metrics), findings=[],
+        validation_status=SimpleNamespace(data_validity="partial"))
+    descriptor = SimpleNamespace(artifact_records=[], child_result_root=str(Path.cwd()))
+    _cal_replay_disposition(candidate, candidate, descriptor)
+    candidate.findings = [SimpleNamespace(severity="error", code="native.iperf3.session_mismatch", unit_id="multi", message="wrong session")]
+    with pytest.raises(ValueError):
+        _cal_replay_disposition(candidate, candidate, descriptor)
+    candidate.findings = []
+    metrics["units"][1]["tcp"]["throughput_gbps"]["value"] = None
+    with pytest.raises(ValueError):
+        _cal_replay_disposition(candidate, candidate, descriptor)
+
+
+def test_cal_boundary_errors_must_be_outside_complete_server_sessions(tmp_path):
+    from types import SimpleNamespace
+    from cloud_network_benchmark.acceptance_review import _validate_boundary_only_iperf3_errors
+
+    rows = [
+        {"event": "error", "data": {"error": "before session"}},
+        {"event": "end", "data": {}},
+        {"event": "start", "data": {"cookie": "single"}},
+        {"event": "interval", "data": {"sum": {"bytes": 10}}},
+        {"event": "end", "data": {"sum_received": {"bytes": 10}}},
+        {"event": "start", "data": {"cookie": "multi"}},
+        {"event": "end", "data": {"sum_received": {"bytes": 20}}},
+        {"event": "error", "data": {"error": "after session"}},
+        {"event": "end", "data": {}},
+    ]
+    source = tmp_path / "server.jsonl"
+    source.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    record = SimpleNamespace(artifact_id="server", path=str(source), sha256=SimpleNamespace(value=_sha(source)))
+    descriptor = SimpleNamespace(artifact_records=[record], child_result_root=str(tmp_path))
+    error = SimpleNamespace(code="native.iperf3.error", message="line 1: iperf3 error event", artifact_id="server")
+    _validate_boundary_only_iperf3_errors([error], descriptor)
+    rows[3] = {"event": "error", "data": {"error": "in session"}}
+    source.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    record.sha256 = SimpleNamespace(value=_sha(source))
+    error.message = "line 4: iperf3 error event"
+    with pytest.raises(ValueError):
+        _validate_boundary_only_iperf3_errors([error], descriptor)
+
+
+def test_cal_terminal_cleanup_closeout_accepts_closed_late_and_rejects_open(tmp_path):
+    from types import SimpleNamespace
+    from cloud_network_benchmark.acceptance_review import _cal_cleanup_closeout, _cal_original_state_allowed
+
+    assert _cal_original_state_allowed("partially_complete", quality_policy=True)
+    assert not _cal_original_state_allowed("partially_complete", quality_policy=False)
+    assert not _cal_original_state_allowed("initialized", quality_policy=True)
+
+    providers = ("aws", "azure", "gcp")
+    run_groups = {entry: {provider: f"{entry}-{provider}-run" for provider in providers}
+        for entry in ("V-S1", "V-S3")}
+    original = SimpleNamespace(child_runs=[SimpleNamespace(provider=provider, run_id=run_id)
+        for provider, run_id in run_groups["V-S1"].items()],
+        config_provenance=SimpleNamespace(implementation_git_commit=SimpleNamespace(value="a" * 40)))
+    child = SimpleNamespace(provider="azure", run_id=run_groups["V-S1"]["azure"])
+
+    def write_json(name, value):
+        path = tmp_path / name
+        path.write_text(json.dumps(value, sort_keys=True))
+        return {"path": str(path), "sha256": _sha(path)}
+
+    original_journal = write_json("original-failed-journal.json", {"preserved": True})
+    recovery = write_json("saved-recovery.json", {"schema_version": 1, "attempt_id": "attempt",
+        "providers": [{"provider": provider, "cleanup_open": False,
+            "creation_may_have_started": False, "expiry_registered": False} for provider in providers]})
+    reconciliation = write_json("cleanup-reconciliation.json", {"stage_id": "stage",
+        "measurement_not_resumed": True, "entries": {entry: {"cleanup_open": False,
+            "execution": "not_resumed", "state": "failed"} for entry in run_groups}})
+    absence = write_json("independent-absence.json", {"kind": "independent-absence-v1", "stage_id": "stage",
+        "expected_children": run_groups, "status": "PASS",
+        "rows": [{"passed": True} for _ in range(11)]})
+    provider_evidence = {entry: {"saved_recovery": recovery,
+        "current_provider_cleanup_closed": {provider: True for provider in providers},
+        "original_provider_outcomes": {provider: "failed" for provider in providers}}
+        for entry in run_groups}
+    closeout_doc = {"kind": "O37-terminal-failed-data-partial-with-recovered-cleanup", "stage_id": "stage",
+        "measurement_source": "a" * 40, "tree": "source-bound", "original_failed_journal": original_journal,
+        "cleanup_reconciliation": reconciliation, "independent_absence": absence,
+        "current_cleanup_closed": True, "provider_evidence": provider_evidence}
+    closeout = write_json("terminal-closeout.json", closeout_doc)
+    policy = {"stage_id": "stage", "terminal_closeout": closeout}
+    _cal_cleanup_closeout(policy, original, child)
+
+    recovery_path = Path(recovery["path"])
+    data = json.loads(recovery_path.read_text())
+    data["providers"][1]["cleanup_open"] = True
+    recovery_path.write_text(json.dumps(data, sort_keys=True))
+    recovery["sha256"] = _sha(recovery_path)
+    for entry in run_groups:
+        provider_evidence[entry]["saved_recovery"] = recovery
+    closeout_path = Path(closeout["path"])
+    closeout_path.write_text(json.dumps(closeout_doc, sort_keys=True))
+    closeout["sha256"] = _sha(closeout_path)
+    with pytest.raises(ValueError):
+        _cal_cleanup_closeout(policy, original, child)
+    data["providers"][1]["cleanup_open"] = False
+    recovery_path.write_text(json.dumps(data, sort_keys=True))
+    recovery["sha256"] = _sha(recovery_path)
+    for entry in run_groups:
+        provider_evidence[entry]["saved_recovery"] = recovery
+    closeout_path.write_text(json.dumps(closeout_doc | {"measurement_source": "b" * 40}, sort_keys=True))
+    closeout["sha256"] = _sha(closeout_path)
+    with pytest.raises(ValueError, match="measurement source commit"):
+        _cal_cleanup_closeout(policy, original, child)
+
+
+def test_cal_historical_validation_requires_pinned_clean_consumer_and_materialized_artifacts(repository_root,
+        tmp_path, frozen_clock, deterministic_token, fake_git_commits, request, monkeypatch):
+    import subprocess
+    import cloud_network_benchmark.acceptance_review as review
+    from cloud_network_benchmark.contracts.validation import ValidatorInput, ValidationResult
+
+    _campaign, _evidence, raw = _materialize_review(repository_root, tmp_path, frozen_clock,
+        deterministic_token, fake_git_commits, request)
+    descriptor_path = raw / "validation/input.json"
+    result_path = raw / "validation/result.json"
+    descriptor = ValidatorInput.model_validate_json(descriptor_path.read_bytes())
+    saved = ValidationResult.model_validate_json(result_path.read_bytes())
+    consumer_root = tmp_path / "historical-consumer"
+    consumer_root.mkdir()
+    subprocess.run(["git", "init", "-q", str(consumer_root)], check=True)
+    subprocess.run(["git", "-C", str(consumer_root), "config", "user.email", "offline@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(consumer_root), "config", "user.name", "Offline test"], check=True)
+    modules = {}
+    for name in ("validation.py", "build_bundle.py"):
+        module = consumer_root / "src/cloud_network_benchmark" / name
+        module.parent.mkdir(parents=True, exist_ok=True)
+        module.write_text(f"# synthetic pinned consumer module: {name}\n")
+        modules["validation_module" if name == "validation.py" else "build_bundle_module"] = {
+            "path": str(module.relative_to(consumer_root)), "sha256": _sha(module)}
+    subprocess.run(["git", "-C", str(consumer_root), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(consumer_root), "commit", "-qm", "synthetic offline consumer"], check=True)
+    consumer = {"repository_root": str(consumer_root), "revision": subprocess.check_output(
+        ["git", "-C", str(consumer_root), "rev-parse", "HEAD"], text=True).strip(),
+        "tree": subprocess.check_output(["git", "-C", str(consumer_root), "rev-parse", "HEAD^{tree}"], text=True).strip(),
+        "clean": True, **modules}
+    monkeypatch.setattr(review, "_HISTORICAL_V3_CONSUMER_REVISION", consumer["revision"])
+    measurement_commit = descriptor.implementation_git_commit.value
+    result_json = saved.model_dump(mode="json")
+    source = {"kind": "O37-original-V3-semantic-revalidation", "historical_consumer": consumer,
+        "original_measurement_source": measurement_commit, "materialization_root": str(tmp_path),
+        "rows": {"aws": {"descriptor": {"path": str(descriptor_path), "sha256": _sha(descriptor_path)},
+            "saved_result": {"path": str(result_path), "sha256": _sha(result_path)},
+            "result": result_json, "artifact_count": len(descriptor.artifact_records)}}}
+    historical_source = tmp_path / "historical-validation-source.json"
+    historical_source.write_text(json.dumps(source, sort_keys=True))
+    source_ref = {"path": str(historical_source), "sha256": _sha(historical_source)}
+    monkeypatch.setattr(review, "_HISTORICAL_V3_SOURCE_SHA256", source_ref["sha256"])
+    result = review._cal_historical_results(source_ref, {"aws"})
+    assert result["aws"][0].run_id == descriptor.identity.run_id
+    assert json.loads(result_path.read_text())["validation_status"]["comparison_eligibility"] == "ineligible"
+
+    source["rows"]["aws"]["result"]["metrics"]["value"]["units"][0]["sample_count"] += 1
+    historical_source.write_text(json.dumps(source, sort_keys=True))
+    source_ref["sha256"] = _sha(historical_source)
+    monkeypatch.setattr(review, "_HISTORICAL_V3_SOURCE_SHA256", source_ref["sha256"])
+    with pytest.raises(ValueError, match="comparison-only"):
+        review._cal_historical_results(source_ref, {"aws"})
+
+
 def test_registered_failure_review_accepts_explicit_physical_loss_waiver_with_ordinary_recovery(tmp_path):
     from cloud_network_benchmark.acceptance_review import _failure_review, _runtime_scope_sha256
 

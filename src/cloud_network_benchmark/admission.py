@@ -38,6 +38,74 @@ from .financial_controls import (FinancialError, legacy_usd_budget_exceeded,
 from .validation_profiles import PROFILE_SPECS, validate_profile_allowance
 
 
+_CAL_CURRENT_HISTORY_FUNDING_SOURCE_SHA256 = (
+    "7e14661d16748228832d8ef9256859646da1a29949af384e7e8d44a2b6b4cf52")
+_CAL_CURRENT_HISTORY_FUNDING_USD = {
+    "primary": Decimal("5.8142"), "uncertainty": Decimal("1.7443"),
+    "tax": Decimal("0"), "replacements": Decimal("0"), "optional": Decimal("0")}
+
+
+def _validated_cal_current_history_funding(
+        bundle: Mapping[str, Any] | None, financial_plans: Sequence[tuple[Any, Any]] | None,
+        inputs: Any, scope_id: str, now: datetime):
+    """Validate the one exact CAL funding exception using a real typed plan."""
+    expected_keys = {"source", "expected_closed_ledger", "financial_authorization_sha256",
+        "normalized_cost_sha256"}
+    if not isinstance(bundle, Mapping) or set(bundle) != expected_keys:
+        raise ValueError("financial_amendment_invalid: exact CAL current-history source bundle required")
+    if not isinstance(financial_plans, Sequence) or len(financial_plans) != 1:
+        raise ValueError("financial_amendment_invalid: exactly one generated CAL plan/request is required")
+    try:
+        source = Source.model_validate(bundle["source"])
+        source.json()
+        if source.sha256 != _CAL_CURRENT_HISTORY_FUNDING_SOURCE_SHA256:
+            raise ValueError("wrong CAL funding source")
+        baseline = bundle["expected_closed_ledger"]
+        if (not isinstance(baseline, Mapping) or set(baseline) != {"revision", "sha256"}
+                or type(baseline["revision"]) is not int or baseline["revision"] < 0
+                or not isinstance(baseline["sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", baseline["sha256"])):
+            raise ValueError("invalid closed-ledger identity")
+        if (bundle["normalized_cost_sha256"] != inputs.payload_sha256
+                or not re.fullmatch(r"[0-9a-f]{64}", str(bundle["financial_authorization_sha256"]))):
+            raise ValueError("CAL cost or authorization binding mismatch")
+        plan, request = financial_plans[0]
+        plan_costs = getattr(plan, "costs", None)
+        if (plan_costs is None or plan_costs.payload_sha256 != inputs.payload_sha256
+                or plan_costs.source_path != inputs.source_path):
+            raise ValueError("CAL plan does not use the reconciled cost Source")
+        snapshot = validate_paid_financial_plan(plan, request, scope_id=scope_id, now=now)
+        if not isinstance(snapshot, Mapping):
+            raise ValueError("CAL plan did not produce a canonical financial snapshot")
+        authority = Source.model_validate(snapshot["authority"])
+        from .financial_controls import FinancialAuthorization
+        card = FinancialAuthorization.model_validate(authority.json())
+        binding = snapshot["binding"]
+        if (authority.sha256 != bundle["financial_authorization_sha256"]
+                or snapshot.get("scope_id") != scope_id
+                or card.ledger_scope_id != scope_id
+                or card.price.path != inputs.source_path
+                or card.price.sha256 != inputs.payload_sha256
+                or card.cal_approval is None
+                or card.continuation_authorization is not None
+                or binding.get("mode") != "calibration"
+                or binding.get("config_id") != "exp-001-calibration"
+                or binding.get("workflow_profile") != "all_cloud_calibration_v1"
+                or binding.get("lifetime_cap_seconds") != 5100
+                or len(card.entries) != 1 or card.approved_run_count != 3
+                or set(binding.get("run_ids", {})) != {"aws", "azure", "gcp"}
+                or len(set(binding.get("run_ids", {}).values())) != 3
+                or set(binding.get("resources", {})) != {"aws", "azure", "gcp"}
+                or any(binding["resources"][provider].get("vms") != 2
+                       for provider in ("aws", "azure", "gcp"))
+                or card.batch_id != snapshot.get("batch_id")
+                or card.stage_id != snapshot.get("stage_id")):
+            raise ValueError("CAL authorization/card/plan scope mismatch")
+        return source, dict(baseline), authority, card, dict(snapshot), plan, request
+    except Exception as exc:
+        raise ValueError("financial_amendment_invalid: exact typed CAL funding validation failed") from exc
+
+
 def _decimal(value: Any, name: str = "money") -> Decimal:
     if isinstance(value, bool):
         raise ValueError(f"{name} must be a finite nonnegative Decimal")
@@ -739,7 +807,8 @@ def _validate_paid_acceptance_evidence(evidence: Mapping[str, Any], campaign: An
     if "accepted_campaigns" in evidence:
         from .acceptance_review import validate_acceptance_scope
         try:
-            validate_acceptance_scope(evidence, campaign)
+            validate_acceptance_scope(evidence, campaign,
+                cal_quality_policy=evidence.get("cal_quality_policy"))
         except (OSError, KeyError, TypeError, StopIteration) as exc:
             raise ValueError("acceptance source evidence is incomplete or unreadable") from exc
         return
@@ -2844,12 +2913,14 @@ class BudgetLedger:
     def reconcile_cost_source(self, inputs: CostInputs, review_evidence: Mapping[str, Any], *,
                               o32_financial_amendment: Mapping[str, Any] | None = None,
                               continuation_working_allocation_amendment: Mapping[str, Any] | None = None,
+                              cal_financial_amendment: Mapping[str, Any] | None = None,
                               financial_plans: Sequence[tuple[Any, Any]] | None = None) -> Mapping[str, Any]:
         """Switch dated cost inputs only with a durable, source-linked human review record.
 
         O32 may bound only the positive incremental funding delta derived while
         this ledger is locked. The source's full declared funding totals include
         preserved historical allocations and are never treated as new money.
+        CAL has one separate exact source-bound route for its three-provider parent.
         """
         inputs = _validated_cost_inputs(inputs)
         self._validate_gate_evidence(review_evidence)
@@ -2858,6 +2929,13 @@ class BudgetLedger:
             or review_evidence.get("status") != "reviewed"):
             raise ValueError("source_mismatch: cost source review does not cover this payload and scope")
         working_source = working_card = working_pair_snapshot = None
+        cal_context = None
+        if cal_financial_amendment is not None:
+            if (o32_financial_amendment is not None
+                    or continuation_working_allocation_amendment is not None):
+                raise ValueError("financial_amendment_invalid: CAL, O32 and standing allocation are separate paths")
+            cal_context = _validated_cal_current_history_funding(
+                cal_financial_amendment, financial_plans, inputs, self.scope_id, self.utc_now())
         if continuation_working_allocation_amendment is not None:
             if o32_financial_amendment is not None:
                 raise ValueError("financial_amendment_invalid: O32 consumed Source and standing allocation Source are distinct paths")
@@ -2878,6 +2956,29 @@ class BudgetLedger:
             state = self._read()
             current = state.get("active_cost_source")
             raw_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+            cal_source = cal_authority = cal_snapshot = cal_plan = cal_request = None
+            cal_card = cal_baseline = None
+            if cal_financial_amendment is not None:
+                cal_context = _validated_cal_current_history_funding(
+                    cal_financial_amendment, financial_plans, inputs, self.scope_id, self.utc_now())
+                (cal_source, cal_baseline, cal_authority, cal_card,
+                 cal_snapshot, cal_plan, cal_request) = cal_context
+                intent = {"source_sha256": cal_source.sha256,
+                    "financial_authorization_sha256": cal_authority.sha256,
+                    "normalized_cost_sha256": inputs.payload_sha256}
+                prior_cal = [row.get("cal_current_history_funding")
+                    for row in state.get("source_history", []) if isinstance(row, Mapping)
+                    and isinstance(row.get("cal_current_history_funding"), Mapping)]
+                if prior_cal:
+                    if (len(prior_cal) == 1 and prior_cal[0].get("intent") == intent
+                            and current and current.get("sha256") == inputs.payload_sha256
+                            and current.get("cal_current_history_funding") == prior_cal[0]):
+                        return state
+                    raise ValueError("financial_amendment_invalid: CAL funding source is already consumed")
+                if (state.get("scope_id") != "thesis-primary"
+                        or state.get("revision") != cal_baseline["revision"]
+                        or raw_sha != cal_baseline["sha256"]):
+                    raise ValueError("ledger snapshot changed; refresh CAL funding reconciliation")
             if working_source is not None:
                 working_source, working_card, working_pair_snapshot = _validated_continuation_working_allocation(
                     financial_plans, inputs, self.scope_id, self.utc_now())
@@ -2896,7 +2997,7 @@ class BudgetLedger:
                         and row.get("sha256") == inputs.payload_sha256]
                     if matching_intent:
                         return state
-                else:
+                elif cal_context is None:
                     return state
             if working_source is not None:
                 # A same-source, same-intent replay is recognized above using
@@ -2933,9 +3034,18 @@ class BudgetLedger:
                     raise ValueError("budget_exhausted: revised source is below preserved commitments")
                 if remaining > 0 or bucket in new_funding:
                     updated[bucket] = str(remaining)
+            if cal_financial_amendment is not None:
+                # A CAL top-up may add only its reviewed increment. It cannot
+                # withdraw, reset, or omit any previously free bucket balance.
+                for bucket in ("primary", "replacements", "tax", "uncertainty", "optional"):
+                    prior_free = _decimal(state.get("funding_remaining", {}).get(bucket, "0"))
+                    if bucket not in new_funding:
+                        if prior_free:
+                            updated[bucket] = str(prior_free)
+                    elif _decimal(updated.get(bucket, "0")) < prior_free:
+                        raise ValueError("financial_amendment_invalid: CAL cannot withdraw existing free funding")
             if working_source is not None:
-                from .financial_controls import (check_shared_finances,
-                    validate_continuation_working_allocation_funding)
+                from .financial_controls import validate_continuation_working_allocation_funding
                 try:
                     validate_continuation_working_allocation_funding(incremental_funding)
                 except FinancialError as exc:
@@ -2978,6 +3088,19 @@ class BudgetLedger:
                     validate_o32_incremental_funding(incremental_funding)
                 except FinancialError as exc:
                     raise ValueError("financial_funding_limit_exceeded: O32 " + exc.reason) from None
+            elif cal_source is not None:
+                if (any(incremental_funding[bucket] > _CAL_CURRENT_HISTORY_FUNDING_USD[bucket]
+                        for bucket in _CAL_CURRENT_HISTORY_FUNDING_USD)
+                        or sum(incremental_funding.values(), Decimal("0")) > Decimal("7.5585")):
+                    raise ValueError("financial_funding_limit_exceeded: CAL incremental funding exceeds its exact source")
+                _rounded_total, exact_buckets, _support = _validate_cost_envelopes(
+                    cal_plan, cal_request)
+                remaining_after_cal = _funding_remaining_after_pair(updated, exact_buckets)
+                # This is the exact paid-plan snapshot returned by the typed
+                # validator above; shared headroom is recomputed against retained
+                # commitments while the source and ledger locks are both active.
+                check_shared_finances(state, cal_snapshot,
+                    remaining_usd=sum(remaining_after_cal.values(), Decimal("0")))
             elif (working_source is None and raw_sha in {"3926bbb351b73935a8a9f0a273b2b58146a25c7db552e229b10ff1f0935d7e21",
                               "278832a76f5dc2a688b5cbc889c88d4d01b4f256657e56aa841abe4b60200849"}
                     and any(value > 0 for value in incremental_funding.values())):
@@ -3016,6 +3139,17 @@ class BudgetLedger:
                         Decimal("0"))) for key in set(funding_before) | set(funding_after)}}
                 source_record["continuation_working_allocation"] = standing_record
                 history_record["continuation_working_allocation"] = standing_record
+            if cal_source is not None:
+                cal_record = {"source": cal_source.model_dump(),
+                    "intent": {"source_sha256": cal_source.sha256,
+                        "financial_authorization_sha256": cal_authority.sha256,
+                        "normalized_cost_sha256": inputs.payload_sha256},
+                    "baseline_ledger": cal_baseline,
+                    "incremental_funding_usd": {key: str(value)
+                        for key, value in incremental_funding.items()},
+                    "no_reserve_release_or_hold_reset": True}
+                source_record["cal_current_history_funding"] = cal_record
+                history_record["cal_current_history_funding"] = cal_record
             state["active_cost_source"] = source_record
             state["source_history"].append(history_record)
             self._write(state)
