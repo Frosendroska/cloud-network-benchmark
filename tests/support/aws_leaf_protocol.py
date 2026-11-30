@@ -175,8 +175,53 @@ class AwsLeafProtocol:
             self._expiry_starts[region] = {"execution_id": execution_id,
                 "document_name": argument("--document-name"),
                 "document_version": argument("--document-version"),
-                "parameters": parameters}
+                "parameters": parameters, "cancelled": False}
             return result
+        if request.action_id.startswith(("aws-expiry-read-terminal-",
+                "aws-expiry-confirm-cancel-")):
+            prefix = ("aws-expiry-read-terminal-" if request.action_id.startswith(
+                "aws-expiry-read-terminal-") else "aws-expiry-confirm-cancel-")
+            region = request.action_id.removeprefix(prefix)
+            started = self._expiry_starts.get(region)
+            argv = request.argv
+            if (started is None or len(argv) < 4
+                    or Path(argv[0]).name != "aws"
+                    or argv[1:3] != ["ssm", "get-automation-execution"]
+                    or "--automation-execution-id" not in argv):
+                raise ValueError("AWS terminal readback has no matching actual start request")
+            execution_id = argv[argv.index("--automation-execution-id") + 1]
+            if execution_id != started["execution_id"]:
+                raise ValueError("AWS terminal readback execution differs from its actual start")
+            cancelled = prefix == "aws-expiry-confirm-cancel-"
+            if cancelled and not started["cancelled"]:
+                raise ValueError("AWS cancellation readback has no matching actual cancel request")
+            timestamp = started["parameters"]["ExpiryTriggerUtc"][0]
+            output = {"AutomationExecutionId": started["execution_id"],
+                "DocumentName": started["document_name"],
+                "DocumentVersion": started["document_version"],
+                "AutomationExecutionStatus": "Cancelled" if cancelled else "InProgress",
+                "CurrentAction": "aws:sleep", "CurrentStepName": "waitUntilExpiry",
+                "Parameters": started["parameters"], "StepExecutionsTruncated": False,
+                "StepExecutions": [{"StepName": "waitUntilExpiry", "Action": "aws:sleep",
+                    "StepStatus": "Cancelled" if cancelled else "InProgress",
+                    "Inputs": {"Timestamp": timestamp}}]}
+            now = self.context.clock()
+            return CommandResult(action_id=request.action_id, outcome="succeeded",
+                started_at=now, finished_at=now, duration_seconds=0.0, exit_code=0,
+                stdout=json.dumps({"AutomationExecution": output}, sort_keys=True), stderr="")
+        if request.action_id.startswith("aws-expiry-cancel-"):
+            region = request.action_id.removeprefix("aws-expiry-cancel-")
+            started = self._expiry_starts.get(region)
+            argv = request.argv
+            if (started is None or len(argv) < 4 or Path(argv[0]).name != "aws"
+                    or argv[1:3] != ["ssm", "stop-automation-execution"]
+                    or "--automation-execution-id" not in argv
+                    or argv[argv.index("--automation-execution-id") + 1] != started["execution_id"]
+                    or "--type" not in argv or argv[argv.index("--type") + 1] != "Cancel"
+                    or "--region" not in argv or argv[argv.index("--region") + 1] != region):
+                raise ValueError("AWS cancel request differs from its actual start identity")
+            started["cancelled"] = True
+            return self._source_result(self._source.run(request))
         if (len(request.argv) >= 3 and Path(request.argv[0]).name == "aws"
                 and request.argv[1:3] == ["iam", "get-role"]):
             argv = request.argv
