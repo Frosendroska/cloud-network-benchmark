@@ -4066,23 +4066,7 @@ class BudgetLedger:
                         or state.get("revision") != replacement_baseline["revision"]
                         or raw_sha != replacement_baseline["sha256"]):
                     raise ValueError("ledger snapshot changed; refresh the CAL replacement decision")
-                prior_cal = {rid: row for rid, row in state.get("reservations", {}).items()
-                    if row.get("financial", {}).get("cal_approval") is not None
-                    or row.get("financial", {}).get("cal_replacement_decision") is not None}
                 predecessor_id = replacement_decision.predecessor_reservation_id
-                predecessor = prior_cal.get(predecessor_id)
-                if (len(prior_cal) != 1 or predecessor is None
-                        or predecessor.get("financial", {}).get("cal_replacement_decision") is not None
-                        or predecessor.get("financial_terminal_state") is not None
-                        or predecessor.get("financial_cancellation") is not None):
-                    raise ValueError("financial_amendment_invalid: replacement must name the sole prior CAL parent")
-                cleanup_index = _o3_predecessor_cleanup_event_index(
-                    state.get("events", {}), {predecessor_id: {"aws", "azure", "gcp"}})
-                try:
-                    _validate_o3_predecessor_terminal(state, predecessor_id,
-                        predecessor, cleanup_index)
-                except FinancialError as exc:
-                    raise ValueError("financial_outstanding_liability: prior CAL cleanup/absence is not terminal") from exc
             if working_source is not None:
                 working_source, working_card, working_pair_snapshot = _validated_continuation_working_allocation(
                     financial_plans, inputs, self.scope_id, self.utc_now())
@@ -4101,7 +4085,7 @@ class BudgetLedger:
                         and row.get("sha256") == inputs.payload_sha256]
                     if matching_intent:
                         return state
-                elif cal_context is None:
+                elif cal_context is None and cal_replacement_context is None:
                     return state
             if working_source is not None:
                 # A same-source, same-intent replay is recognized above using

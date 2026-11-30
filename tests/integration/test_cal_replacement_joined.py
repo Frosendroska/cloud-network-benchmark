@@ -1,0 +1,409 @@
+"""Protected-input producer for the deterministic CAL replacement path.
+
+The native variant consumes the actual instruction Source and closed-ledger
+snapshot by path. All generated draft, card, ledger, provider output, and
+archive material belongs below pytest's temporary directory.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+import yaml
+
+
+_INPUTS = (
+    "BASE_SETTINGS_PATH",
+    "SOURCE02_PATH",
+    "SOURCE02_SHA256",
+    "CLOSED_LEDGER_PATH",
+    "CLOSED_LEDGER_REVISION",
+    "CLOSED_LEDGER_SHA256",
+)
+
+
+def _required_inputs() -> dict[str, str]:
+    values = {key: os.environ.get(key, "") for key in _INPUTS}
+    if any(not value for value in values.values()):
+        pytest.skip("protected CAL replacement inputs are not configured")
+    return values
+
+
+def _sha(path: Path) -> str:
+    if path.is_symlink() or not path.is_file():
+        raise AssertionError("protected input must be an existing regular file")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _source_ref(path: Path, expected_sha256: str) -> dict[str, str]:
+    from cloud_network_benchmark.calibration_plan_authority import (
+        SOURCE_SHA256, validate_instruction_source,
+    )
+
+    if expected_sha256 != SOURCE_SHA256 or _sha(path) != expected_sha256:
+        raise AssertionError("Source 02 does not match the immutable instruction pin")
+    ref = {"path": str(path.resolve(strict=True)), "sha256": expected_sha256}
+    validate_instruction_source(ref)
+    return ref
+
+
+@pytest.mark.parametrize("tampered_plan", [False, True], ids=["healthy-plan", "altered-plan"])
+def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkeypatch,
+        tampered_plan):
+    """Generate a TEMP fixed-batch DRAFT and typed replacement card.
+
+    The actual lifecycle router is installed in the remainder of this test;
+    this producer deliberately derives its card binding from the generated
+    CAL parent/children and the production financial binding API.
+    """
+    from cloud_network_benchmark.campaign import CampaignDriver
+    from cloud_network_benchmark.campaign_draft import create_draft_bundle, load_and_verify_draft
+    from cloud_network_benchmark.calibration_plan_authority import SOURCE_SHA256
+    from cloud_network_benchmark.config import resolve_campaign
+    from cloud_network_benchmark.financial_controls import (
+        CheckedSource, FinancialAuthorization, Source, financial_binding,
+    )
+    from cloud_network_benchmark.lifecycle_runtime import (
+        build_admission_request, load_initialized_campaign, load_runtime_config,
+    )
+    from cloud_network_benchmark.admission import load_cost_inputs
+    from tests.integration import test_f09_multi_provider_factory as lifecycle_fixture
+    from decimal import Decimal, localcontext
+
+    inputs = _required_inputs()
+    base_settings_path = Path(inputs[_INPUTS[0]]).resolve(strict=True)
+    source_ref = _source_ref(Path(inputs[_INPUTS[1]]).resolve(strict=True),
+        inputs[_INPUTS[2]])
+    closed_path = Path(inputs[_INPUTS[3]]).resolve(strict=True)
+    closed_bytes = closed_path.read_bytes()
+    closed_sha = hashlib.sha256(closed_bytes).hexdigest()
+    if closed_sha != inputs[_INPUTS[5]]:
+        raise AssertionError("closed-ledger snapshot differs from supplied digest")
+    closed = json.loads(closed_bytes)
+    closed_revision = int(inputs[_INPUTS[4]])
+    if closed.get("revision") != closed_revision:
+        raise AssertionError("closed-ledger snapshot differs from supplied revision")
+
+    settings = copy.deepcopy(yaml.safe_load(base_settings_path.read_text(encoding="utf-8")))
+    if not isinstance(settings, dict):
+        raise AssertionError("base settings must be a mapping")
+    temp_root = tmp_path.resolve()
+    state_root = temp_root / "private"
+    results_root = temp_root / "results"
+    ledger_path = state_root / "replacement-ledger.json"
+    state_root.mkdir(mode=0o700)
+    results_root.mkdir(mode=0o700)
+    from tests.support.reduced_archive_protocol import synthetic_archive_sink_settings
+    settings["archive_sink"] = synthetic_archive_sink_settings(temp_root / "archive-inputs")
+    settings["archive_sink"]["restore_path"] = str(temp_root / "archive-restore")
+    Path(settings["archive_sink"]["restore_path"]).mkdir(mode=0o700)
+    settings["state_root"] = str(state_root)
+    settings["results_root"] = str(results_root)
+    settings.setdefault("ledger", {})["path"] = str(ledger_path)
+    settings["calibration_plan_authority_source"] = source_ref
+    settings.setdefault("stage_inputs", {}).setdefault("calibration", {})[
+        "start_policy"] = "independent_ready"
+    batch_id = f"CAL-REPLACEMENT-TEMP-{os.urandom(8).hex()}"
+    settings.setdefault("pricing", {}).setdefault("cal_s1_scope", {}).update(
+        batch_id=batch_id, scope_id=settings["ledger"]["scope_id"])
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    monkeypatch.setattr(lifecycle_fixture, "NOW", now)
+    lifecycle_clock = lifecycle_fixture.Clock()
+    lifecycle_fixture._bridge_gcp_monotonic(monkeypatch, lifecycle_clock)
+    start = now + timedelta(minutes=3)
+    window = {"not_before_utc": start.isoformat(),
+        "not_after_utc": (start + timedelta(hours=5)).isoformat()}
+    cal_inputs = settings["stage_inputs"]["calibration"]
+    cal_inputs.update(workflow_profile="all_cloud_calibration_v1",
+        execution_window_utc=window, dispatch_window_utc=dict(window),
+        start_policy="independent_ready")
+    settings["approvals"].setdefault("calibration_authorized", {}).setdefault(
+        "fields", {}).update(execution_window_utc=window,
+        dispatch_window_utc=dict(window))
+    settings["pricing"]["workflow_profiles"] = ["all_cloud_calibration_v1"]
+    settings["approvals"].pop("paid_authorization", None)
+    settings["ledger"]["scope_id"] = closed["scope_id"]
+
+    # Only read-only identity checks are intercepted; the public draft builder,
+    # stage preparer, saved-plan authority, and lifecycle entrypoint stay real.
+    import cloud_network_benchmark.campaign_inputs as campaign_inputs
+    monkeypatch.setattr(campaign_inputs, "check_provider_identities", lambda _providers: [])
+    from cloud_network_benchmark.validation_profiles import CALIBRATION_PROFILE
+    from decimal import Decimal
+    retained_consumed: dict[str, Decimal] = {}
+    for row in closed.get("reservations", {}).values():
+        for bucket, amount in row.get("funding_moves", {}).items():
+            released = Decimal(row.get("released_by_bucket", {}).get(bucket, "0"))
+            retained_consumed[bucket] = retained_consumed.get(bucket, Decimal("0")) + max(
+                Decimal(amount) - released, Decimal("0"))
+    funding_buckets = ("primary", "replacements", "tax", "uncertainty")
+    funding_base = {bucket: Decimal(closed.get("funding_remaining", {}).get(bucket, "0"))
+        + retained_consumed.get(bucket, Decimal("0")) for bucket in funding_buckets}
+    candidate_payload = campaign_inputs._cost_payload(settings, repository_root,
+        stage="calibration", draft=True)
+    candidate_additions = dict.fromkeys(funding_buckets, Decimal("0"))
+    for provider_row in candidate_payload["provider_run_envelope_templates"][
+            "exp-001-calibration"].values():
+        for component in provider_row["components"].values():
+            bucket = component["funding_bucket"]
+            if bucket not in candidate_additions:
+                raise AssertionError("generated CAL envelope uses an unconfigured funding bucket")
+            candidate_additions[bucket] += Decimal(component["amount_usd"])
+    if candidate_additions["tax"] != 0 or candidate_additions["replacements"] != 0:
+        raise AssertionError("replacement CAL adds no tax or replacement funding")
+    with localcontext() as decimal_context:
+        decimal_context.prec = 80
+        settings["pricing"]["funding"].update({bucket: str(funding_base[bucket]
+            + candidate_additions[bucket]) for bucket in funding_buckets})
+    settings_path = temp_root / "operator-settings.yaml"
+    settings_path.write_text(yaml.safe_dump(settings, sort_keys=False), encoding="utf-8")
+    draft_path = temp_root / "replacement-draft.json"
+    stage = campaign_inputs.prepare_stage({"stage": "calibration"}, settings,
+        repository_root, state_root, results_root, lifecycle_clock, draft=True)
+    cal_plan_path = repository_root / "plans/calibration.yaml"
+    bundle = create_draft_bundle(plan={"plans": [{"path": str(cal_plan_path),
+        "stage": "calibration"}], "batch_id": batch_id}, stages=[stage],
+        output_path=draft_path,
+        missing_prerequisites={stage["stage_id"]: stage.get("pending_prerequisites", [])},
+        preparer=campaign_inputs.prepare_stage)
+    draft = load_and_verify_draft(draft_path)
+    if bundle.get("draft_sha256") != draft.get("draft_sha256"):
+        raise AssertionError("public draft builder returned a different frozen draft")
+    cal_stages = [row for row in draft["stages"] if row.get("stage") == "calibration"]
+    if len(cal_stages) != 1:
+        raise AssertionError("generated fixed batch must contain one CAL stage")
+    cal_stage = cal_stages[0]
+    driver = CampaignDriver(clock=lifecycle_clock, sleep=lifecycle_clock.sleep)
+    if (len(cal_stage.get("entries", [])) != 1
+            or cal_stage["entries"][0].get("entry_id") != "CAL-S1"):
+        raise AssertionError("generated replacement stage is not exact CAL-S1")
+    entry = cal_stage["entries"][0]
+    runtime = load_runtime_config(Path(entry["runtime_config_path"]),
+        selected_providers={"aws", "azure", "gcp"}, allow_missing_approval_evidence=True)
+    if (runtime.get("calibration_plan_authority_source") != source_ref
+            or runtime.get("measurement_start_barrier", {}).get("start_policy") != "independent_ready"
+            or runtime.get("calibration_manual_review_fallback") is not False):
+        raise AssertionError("generated CAL runtime is missing deterministic Source 02 policy")
+    parent, children = load_initialized_campaign(Path(entry["parent_manifest_path"]),
+        repository_root=repository_root, config_path=Path(entry["config_path"]))
+    campaign, _ = resolve_campaign(Path(entry["config_path"]), repository_root)
+    costs = load_cost_inputs(Path(entry["cost_inputs_path"]))
+    request, plan = build_admission_request(campaign=campaign, parent=parent,
+        children=children, costs=costs, runtime=runtime,
+        controller_session_id=cal_stage["controller_session_id"])
+    binding = financial_binding(plan, request)
+    if (binding.get("mode") != "calibration"
+            or binding.get("config_id") != "exp-001-calibration"
+            or len(binding.get("run_ids", {})) != 3):
+        raise AssertionError("production financial binding did not describe the generated CAL child set")
+
+    reservations = closed.get("reservations", {})
+    predecessor_candidates = [
+        reservation_id for reservation_id, row in reservations.items()
+        if isinstance(row, dict)
+        and row.get("financial_terminal_state") != "cancelled_unused"
+        and row.get("financial_cancellation") is None
+        and row.get("financial", {}).get("cal_approval") is not None
+        and row.get("financial", {}).get("cal_replacement_decision") is None
+        and row.get("financial", {}).get("binding", {}).get("mode") == "calibration"
+    ]
+    if len(predecessor_candidates) != 1:
+        raise AssertionError("closed snapshot must resolve exactly one non-cancelled paid CAL predecessor")
+    predecessor_row = reservations[predecessor_candidates[0]]
+
+    # The supplied typed card is retained as a model-shaped TEMP fixture; its
+    # entry and replacement decision bind the generated CAL identities.
+    predecessor_authority = Source.model_validate(
+        predecessor_row["financial"].get("authority", {}))
+    template = FinancialAuthorization.model_validate(predecessor_authority.json())
+    card_data = template.model_dump(mode="json")
+    card_data.update(batch_id=batch_id, stage_id=cal_stage["stage_id"],
+        ledger_scope_id=cal_stage["scope_id"], approved_run_count=3,
+        entries=[binding], cal_approval=None)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    card_data.update(evidence_id=f"SYNTHETIC-CAL-REPLACEMENT-{os.urandom(4).hex()}",
+        approved_by="SYNTHETIC-OFFLINE-TEST", approved_at=now.isoformat(),
+        valid_from=(now - timedelta(minutes=1)).isoformat(),
+        valid_until=min(datetime.fromisoformat(template.valid_until.isoformat()),
+            now + timedelta(hours=12)).isoformat())
+    card_data["price"]["path"] = costs.source_path
+    card_data["price"]["sha256"] = costs.payload_sha256
+    external_path = os.environ.get("EXTERNAL_LIABILITIES_PATH", "")
+    external_sha = os.environ.get("EXTERNAL_LIABILITIES_SHA256", "")
+    if bool(external_path) != bool(external_sha):
+        raise AssertionError("external-liability Source path and SHA must be supplied together")
+    if external_path:
+        external_file = Path(external_path).resolve(strict=True)
+        external_bytes = external_file.read_bytes()
+        if hashlib.sha256(external_bytes).hexdigest() != external_sha:
+            raise AssertionError("external-liability Source differs from its supplied digest")
+        card_data["external_liabilities"] = CheckedSource.model_validate(
+            json.loads(external_bytes)).model_dump(mode="json")
+    card_data["cal_replacement_decision"] = {
+        "schema_version": 1,
+        "kind": "cal-replacement-financial-decision-v1",
+        "source": source_ref,
+        "predecessor_reservation_id": predecessor_candidates[0],
+        "closed_ledger_revision": closed_revision,
+        "closed_ledger_sha256": closed_sha,
+        "batch_id": batch_id,
+        "stage_id": cal_stage["stage_id"],
+        "run_ids": binding["run_ids"],
+        "normalized_cost_sha256": costs.payload_sha256,
+    }
+    card_path = temp_root / "synthetic-replacement-card.json"
+    card_path.write_text(json.dumps(card_data, sort_keys=True) + "\n", encoding="utf-8")
+    card_path.chmod(0o600)
+    card = FinancialAuthorization.model_validate_json(card_path.read_bytes())
+    approval = settings.setdefault("approvals", {}).setdefault("paid_authorization", {})
+    approval.update(confirmed=True, source=str(card_path),
+        sha256=hashlib.sha256(card_path.read_bytes()).hexdigest())
+    settings["approvals"]["paid_authorization"] = approval
+    settings_path.write_text(yaml.safe_dump(settings, sort_keys=False), encoding="utf-8")
+
+    # Install the exact protected closed snapshot only in the disposable
+    # ledger. The snapshot itself remains unchanged throughout the run.
+    from tests.integration.test_reduced_operator_chain import (
+        _ActualCliPopenBoundary, _install_cli_output_routers,
+        _install_exact_temp_ledger_snapshot,
+    )
+    from tests.support.reduced_command_router import ReducedCommandRouter
+    from tests.support.reduced_plan_protocol import ReducedPlanProtocol
+    from tests.unit.test_gcs_archive import FakeGCS
+    from cloud_network_benchmark import (
+        gcs_archive, lifecycle_adapters, lifecycle_cli, terraform_plan,
+    )
+    import subprocess
+
+    if runtime.get("archive_sink") != settings["archive_sink"]:
+        raise AssertionError("frozen CAL runtime does not bind the pre-DRAFT synthetic archive sink")
+    temp_ledger = _install_exact_temp_ledger_snapshot(closed_path, ledger_path,
+        scope_id=cal_stage["scope_id"])
+    if ledger_path.read_bytes() != closed_bytes:
+        raise AssertionError("disposable ledger snapshot differs from the protected source")
+
+    router = ReducedCommandRouter(remote_root=temp_root / "native-guest-fixtures",
+        repository_root=repository_root, clock=lifecycle_clock)
+    router.install_hook_observers(monkeypatch, lifecycle_adapters)
+    plan_protocol = ReducedPlanProtocol(repository_root)
+    if tampered_plan:
+        original_document = plan_protocol._document
+
+        def document_with_unsafe_resource(provider, root, variables):
+            document = original_document(provider, root, variables)
+            if provider == "gcp":
+                if not document.get("resource_changes"):
+                    raise AssertionError("GCP plan fixture has no source-shaped resource change")
+                extra = copy.deepcopy(document["resource_changes"][0])
+                extra["address"] = "google_compute_instance.cnb_unsafe_extra"
+                document["resource_changes"].append(extra)
+            return document
+
+        monkeypatch.setattr(plan_protocol, "_document", document_with_unsafe_resource)
+    router.install_plan_protocol(plan_protocol)
+    router.install_command_boundary(monkeypatch)
+    class TrackingFakeGCS(FakeGCS):
+        def __init__(self):
+            super().__init__()
+            self.downloaded = []
+
+        def download(self, key, destination, **kwargs):
+            self.downloaded.append(key)
+            return super().download(key, destination, **kwargs)
+
+    fake_gcs = TrackingFakeGCS()
+    monkeypatch.setattr(gcs_archive, "google_cloud_storage_backend",
+        lambda _source_settings: fake_gcs)
+    stdout_router, stderr_router = _install_cli_output_routers(monkeypatch)
+    cli_boundary = _ActualCliPopenBoundary(stdout_router, stderr_router,
+        run_clock=lifecycle_clock, original_popen=subprocess.Popen,
+        guest_execution_root=temp_root / "native-guest-fixtures")
+    monkeypatch.setattr(subprocess, "Popen", cli_boundary)
+    original_runtime_loader = lifecycle_cli.load_runtime_config
+
+    def runtime_loader(*args, **kwargs):
+        loaded = original_runtime_loader(*args, **kwargs)
+        loaded["sleep"] = lifecycle_clock.sleep
+        return loaded
+
+    monkeypatch.setattr(lifecycle_cli, "load_runtime_config", runtime_loader)
+    def forbidden_review(*_args, **_kwargs):
+        raise AssertionError("CAL replacement called manual plan review")
+    monkeypatch.setattr(terraform_plan, "await_review", forbidden_review)
+
+    activation = CampaignDriver(clock=lifecycle_clock, sleep=lifecycle_clock.sleep)
+    activation_error = None
+    try:
+        result = activation.activate_frozen_draft(draft_path,
+            stage_id=cal_stage["stage_id"], settings_path=settings_path,
+            execute=True, root=repository_root)
+    except BaseException as exc:
+        activation_error = exc
+    cli_boundary.join_all(timeout=180.0)
+    if tampered_plan:
+        if activation_error is None and not any(
+                process.returncode not in (None, 0) for process in cli_boundary.processes):
+            raise AssertionError("altered Terraform plan was not rejected")
+        gcp_apply = [request for request in router.requests
+            if request.action_id.startswith("gcp-") and "apply" in request.argv]
+        if gcp_apply:
+            raise AssertionError("altered GCP saved plan reached provider apply")
+        assert _sha(closed_path) == closed_sha and closed_path.read_bytes() == closed_bytes
+        return
+    if activation_error is not None:
+        raise activation_error
+    assert result.get("status") == "dispatched"
+    assert router.requests, "activated CAL did not reach the provider-free command router"
+    assert all(process.returncode is not None for process in cli_boundary.processes)
+    assert not list(state_root.rglob("review-request.json")), "manual review request was written"
+    decisions = list(state_root.rglob("machine-plan-decisions/*/*.json"))
+    assert len(decisions) == 6, f"expected six automatic CAL plan receipts, got {len(decisions)}"
+    receipts = [json.loads(path.read_bytes()) for path in decisions]
+    assert all(row.get("decision", {}).get("decision") == "approved" for row in receipts)
+    assert fake_gcs.objects, "CAL lifecycle did not save native provider archives to the fake GCS backend"
+    assert fake_gcs.downloaded, "archive replay did not read back saved fake GCS objects"
+    assert ledger_path.is_file()
+    journal = json.loads(Path(result["journal"]).read_bytes())
+    entries = journal.get("entries", {})
+    if set(entries) != {"CAL-S1"}:
+        raise AssertionError("public activation journal does not contain the generated CAL-S1 entry")
+    journal_entry = entries["CAL-S1"]
+    if (journal_entry.get("state") != "archive_pending_validation"
+            or journal_entry.get("result", {}).get("cleanup_open") is not False):
+        raise AssertionError("actual CAL lifecycle did not close provider cleanup before archive validation")
+    from cloud_network_benchmark.campaign import _last_json_object
+    from tests.support.reduced_archive_protocol import replay_and_reconcile_actual_capsule
+    lifecycle_report = _last_json_object(Path(journal_entry["result"]["log"]))
+    capsule = lifecycle_report.get("replay_capsule")
+    if (lifecycle_report.get("status") != "archive_pending_validation"
+            or not isinstance(capsule, dict)
+            or capsule.get("status") != "archive_pending_replay"
+            or set(capsule.get("providers", [])) != {"aws", "azure", "gcp"}):
+        raise AssertionError("CAL lifecycle did not persist the actual three-provider replay capsule")
+    archive = settings["archive_sink"]
+    entry_staging = Path(archive["staging_directory"]) / "CAL-S1"
+    entry_restore = Path(archive["restore_path"]) / "CAL-S1"
+    entry_staging.mkdir(mode=0o700, parents=True, exist_ok=False)
+    entry_restore.mkdir(mode=0o700, parents=True, exist_ok=False)
+    replay_and_reconcile_actual_capsule(capsule_path=Path(capsule["path"]),
+        expected_capsule_sha256=capsule["sha256"], backend=fake_gcs,
+        bucket=archive["bucket"], archive_staging_root=entry_staging,
+        materialization_root=entry_restore, repository_root=repository_root,
+        maximum_part_bytes=archive["maximum_staging_bytes"],
+        evaluated_at=lifecycle_clock.utc_now(), campaign_driver=activation,
+        state_root=state_root, stage_id=cal_stage["stage_id"], entry_id="CAL-S1")
+    final_journal = json.loads(Path(result["journal"]).read_bytes())
+    if (final_journal["entries"]["CAL-S1"].get("state") != "complete"
+            or final_journal["entries"]["CAL-S1"].get("result", {}).get(
+                "archive_validation") != "valid"):
+        raise AssertionError("native GCS readback/restore/replay did not validate and close the CAL entry")
+    assert _sha(closed_path) == closed_sha and closed_path.read_bytes() == closed_bytes
+    assert card.cal_replacement_decision is not None
+    assert card.cal_replacement_decision.source.sha256 == SOURCE_SHA256
+    assert _sha(closed_path) == closed_sha
+    assert closed_path.read_bytes() == closed_bytes

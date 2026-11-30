@@ -222,6 +222,11 @@ def test_cal_replacement_financial_decision_binds_source_closed_baseline_and_new
     book, inputs, review, _bundle, plan_request, now, _before, card_path, _old_approval = _setup(
         tmp_path, repository_root, monkeypatch, request)
     plan, reservation_request = plan_request
+    # Apply the prior CAL current-history funding through its public route. The
+    # replacement call below then sees the exact same cost hash already active,
+    # but no replacement marker in source_history.
+    book.reconcile_cost_source(inputs, review, cal_financial_amendment=_bundle,
+        financial_plans=[plan_request])
     binding = financial_binding(plan, reservation_request)
     human_source = {
         "authority": "direct-human-user-message",
@@ -266,7 +271,8 @@ def test_cal_replacement_financial_decision_binds_source_closed_baseline_and_new
     card = json.loads(card_path.read_text())
     card["entries"] = [binding]
     card["cal_approval"] = None
-    baseline = {"revision": 1148, "sha256": "a" * 64}
+    baseline = {"revision": book.inspect()["revision"],
+        "sha256": hashlib.sha256(book.path.read_bytes()).hexdigest()}
     decision = {"schema_version": 1, "kind": "cal-replacement-financial-decision-v1",
         "source": source_ref, "predecessor_reservation_id": "SYNTHETIC-CAL09-RID",
         "closed_ledger_revision": baseline["revision"],
@@ -290,6 +296,17 @@ def test_cal_replacement_financial_decision_binds_source_closed_baseline_and_new
     assert validated[1] == baseline
     assert validated[2].run_ids == binding["run_ids"]
     assert validated[3].sha256 == card_sha
+
+    # Same cost hash alone is not proof that a replacement funding record was
+    # applied. Without the retained paid CAL predecessor this public call must
+    # proceed into predecessor validation and fail closed instead of returning
+    # early as an already reconciled source.
+    same_source_before = book.path.read_bytes()
+    with pytest.raises(ValueError, match="financial_amendment_batch_consumed"):
+        book.reconcile_cost_source(inputs, review,
+            cal_replacement_financial_decision=replacement_bundle,
+            financial_plans=[(plan, reservation_request)])
+    assert book.path.read_bytes() == same_source_before
 
     # A replacement follows the real shape of the retained two-step unused
     # restoration chain. The predecessor terminal check is isolated here; its

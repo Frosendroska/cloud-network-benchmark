@@ -10,7 +10,7 @@ import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 
 def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -174,7 +174,8 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
     optional_runtime_keys = {key for key in ("archive_sink", "post_measurement_barrier",
         "measurement_start_barrier", "observer", "workflow_profile", "dispatch_window_utc",
         "provider_registration_timeout_seconds", "plan_review_admission_path", "azure_auxiliary_cleanup",
-        "calibration_plan_authority_source", "calibration_manual_review_fallback") if isinstance(raw, dict) and key in raw}
+        "calibration_plan_authority_source", "calibration_manual_review_fallback")
+        if isinstance(raw, dict) and key in raw}
     root = _keys(raw, root_keys | optional_runtime_keys, "runtime config")
     if type(root["schema_version"]) is not int or root["schema_version"] != 1:
         raise ValueError("runtime configuration schema_version must be integer 1")
@@ -1069,10 +1070,51 @@ def build_runtime(*, campaign: Any, parent: Any, children: dict[str, Any],
     if pending_plan.execution_scope == "paid_request" and not callable(getattr(runner, "run_bounded_copy", None)):
         from .financial_controls import FinancialError
         raise FinancialError("financial_transfer_transport_unavailable")
+    replacement_bundle = None
+    replacement_card_source = pending_plan.prerequisites.get("paid_authorization", {})
+    if (runtime.get("workflow_profile") == "all_cloud_calibration_v1"
+            and isinstance(replacement_card_source, Mapping)):
+        from .financial_controls import FinancialAuthorization, Source
+        card_source = Source(path=replacement_card_source.get("source_path"),
+            sha256=replacement_card_source.get("source_sha256"))
+        card = FinancialAuthorization.model_validate(card_source.json())
+        decision = card.cal_replacement_decision
+        if decision is not None:
+            runtime_authority = Source.model_validate(
+                runtime.get("calibration_plan_authority_source", {}))
+            if (runtime_authority != decision.source
+                    or runtime.get("calibration_manual_review_fallback") is not False
+                    or runtime.get("measurement_start_barrier", {}).get("start_policy") != "independent_ready"
+                    or decision.stage_id != runtime.get("observer", {}).get("stage_id")
+                    or decision.run_ids != {provider: child.run_id
+                        for provider, child in children.items()}
+                    or decision.normalized_cost_sha256 != costs.payload_sha256
+                    or card.price.path != costs.source_path
+                    or card.price.sha256 != costs.payload_sha256):
+                raise ValueError("CAL replacement card differs from the exact runtime stage, children, cost, or Source 02")
+            replacement_bundle = {"source": decision.source.model_dump(mode="json"),
+                "expected_closed_ledger": {"revision": decision.closed_ledger_revision,
+                    "sha256": decision.closed_ledger_sha256},
+                "prior_reservation_id": decision.predecessor_reservation_id,
+                "financial_authorization_sha256": card_source.sha256,
+                "normalized_cost_sha256": costs.payload_sha256}
     if not ledger.path.exists():
+        if replacement_bundle is not None:
+            raise ValueError("CAL replacement requires the existing closed ledger and cannot initialize a new ledger")
         if runtime["ledger"]["initialize_if_missing"] is not True:
             raise ValueError("ledger is missing and runtime configuration forbids initialization")
         ledger.initialize(costs)
+    if replacement_bundle is not None:
+        # The typed card and current dated quote are already bound by the
+        # canonical paid-plan snapshot above. Derive only the ledger API's
+        # minimal review envelope from those same validated cost bytes.
+        review = {"evidence_id": f"cal-replacement-cost-{replacement_bundle['normalized_cost_sha256']}",
+            "source_path": costs.source_path, "source_sha256": costs.payload_sha256,
+            "reviewed_payload_sha256": costs.payload_sha256,
+            "scope_id": ledger.scope_id, "status": "reviewed"}
+        ledger.reconcile_cost_source(costs, review,
+            cal_replacement_financial_decision=replacement_bundle,
+            financial_plans=[(pending_plan, pending_request)])
     request, plan = build_admission_request(campaign=campaign, parent=parent, children=children,
         costs=costs, runtime=runtime, ledger_state=ledger.inspect(),
         controller_session_id=controller_session_id)

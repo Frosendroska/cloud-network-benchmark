@@ -689,10 +689,23 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
                     or stamp(card.approved_at) > current
                     or not stamp(card.valid_from) <= current < stamp(card.valid_until)):
                 raise ValueError("CAL-S1 card identity, source chain or approval window differs from its proposal")
-            _validate_cal_approval(card, card.entries[0], now=current, end=current)
+            replacement = card.cal_replacement_decision
+            if replacement is not None:
+                cal_entries = [row for row in card.entries
+                    if row.get("mode") == "calibration"
+                    and row.get("config_id") == "exp-001-calibration"]
+                if len(cal_entries) != 1:
+                    raise ValueError("CAL replacement card must identify exactly one fixed-batch CAL-S1 entry")
+                cal_binding = cal_entries[0]
+            else:
+                cal_binding = card.entries[0]
+            _validate_cal_approval(card, cal_binding, now=current, end=current)
         except (TypeError, ValueError, IndexError) as exc:
             raise ValueError(f"CAL-S1 paid_authorization is missing, changed, stale or out of scope: {exc}") from exc
-        paid = {"authority": source.model_dump(), "cal_approval": card.cal_approval.model_dump(),
+        paid = {"authority": source.model_dump(),
+            **({"cal_replacement_decision": card.cal_replacement_decision.model_dump(mode="json")}
+               if card.cal_replacement_decision is not None
+               else {"cal_approval": card.cal_approval.model_dump()}),
             "cal_ceiling_amendment": cal_ceiling.model_dump(),
             "cal_prior_budget_amendment": cal_prior.model_dump(),
             "continuation_total_ceiling_amendment": cal_total_ceiling.model_dump(),

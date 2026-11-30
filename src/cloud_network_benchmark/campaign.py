@@ -404,7 +404,16 @@ class CampaignDriver:
         validate_fixed_batch_scope(stages)
         if len({stage["stage_id"] for stage in stages}) != 2:
             raise ValueError("production preparer must allocate distinct stable stage IDs")
-        return create_draft_bundle(plan={"plans": plans, "batch_id": "fixed-pre-day-v1"},
+        batch_id = "fixed-pre-day-v1"
+        if settings.get("calibration_plan_authority_source") is not None:
+            from .calibration_plan_authority import validate_instruction_source
+            validate_instruction_source(settings["calibration_plan_authority_source"])
+            replacement_batch = settings.get("pricing", {}).get("cal_s1_scope", {}).get("batch_id")
+            if (not isinstance(replacement_batch, str) or not replacement_batch.strip()
+                    or replacement_batch == "fixed-pre-day-v1"):
+                raise ValueError("source-bound CAL replacement draft requires its fresh exact pricing.cal_s1_scope.batch_id")
+            batch_id = replacement_batch
+        return create_draft_bundle(plan={"plans": plans, "batch_id": batch_id},
             stages=stages, output_path=output_path, missing_prerequisites=missing,
             preparer=self.prepare)
 
@@ -617,7 +626,20 @@ class CampaignDriver:
         card = FinancialAuthorization.model_validate_json(authority_bytes)
         expected_by_campaign: dict[str, dict[str, str]] = {}
         expected_run_ids: set[str] = set()
-        for frozen_stage in draft["stages"]:
+        replacement = card.cal_replacement_decision
+        if replacement is not None:
+            measurement_barrier = stage.get("measurement_start_barrier")
+            if not isinstance(measurement_barrier, dict):
+                measurement_barrier = {}
+            if (stage.get("stage") != "calibration"
+                    or stage.get("stage_id") != card.stage_id
+                    or stage.get("calibration_plan_authority_source") is None
+                    or measurement_barrier.get("start_policy") != "independent_ready"):
+                raise ValueError("CAL replacement financial authority is limited to its source-bound CAL-S1 stage")
+            frozen_stages = [stage]
+        else:
+            frozen_stages = draft["stages"]
+        for frozen_stage in frozen_stages:
             for entry in frozen_stage["entries"]:
                 parent = json.loads(Path(entry["parent_manifest_path"]).read_text(encoding="utf-8"))
                 campaign_id = parent.get("campaign_id")
@@ -637,6 +659,13 @@ class CampaignDriver:
                 or card.ledger_scope_id != stage.get("scope_id")
                 or card.batch_id != draft.get("plan", {}).get("batch_id")):
             raise ValueError("FinancialAuthorization entries do not cover the exact frozen fixed batch")
+        if replacement is not None:
+            cal_entry = next(iter(card.entries))
+            if (card.approved_run_count != 3 or len(expected_by_campaign) != 1
+                    or replacement.batch_id != card.batch_id
+                    or replacement.stage_id != card.stage_id
+                    or replacement.run_ids != cal_entry.get("run_ids")):
+                raise ValueError("CAL replacement card does not bind exactly its one three-child CAL-S1 stage")
         return authority_path, authority_sha256
 
     def _validate_activated_stage_finances(self, stage: dict[str, Any], draft: dict[str, Any],
