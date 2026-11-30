@@ -49,6 +49,14 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
+def _differing_metric_fields(saved: dict[str, Any], current: dict[str, Any]) -> list[str]:
+    """Compare metric projections in their persisted JSON representation."""
+    saved_json = _jsonable(saved or {})
+    current_json = _jsonable(current or {})
+    return sorted(key for key in set(saved_json) | set(current_json)
+        if saved_json.get(key) != current_json.get(key))
+
+
 def _json_file(path: Path) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -1024,8 +1032,7 @@ def analyze_selection(selection_path: Path, *, analysis_git: GitSnapshot) -> Ana
         current = validate_bundle(value, evaluated_at=recorded.evaluated_at)
         recorded_metrics = recorded.metrics.value or {}
         current_metrics = current.metrics.value or {}
-        differing_metric_fields = sorted(key for key in set(recorded_metrics) | set(current_metrics)
-            if recorded_metrics.get(key) != current_metrics.get(key))
+        differing_metric_fields = _differing_metric_fields(recorded_metrics, current_metrics)
         saved_metric_checks[value.identity.run_id] = {"consistent": not differing_metric_fields,
             "differing_fields": differing_metric_fields,
             "unavailable_reason": None if not differing_metric_fields else

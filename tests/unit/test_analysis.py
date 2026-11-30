@@ -5,9 +5,19 @@ from pathlib import Path
 
 import pytest
 
-from cloud_network_benchmark.analysis import _bin_width, _deployment_summary, _sample_bins
+from cloud_network_benchmark.analysis import (
+    _bin_width, _deployment_summary, _differing_metric_fields, _jsonable, _sample_bins,
+)
 from cloud_network_benchmark.contracts.common import Evidence
 from cloud_network_benchmark.native import ReceiverInterval, SourceRef, receiver_statistics, rtt_statistics
+
+
+def test_metric_replay_comparison_normalizes_evidence_and_still_rejects_numeric_drift():
+    current = {"units": [{"rtt": {"median_us": Evidence[float](value=1.25)}}]}
+    saved = json.loads(json.dumps(_jsonable(current)))
+    assert _differing_metric_fields(saved, current) == []
+    saved["units"][0]["rtt"]["median_us"]["value"] = 1.26
+    assert _differing_metric_fields(saved, current) == ["units"]
 
 
 def test_receiver_rate_uses_sum_of_bytes_over_sum_of_elapsed_seconds():
