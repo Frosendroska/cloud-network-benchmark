@@ -50,6 +50,16 @@ def _latest_common_measurement_start(cap_expires_at: datetime, allowance: Any, p
     return (cap_expires_at.astimezone(timezone.utc) - timedelta(seconds=required))
 
 
+def _measurement_failure_outcome(exc: BaseException) -> Any:
+    """Retain bounded-path adapter actions with the failed handoff outcome."""
+    from .orchestration import ProviderStageOutcome
+    evidence = {"failure": f"{type(exc).__name__}: remote measurement handoff failed ({exc})"}
+    actions = getattr(exc, "remote_actions", ())
+    if actions:
+        evidence["actions"] = actions
+    return ProviderStageOutcome("measure", False, evidence)
+
+
 def _prepared_barrier_entry_id(observation: Any, runtime: Mapping[str, Any]) -> str:
     """Resolve the exact prepared entry identity for a frozen barrier participant."""
     schedule_entry = getattr(observation, "schedule_entry", None)
@@ -311,8 +321,19 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                 deadline=item.deadline, source_root=repository_root,
                 source_revision=item.source_revision,
                 remote_root=runtime["access"]["guest_remote_root"], clock=clock.monotonic)
+            if (not item.prepared.succeeded and ready_triggered_start and
+                measurement_start_barrier is not None):
+                try:
+                    measurement_start_barrier.abort("participant_preparation_failed", nonblocking=True)
+                except Exception:
+                    pass
             return item.prepared
         except Exception as exc:
+            if ready_triggered_start and measurement_start_barrier is not None:
+                try:
+                    measurement_start_barrier.abort("participant_preparation_failed", nonblocking=True)
+                except Exception:
+                    pass
             return ProviderStageOutcome("prepare", False,
                 {"failure": "remote preparation failed", "failure_type": type(exc).__name__,
                  "failure_message": str(exc)[:240]})
@@ -572,8 +593,7 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
             return ProviderStageOutcome("measure", item.guest.outcome is not None
                 and item.guest.outcome.outcome == "succeeded", item.guest)
         except Exception as exc:
-            return ProviderStageOutcome("measure", False,
-                {"failure": f"{type(exc).__name__}: remote measurement handoff failed ({exc})"})
+            return _measurement_failure_outcome(exc)
 
     def close(deployment: Any, provision: Any):
         try:
@@ -602,8 +622,12 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                     item.closures[role] = stop_remote_diagnostics(item.connection, process,
                         runner=runner, deadline=item.deadline, clock=clock.monotonic)
             if item.listener_closure is None or not item.listener_closure.closed or item.listener_closure.failures:
+                prepared_bootstrap = (item.prepared.evidence.get("bootstrap")
+                    if item.prepared is not None and isinstance(item.prepared.evidence, Mapping) else None)
                 item.listener_closure = stop_vm_b_listeners(item.connection, runner=runner,
-                    deadline=item.deadline, clock=clock.monotonic)
+                    deadline=item.deadline,
+                    expected_listeners=getattr(prepared_bootstrap, "listeners", ()),
+                    clock=clock.monotonic)
             closures = item.closures or {}
             measurement_closed_at = (item.guest.outcome.guest_finished_at if item.guest and item.guest.outcome
                 else item.f03_process_absent_at)
@@ -653,18 +677,14 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
             if rec is None:
                 return ProviderStageOutcome("retrieve", False, {"failure": "retrieval reservation is unavailable"})
             if rec.get("execution_scope") == "paid_request":
+                paid_retrieval = True
                 transfer = rec.get("result_transfer", {}).get(provider)
                 if (state.get("budget_blocked")
                         or transfer is None or transfer["debited_bytes"] >= transfer["payload_limit_bytes"]):
                     return ProviderStageOutcome("retrieve", False,
                         {"failure": "result_transfer_allowance_exhausted"})
-            for role in ("vm_a", "vm_b"):
-                item.inventories[role] = inventory_remote_workspace(item.connection, role=role,
-                    workspace=runtime["access"]["bootstrap"].workspace, runner=runner,
-                    deadline=item.deadline, clock=clock.monotonic)
-            if any(value.failures for value in item.inventories.values()):
-                return ProviderStageOutcome("retrieve", False,
-                    {"failure": "one or more remote inventories are incomplete", "inventories": item.inventories})
+            else:
+                paid_retrieval = False
             declarations = lifecycle_declarations(item.observation.artifact_layout,
                 mode=item.observation.mode, measurement_units=item.observation.measurement_units,
                 schedule_supplied=item.observation.schedule_entry.value is not None,
@@ -677,6 +697,24 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                 if previous is not None and previous != declaration:
                     raise ValueError("artifact declaration identity is contradictory")
                 unique[declaration.artifact_id] = declaration
+            for role in ("vm_a", "vm_b"):
+                role_declarations = [declaration for declaration in unique.values()
+                    if str(getattr(declaration.producer, "value", declaration.producer)) == role]
+                item.inventories[role] = inventory_remote_workspace(item.connection, role=role,
+                    workspace=runtime["access"]["bootstrap"].workspace, runner=runner,
+                    deadline=item.deadline, clock=clock.monotonic,
+                    declarations=role_declarations)
+            if any(value.failures for value in item.inventories.values()):
+                inventory_failures = [
+                    {"category": "remote_inventory_failed", "role": role, "message": failure}
+                    for role, inventory in item.inventories.items()
+                    for failure in inventory.failures]
+                inventory_actions = [
+                    action for inventory in item.inventories.values()
+                    for action in inventory.actions]
+                return ProviderStageOutcome("retrieve", False,
+                    {"failure": "one or more remote inventories are incomplete",
+                     "failures": inventory_failures, "actions": inventory_actions})
             materialized = materialize_build_identity_artifacts(item.result_root,
                 deployment.deployment_id, item.prepared.evidence["bootstrap"].builds)
             closure_times = {
@@ -749,13 +787,14 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                     raise ValueError("closed guest archives exceed the configured aggregate archive byte bound")
                 for role in ("vm_a", "vm_b"):
                     guest_dir = f"/tmp/cnb-closed-{deployment.deployment_id}-{role}"
-                    guest_archives.append(create_remote_guest_archive(item.connection, role=role,
+                    guest_archive = create_remote_guest_archive(item.connection, role=role,
                         source_directory=manifest.remote_workspace, archive_directory=guest_dir,
                         expected_inventory=inventory_by_role[role],
                         maximum_part_bytes=max_part, maximum_archive_bytes=max_archive,
                         minimum_free_bytes=int(archive_sink.get("minimum_guest_free_bytes", min_free)),
-                        runner=runner, deadline=item.deadline, clock=clock.monotonic))
-                actions.extend(action for archive in guest_archives for action in archive["actions"])
+                        runner=runner, deadline=item.deadline, clock=clock.monotonic)
+                    guest_archives.append(guest_archive)
+                    actions.extend(guest_archive["actions"])
                 part_counter = 0
                 def fetch_part(role: str, part: dict) -> Path:
                     nonlocal part_counter
@@ -765,8 +804,7 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
                     if (remaining <= 0 or size > max_staging
                             or archive_sink["controller_quota_free_bytes"] < size + min_free):
                         raise OSError("one bounded guest part does not fit the original retrieval window or staging quota")
-                    rec = ledger.inspect()["reservations"].get(reservation.reservation_id.value, {})
-                    if rec.get("execution_scope") == "paid_request":
+                    if paid_retrieval:
                         attempt_id = f"{deployment.deployment_id}:guest-archive:{role}:{part['path']}"
                         if not ledger.debit_result_transfer(reservation.reservation_id.value,
                                 provider=provider, attempt_id=attempt_id, maximum_payload_bytes=size):
@@ -799,6 +837,7 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
             return ProviderStageOutcome("retrieve", item.retrieval.complete
                 and not item.retrieval.failures, item.retrieval)
         except Exception as exc:
+            actions.extend(getattr(exc, "actions", []))
             partial_objects = getattr(exc, "partial_objects", None)
             if isinstance(partial_objects, list):
                 from .retrieval import RetrievalResult
@@ -812,7 +851,8 @@ def build_provider_remote_stages(*, provider: str, campaign: Any, parent: Any, c
             return ProviderStageOutcome("retrieve", False,
                 {"failure": f"{type(exc).__name__}: closed bundle retrieval failed",
                  "details": [(error.get("loc"), error.get("msg")) for error in exc.errors()]
-                    if hasattr(exc, "errors") else str(exc)})
+                    if hasattr(exc, "errors") else str(exc),
+                 "actions": actions})
 
     return RemoteStages(prepare=prepare, stabilize=stabilize, measure=measure,
         close=close, retrieve=retrieve, claim=lambda *_: None, cancel=cancel)

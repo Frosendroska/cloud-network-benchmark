@@ -4,7 +4,10 @@ from __future__ import annotations
 import json
 import hashlib
 import math
+import os
 import re
+import shutil
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -84,6 +87,58 @@ def _source_path(root: Path, value: Any, label: str, *, must_exist: bool = True)
     if must_exist and (not path.is_file() or path.is_symlink()):
         raise ValueError(f"{label} must identify an existing regular non-symlink file")
     return path
+
+
+def _validate_archive_staging_readiness(archive_sink: dict[str, Any]) -> None:
+    """Fail before admission unless the configured one-part staging root is usable."""
+    staging = Path(archive_sink["staging_directory"]).absolute()
+    maximum_part = archive_sink["maximum_staging_bytes"]
+    minimum_free = archive_sink["minimum_controller_free_bytes"]
+    quota_free = archive_sink["controller_quota_free_bytes"]
+    if (type(maximum_part) is not int or maximum_part <= 0
+            or type(minimum_free) is not int or minimum_free < 0
+            or type(quota_free) is not int or quota_free < 0):
+        raise ValueError("archive staging readiness requires the original integer byte bounds")
+    required_free = maximum_part + minimum_free
+    if quota_free < required_free:
+        raise OSError("controller staging quota is below the original part and headroom bound")
+    try:
+        if (staging.is_symlink() or not staging.is_dir()
+                or staging.resolve(strict=True) != staging):
+            raise ValueError("configured controller one-part staging directory is unavailable or traverses a symlink")
+        if shutil.disk_usage(staging).free < required_free:
+            raise OSError("controller staging free space is below the original part and headroom bound")
+        descriptor = None
+        probe_name = None
+        try:
+            descriptor, probe_name = tempfile.mkstemp(prefix=".cnb-staging-preflight-", dir=staging)
+            probe = b"cnb staging readiness\n"
+            if os.write(descriptor, probe) != len(probe):
+                raise OSError("controller staging readiness probe was only partially written")
+            os.fsync(descriptor)
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            if os.read(descriptor, len(probe)) != probe:
+                raise OSError("controller staging readiness probe did not read back exactly")
+            os.close(descriptor)
+            descriptor = None
+            os.unlink(probe_name)
+            probe_name = None
+            directory_descriptor = os.open(staging, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory_descriptor)
+            finally:
+                os.close(directory_descriptor)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            if probe_name is not None:
+                os.unlink(probe_name)
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, ValueError) and str(exc).startswith("configured controller"):
+            raise
+        if isinstance(exc, OSError) and "original part and headroom bound" in str(exc):
+            raise
+        raise OSError(f"controller archive staging readiness failed: {type(exc).__name__}") from exc
 
 
 def _read_review_decision(path: Path) -> dict[str, Any]:
@@ -983,6 +1038,8 @@ def build_runtime(*, campaign: Any, parent: Any, children: dict[str, Any],
     if any(child.execution_state != "initialized" or child.mode != campaign.mode
             for child in children.values()):
         raise ValueError("the production runtime requires matching unlaunched initialized children")
+    if runtime.get("archive_sink") is not None:
+        _validate_archive_staging_readiness(runtime["archive_sink"])
     ledger = BudgetLedger(runtime["ledger"]["path"], scope_id=runtime["ledger"]["scope_id"],
         utc_now=clock.utc_now, monotonic_now=clock.monotonic,
         controller_session_id=controller_session_id)

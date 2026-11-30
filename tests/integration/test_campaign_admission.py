@@ -764,6 +764,235 @@ def test_ready_triggered_calibration_runtime_binds_all_factory_stages(repository
         assert callable(stages.measure)
 
 
+def test_production_measure_to_close_handles_prebuilt_identity_and_terminal_listener_states(
+        repository_root, tmp_path, monkeypatch, request):
+    """Run the real F09 stage callbacks through bounded synthetic SSH replies."""
+    import hashlib
+    import os
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+    from cloud_network_benchmark.access import RemoteActionEvidence, RemoteDeadline
+    from cloud_network_benchmark.bootstrap import (BootstrapResult, BuildObservation,
+        ListenerObservation, _required_capabilities)
+    from cloud_network_benchmark.contracts.common import IdentityContext, StructuredEvidence
+    from cloud_network_benchmark.contracts.deployment import (ProviderDeploymentOutput,
+        ProviderVmOutput, RemoteConnectionData)
+    from cloud_network_benchmark.lifecycle_adapters import (GuestRuntimeEvidence,
+        RemoteDiagnosticsClosure, RemoteGuestExecution)
+    from cloud_network_benchmark.orchestration import ProviderStageOutcome
+    from cloud_network_benchmark.post_measurement_barrier import PostMeasurementBarrier
+
+    proc_root = Path("/proc/sys/kernel/random/boot_id")
+    if not proc_root.is_file():
+        pytest.skip("production listener identity path requires Linux /proc")
+    boot_id = proc_root.read_text().strip()
+    settings = operator_settings(tmp_path, repository_root, monkeypatch)
+    class MutableClock:
+        def __init__(self, now): self.now, self.mono = now, 100.0
+        def utc_now(self): return self.now
+        def monotonic(self): return self.mono
+        def sleep(self, seconds):
+            self.now += timedelta(seconds=seconds)
+            self.mono += seconds
+    clock = MutableClock(datetime.now(timezone.utc).replace(microsecond=0))
+    stage = prepare_stage({"stage": "acceptance"}, settings, repository_root,
+        Path(settings["state_root"]), Path(settings["results_root"]), clock)
+    register_generated_cleanup(stage, request)
+    entry = next(row for row in stage["entries"] if row["entry_id"] == "V-S1")
+    runtime, parent, children, _request, _plan = load_entry(stage, entry, repository_root)
+    campaign, _ = resolve_campaign(Path(entry["config_path"]), repository_root)
+    child = children["aws"]
+    object.__setattr__(child.resolved_observation, "scheduled_start", clock.utc_now())
+    if child.resolved_observation.schedule_entry is not None:
+        object.__setattr__(child.resolved_observation.schedule_entry.value, "scheduled_start", clock.utc_now())
+    deployment_id, run_id = child.deployment_id, child.run_id
+    identity = IdentityContext(experiment_id=child.experiment_id, config_id=child.config_id,
+        campaign_id=child.campaign_id, observation_id=child.observation_id,
+        run_id=run_id, deployment_id=deployment_id, provider="aws")
+    auth_ref, hostkey_ref = tmp_path / "synthetic-auth", tmp_path / "synthetic-known-hosts"
+    auth_ref.write_text("synthetic private-key reference\n")
+    hostkey_ref.write_text("10.0.0.11 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeBoundaryOnly\n")
+    remote_a = RemoteConnectionData(role="vm_a", host="10.0.0.10", user="ubuntu",
+        authentication_reference=str(auth_ref), host_key_reference=str(hostkey_ref))
+    remote_b = RemoteConnectionData(role="vm_b", host="10.0.0.11", user="ubuntu",
+        authentication_reference=str(auth_ref), host_key_reference=str(hostkey_ref))
+    observed = StructuredEvidence(value={"fixture": "synthetic local stage composition"})
+    vm_a = ProviderVmOutput(role="vm_a", resource_id="synthetic-vm-a", private_ipv4="10.0.0.10",
+        image_identity="synthetic-image", actual_shape="synthetic-shape", region="eu-central-1",
+        zone="eu-central-1a", placement_metadata=observed, connection=remote_a, unavailable=None)
+    vm_b = ProviderVmOutput(role="vm_b", resource_id="synthetic-vm-b", private_ipv4="10.0.0.11",
+        image_identity="synthetic-image", actual_shape="synthetic-shape", region="eu-central-1",
+        zone="eu-central-1a", placement_metadata=observed, connection=remote_b, unavailable=None)
+    now = clock.utc_now()
+    deployment = ProviderDeploymentOutput(schema_version=2, identity=identity, run_id=run_id,
+        deployment_id=deployment_id, mode=child.mode, provider="aws", scenario=child.scenario,
+        apply_action_id="synthetic-apply", started_at=now, finished_at=now,
+        vm_a=vm_a, vm_b=vm_b, provider_metadata=observed,
+        documented_network_limit=observed)
+
+    bundle_sha, source_sha, upstream, patch_sha = "c" * 64, "a" * 64, "d" * 40, "e" * 64
+    builds = []
+    for role in ("vm_a", "vm_b"):
+        for tool in ("sockperf", "iperf3"):
+            binary_sha = hashlib.sha256(f"{role}:{tool}:synthetic-binary".encode()).hexdigest()
+            evidence_text = json.dumps({"role": role, "tool": tool, "kind": "synthetic controller build evidence"}, sort_keys=True)
+            proof = {"schema": "CNB_PREBUILT_V1", "tool": tool, "role": role,
+                "binary_sha256": binary_sha, "origin": "controller-prebuilt",
+                "bundle_sha256": bundle_sha, "bundle_artifact_id": "controller-prebuilt-bundle",
+                "controller_receipt": {"tool": tool, "source_reference": f"{tool}-source",
+                    "source_sha256": source_sha, "binary_sha256": binary_sha, "upstream_commit": upstream,
+                    "patch_path": f"patches/{tool}.patch", "patch_sha256": patch_sha,
+                    "operational_build_evidence_json": evidence_text,
+                    "build_evidence_sha256": hashlib.sha256(evidence_text.encode()).hexdigest()},
+                "guest_verification": {"binary_sha256": binary_sha,
+                    "binary_version": f"{tool} synthetic version",
+                    "binary_path": f"/var/lib/cnb/install/bin/{tool}"}}
+            builds.append(BuildObservation(role=role, tool=tool, source_reference=f"{tool}-source",
+                source_sha256=source_sha, compiler_version="cc synthetic", binary_path=f"/var/lib/cnb/install/bin/{tool}",
+                binary_version=f"{tool} synthetic version", binary_sha256=binary_sha,
+                capabilities=_required_capabilities(tool), artifact_id=f"{role}-{tool}-build",
+                upstream_commit=upstream, patch_path=f"patches/{tool}.patch", patch_sha256=patch_sha,
+                build_configuration="synthetic configuration", observation_capability="CNB_ACQ_V1",
+                observation_semantics="sockperf-3.10-enabled-v1" if tool == "sockperf" else "iperf-3.17.1-stats-v1",
+                identity_bytes="synthetic identity bytes", build_origin="controller-prebuilt",
+                origin_artifact_id=f"{role}-{tool}-origin", origin_proof_bytes=json.dumps(proof, sort_keys=True),
+                prebuilt_bundle_path="/tmp/synthetic-prebuilt.tar.gz", prebuilt_bundle_sha256=bundle_sha,
+                bundle_artifact_id="controller-prebuilt-bundle"))
+
+    children_processes = {}
+    listeners = []
+    for tool, protocol, port in (("sockperf", "udp", 11111), ("iperf3", "tcp", 5201)):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        children_processes[tool] = process
+        stat = Path(f"/proc/{process.pid}/stat").read_text()
+        start_ticks = int(stat[stat.rfind(")") + 2:].split()[19])
+        listeners.append(ListenerObservation(role="vm_b", tool=tool, address="10.0.0.11",
+            protocol=protocol, port=port, unit=f"cnb-{deployment_id}-{tool}",
+            binary_path=f"/var/lib/cnb/install/bin/{tool}", stdout_path=f"/var/lib/cnb/work/{tool}.out",
+            stderr_path=f"/var/lib/cnb/work/{tool}.err", allowed_source="10.0.0.10/32",
+            state="active", pid=process.pid, boot_id=boot_id, start_ticks=start_ticks))
+    try:
+        launch_actions = [RemoteActionEvidence(action_id=f"f02r-vm_b-listener-{tool}",
+            action_type="ssh", vm_id="10.0.0.11", role="vm_b",
+            request={"argv": ["ssh", "ubuntu@10.0.0.11",
+                f"sudo systemd-run --unit=cnb-{deployment_id}-{tool} --property=Environment=CNB_ACQUISITION_ID=f02r-vm_b-listener-{tool}"]},
+            result={"outcome": "succeeded"}) for tool in ("sockperf", "iperf3")]
+        bootstrap = BootstrapResult(succeeded=True, identity=identity, deployment_id=deployment_id,
+            builds=builds, listeners=listeners, actions=launch_actions)
+        guest_runtime = GuestRuntimeEvidence(source_revision=child.config_provenance.implementation_git_commit.value,
+            package_sha256="f" * 64, archive_sha256="1" * 64, remote_root="/var/lib/cnb",
+            python_version="3.12", pydantic_version="2", yaml_version="6", actions=())
+        prepared = ProviderStageOutcome("prepare", True,
+            {"bootstrap": bootstrap, "guest_runtime": guest_runtime})
+
+        barrier_spec = runtime["measurement_start_barrier"]
+        barrier_spec["start_policy"] = "all_ready"
+        barrier_spec["ready_window_seconds"] = 600
+        barrier_spec["barrier_root"] = str(tmp_path / "measurement-ready")
+        barrier_spec["execution_window"] = {
+            "not_before_utc": (clock.utc_now() - timedelta(seconds=2)).isoformat(),
+            "not_after_utc": (clock.utc_now() + timedelta(minutes=10)).isoformat()}
+        if "post_measurement_barrier" in runtime:
+            runtime["post_measurement_barrier"]["barrier_root"] = str(tmp_path / "measurement-terminal")
+        reservation_id = "synthetic-o12-stage-reservation"
+        cap_start_mono, cap_deadline_mono = 100.0, 4300.0
+        cap_expiry = now + timedelta(seconds=cap_deadline_mono - cap_start_mono)
+        reservation = SimpleNamespace(reservation_id=SimpleNamespace(value=reservation_id),
+            cap_started_at=SimpleNamespace(value=now), expires_at=SimpleNamespace(value=cap_expiry))
+        class Ledger:
+            controller_session_id = stage["controller_session_id"]
+            def inspect(self):
+                return {"reservations": {reservation_id: {"session": self.controller_session_id,
+                    "cap_start_monotonic": cap_start_mono, "cap_seconds": 4200.0,
+                    "provider_trigger_monotonic": cap_deadline_mono}}}
+            def check_stage_fit(self, *_args, **_kwargs):
+                return SimpleNamespace(eligible=True, reason_codes=())
+
+        ready_deadline = RemoteDeadline(readiness_deadline_monotonic=110.0,
+            overall_deadline_monotonic=cap_deadline_mono, cleanup_reserve_seconds=runtime["allowance"].cleanup_seconds,
+            cap_started_at=now, cap_expires_at=cap_expiry)
+        ready_barrier = PostMeasurementBarrier(barrier_spec)
+        for participant in ready_barrier.spec["participants"]:
+            if participant == {"entry_id": entry["entry_id"], "provider": "aws", "run_id": run_id}:
+                continue
+            ready_barrier.signal_ready(participant, cap_expiry.isoformat(), deadline=ready_deadline,
+                clock=clock.monotonic, utc_now=clock.utc_now)
+
+        from cloud_network_benchmark import lifecycle_adapters, lifecycle_remote
+        f03_calls = []
+        monkeypatch.setattr(lifecycle_adapters, "prepare_remote_pair",
+            lambda *_args, **_kwargs: prepared)
+        def f03_boundary(_connection, _request, **_kwargs):
+            f03_calls.append(True)
+            return RemoteGuestExecution(outcome=None, actions=(),
+                failure="F03 process_group_stopped after synthetic boundary failure")
+        monkeypatch.setattr(lifecycle_adapters, "run_remote_f03", f03_boundary)
+        def close_diagnostics(connection, process, **_kwargs):
+            return RemoteDiagnosticsClosure(connection.deployment_id, process.role, "closed",
+                clock.utc_now(), {"state": "interrupted"}, (), ())
+        monkeypatch.setattr(lifecycle_adapters, "stop_remote_diagnostics", close_diagnostics)
+
+        class Runner:
+            def run(self, command):
+                from tests.fixtures.f02r.support import result
+                aid = command.action_id
+                if aid.startswith("f09-diagnostics-start-"):
+                    index = sum(item.startswith("f09-diagnostics-start-") for item in getattr(self, "seen", []))
+                    self.seen = [*getattr(self, "seen", []), aid]
+                    return result(aid, json.dumps({"pid": 41000 + index, "process_group": 41000 + index,
+                        "boot_id": boot_id, "start_ticks": 12345 + index}))
+                if aid.startswith("f09-control-clock-"):
+                    return result(aid, clock.utc_now().isoformat().replace("+00:00", "Z"))
+                if aid.startswith("f09-listener-closure-clock-"):
+                    return result(aid, datetime.now(timezone.utc).isoformat())
+                if aid.startswith("f09-listener-stop-"):
+                    tool = aid.rsplit("-", 1)[-1]
+                    process = children_processes[tool]
+                    process.terminate(); process.wait(timeout=3)
+                    return result(aid)
+                if aid.startswith("f09-listener-exit-"):
+                    if aid.endswith("-sockperf"):
+                        return result(aid, "LoadState=not-found\nActiveState=inactive\nMainPID=0\nInactiveEnterTimestamp= \n")
+                    return result(aid, "LoadState=loaded\nActiveState=failed\nMainPID=0\nInactiveEnterTimestamp=Fri 2026-11-27 12:18:04 UTC\n")
+                if aid.startswith("f09-listener-process-absence-"):
+                    import shlex
+                    remote = shlex.split(command.argv[-1])
+                    observed = subprocess.run([sys.executable, *remote[1:]], capture_output=True,
+                        text=True, timeout=3)
+                    return result(aid, observed.stdout, success=observed.returncode == 0, stderr=observed.stderr)
+                return result(aid)
+
+        runner = Runner()
+        stages = lifecycle_remote.build_provider_remote_stages(provider="aws", campaign=campaign,
+            parent=parent, children=children, runtime=runtime, ledger=Ledger(), reservation=reservation,
+            runner=runner, clock=clock, sleep=clock.sleep, repository_root=repository_root,
+            recovery_path=tmp_path / "aws-recovery.json")
+        stages.prepare(deployment, deployment)
+        stabilized = stages.stabilize(deployment, deployment)
+        assert stabilized.succeeded
+        measured = stages.measure(deployment, deployment)
+        assert f03_calls, f"production measure did not reach F03: {measured.evidence!r}"
+        assert not measured.succeeded and "process_group_stopped" in measured.evidence.failure
+        assert sum(item.startswith("f09-diagnostics-start-") for item in runner.seen) == 2
+        closed = stages.close(deployment, deployment)
+        assert closed.succeeded, closed.evidence
+        assert closed.evidence["listeners"].observations["sockperf"]["closure_timestamp_basis"] == "authenticated_guest_utc_after_saved_process_and_unit_cgroup_absence"
+        assert closed.evidence["listeners"].observations["iperf3"]["ActiveState"] == "failed"
+        assert not measured.succeeded, "listener closure must not convert the failed measurement into success"
+        for tool in ("sockperf", "iperf3"):
+            absence = next(row for row in closed.evidence["listeners"].actions
+                if row.action_id == f"f09-listener-process-absence-{deployment_id}-{tool}")
+            checked_at = datetime.fromisoformat(absence.result["finished_at"].replace("Z", "+00:00"))
+            closed_at = datetime.fromisoformat(closed.evidence["listeners"].observations[tool]["closed_at_utc"])
+            assert closed_at >= checked_at and closed_at.microsecond > 0
+    finally:
+        for process in children_processes.values():
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=3)
+
+
 def test_calibration_approval_backcompat_and_explicit_split_binding(repository_root, tmp_path, monkeypatch):
     from cloud_network_benchmark.campaign_inputs import validate_stage_inputs
     from cloud_network_benchmark.validation_profiles import CALIBRATION_PROFILE

@@ -358,7 +358,9 @@ class FakePreparedAwsRunner(FakeAwsRunner):
             name = action.removeprefix("f02r-ready-").rsplit("-", 1)[0]
             tool = name.removeprefix("service-").removeprefix("socket-").removeprefix("unit-config-").removeprefix("process-")
             if name.startswith("cloud-init"):
-                stdout = "status: done"
+                assert shlex.split(request.argv[-1]) == ["cloud-init", "status", "--wait", "--format", "json"]
+                from tests.fixtures.f02r.support import cloud_init_status_output
+                stdout = cloud_init_status_output()
             elif name == "private-icmp":
                 stdout = f"64 bytes from {self.private_b}"
             elif name in {"private-tcp", "ssh-vm-a", "ssh-vm-b"}:
@@ -398,6 +400,8 @@ class FakePreparedAwsRunner(FakeAwsRunner):
                 finished_at=self._now(), duration_seconds=0, exit_code=0, stdout=stdout, stderr="")
         if action.startswith("f02r-") and not action.startswith(("f02r-retrieve-observe-", "f02r-retrieve-")):
             self.actions.append(action)
+            if action.endswith("-cloud-init"):
+                assert shlex.split(request.argv[-1]) == ["cloud-init", "status", "--wait", "--format", "json"]
             if self.full_native and action == "f02r-vm_b-listener-config-iperf3":
                 value = self.bootstrap_runner.run(request)
                 stdout = value.stdout + "Environment=CNB_ACQUISITION_ID=f02r-vm_b-listener-iperf3\n"
@@ -996,6 +1000,10 @@ def _roundtrip_f09_archive_capsule(*, tmp_path, repository_root, parent_path, ch
         (root / item.destination_path).unlink(missing_ok=True)
     child_doc = json.loads(child_path.read_text(encoding="utf-8"))
     child_doc["artifact_records"] = []
+    if fault == "late_projection":
+        # The capsule retains original provider stage times, while a later
+        # reconciliation has already advanced the child manifest high-water mark.
+        child_doc["updated_at"] = (clock.utc_now() + timedelta(hours=1)).isoformat()
     child_path.write_text(json.dumps(child_doc, sort_keys=True), encoding="utf-8")
     reservation = lifecycle.reservation_evidence
     capsule_path = tmp_path / "archive-pending.json"
@@ -1072,15 +1080,17 @@ def _roundtrip_f09_archive_capsule(*, tmp_path, repository_root, parent_path, ch
                 expected_capsule_sha256=capsule["sha256"], backend=backend, bucket="f09-fixture-archive",
                 archive_staging_root=restore_staging, materialization_root=materialized,
                 repository_root=repository_root, maximum_part_bytes=2_000_000,
-                evaluated_at=clock.utc_now() + timedelta(minutes=1), **quota_args)
+                evaluated_at=clock.utc_now() + (timedelta(hours=2) if fault == "late_projection"
+            else timedelta(minutes=1)), **quota_args)
         restored = {"status": "archive_integrity_rejected"}
     else:
         restored = restore_and_finalize_batch_capsule(capsule_path=capsule_path,
             expected_capsule_sha256=capsule["sha256"], backend=backend, bucket="f09-fixture-archive",
             archive_staging_root=restore_staging, materialization_root=materialized,
             repository_root=repository_root, maximum_part_bytes=2_000_000,
-            evaluated_at=clock.utc_now() + timedelta(minutes=1), **quota_args)
-    if fault in {None, "nested_stage", "nested_stage_prune"}:
+            evaluated_at=clock.utc_now() + (timedelta(hours=2) if fault == "late_projection"
+                else timedelta(minutes=1)), **quota_args)
+    if fault in {None, "nested_stage", "nested_stage_prune", "late_projection"}:
         assert restored["status"] == "replayed", restored.get("validation")
         assert restored["validation"][provider]["status"]["data_validity"] == "valid"
         assert Path(restored["analysis"]["report_path"]).is_file()
@@ -1218,6 +1228,7 @@ def _roundtrip_f09_archive_capsule(*, tmp_path, repository_root, parent_path, ch
     ("failure_check", True, True, "valid", "eu-north-1", "missing_part"),
     ("failure_check", True, True, "valid", "eu-north-1", "mutated_part"),
     ("failure_check", True, True, "valid", "eu-north-1", "wrong_generation"),
+    ("failure_check", True, True, "valid", "eu-north-1", "late_projection"),
     ("failure_check", True, True, "valid", "eu-north-1", "nested_stage"),
     ("failure_check", True, True, "valid", "eu-north-1", "nested_stage_prune"),
     ("failure_check", True, True, "valid", "eu-north-1", "reconcile_campaign"),
@@ -1243,7 +1254,7 @@ def test_actual_f11_reserve_then_aws_protect_claim_provision_and_cleanup_fake_on
     archive_roundtrip = (full_native and region == "eu-north-1" and (
         (not late_tail and expected_validity == "partial" and archive_fault == "partial_native")
         or (late_tail and expected_validity == "valid" and archive_fault in {
-            None, "invalid_native", "missing_part", "mutated_part", "wrong_generation",
+            None, "late_projection", "invalid_native", "missing_part", "mutated_part", "wrong_generation",
             "nested_stage", "nested_stage_prune", "reconcile_campaign", "prune_and_reconcile",
             "quota_underflow"})))
     if archive_roundtrip:
@@ -1390,7 +1401,7 @@ def test_actual_f11_reserve_then_aws_protect_claim_provision_and_cleanup_fake_on
     assert (result_file.parent.parent / "checksums.sha256").is_file()
 
 
-@pytest.mark.parametrize("receive_fault", [None, "overflow", "cancelled", "readback", "unknown_create"])
+@pytest.mark.parametrize("receive_fault", [None, "overflow", "cancelled", "readback", "unknown_create", "initial_stat", "debit_denied"])
 def test_actual_lifecycle_archive_sink_bounded_receive_and_pending_capsule_fake_only(
         tmp_path, repository_root, fake_git_commits, request, receive_fault):
     """Exercise the production retrieve callback with an injected transport and GCS backend."""
@@ -1441,7 +1452,15 @@ def test_actual_lifecycle_archive_sink_bounded_receive_and_pending_capsule_fake_
             shutil.rmtree(analysis_export)
     request.addfinalizer(cleanup_archive_sink_workspace)
     child = children["aws"]
-    if receive_fault == "readback":
+    if receive_fault == "initial_stat":
+        class InitialStatFailureGCS(FakeGCS):
+            def stat(self, key, *, timeout_seconds):
+                if not hasattr(self, "first_stat_seen"):
+                    self.first_stat_seen = True
+                    raise PermissionError("synthetic GCS stat failure; api_token=do-not-persist")
+                return super().stat(key, timeout_seconds=timeout_seconds)
+        backend = InitialStatFailureGCS()
+    elif receive_fault == "readback":
         class ReadbackFailureGCS(FakeGCS):
             def download(self, key, destination, **kwargs):
                 if "/parts/" in key:
@@ -1559,18 +1578,62 @@ def test_actual_lifecycle_archive_sink_bounded_receive_and_pending_capsule_fake_
         runtime=runtime, controller_session_id="archive-sink-session", runner=runner, clock=clock,
         private_root=tmp_path / "private", repository_root=repository_root)
     runtime["archive_sink"]["backend"] = backend
+    import sys
+    ledger_inspect_callers = []
+    original_inspect = built["ledger"].inspect
+    def observe_inspect():
+        ledger_inspect_callers.append(sys._getframe(1).f_code.co_name)
+        return original_inspect()
+    built["ledger"].inspect = observe_inspect
+    debit_attempts = []
+    original_debit = built["ledger"].debit_result_transfer
+    def observe_debit(reservation_id, **kwargs):
+        debit_attempts.append(dict(kwargs))
+        if receive_fault == "debit_denied":
+            return False
+        return original_debit(reservation_id, **kwargs)
+    built["ledger"].debit_result_transfer = observe_debit
     lifecycle = run_lifecycle(ledger=built["ledger"], reservation_request=built["request"],
         admission_plan=built["plan"], allowance=built["allowance"],
         workflow_factory=built["workflow_factory"], clock=clock,
         recovery_path=built["recovery_path"], recovery_factory=built["recovery_factory"])
     provider_result = lifecycle.provider_results["aws"]
     retrieval = provider_result.values["retrieve"]
-    assert "f09-guest-part-" in " ".join(runner.archive_receive_ids)
+    assert "fetch_part" not in ledger_inspect_callers
+    record = built["ledger"].inspect()["reservations"][lifecycle.reservation_evidence.reservation_id.value]
+    if record.get("execution_scope") == "paid_request":
+        assert len(debit_attempts) == (1 if receive_fault == "debit_denied" else len(runner.archive_receive_ids))
+    else:
+        assert debit_attempts == []
+    if receive_fault in {"initial_stat", "debit_denied"}:
+        assert runner.archive_receive_ids == []
+    else:
+        assert "f09-guest-part-" in " ".join(runner.archive_receive_ids)
     assert provider_result.values["cleanup"] is not None
     assert provider_result.cleanup_state == "succeeded"
     if receive_fault:
         assert retrieval.succeeded is False
         assert not list(staging_root.iterdir())
+        if receive_fault == "debit_denied":
+            assert runner.archive_receive_ids == []
+            assert not backend.objects
+            assert record["result_transfer"]["aws"]["debited_bytes"] == 0
+            return
+        if receive_fault == "initial_stat":
+            from cloud_network_benchmark.lifecycle_cli import _retrieve_failure_projection
+            assert retrieval.evidence["failure"] == "PermissionError: closed bundle retrieval failed"
+            assert "api_token=do-not-persist" in retrieval.evidence["details"]
+            assert retrieval.evidence["actions"]
+            projected = _retrieve_failure_projection(child.run_id, "aws", retrieval)
+            serialized = json.dumps(projected)
+            assert projected["exception_type"] == "PermissionError"
+            assert projected["action_count"] > 0
+            assert "do-not-persist" not in serialized
+            assert not backend.objects
+            reservation_id = lifecycle.reservation_evidence.reservation_id.value
+            state = built["ledger"].inspect()
+            assert state["reservations"][reservation_id]["result_transfer"]["aws"]["debited_bytes"] == 0
+            return
         if receive_fault in {"readback", "unknown_create"}:
             archive_status = retrieval.evidence.archive_status
             assert archive_status["status"] == "failed"

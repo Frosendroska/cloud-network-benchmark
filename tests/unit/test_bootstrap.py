@@ -6,7 +6,7 @@ import subprocess
 import sys
 import pytest
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from fixtures.f02r.support import BootstrapRunner, bootstrap_config, connection, deadline, result
+from fixtures.f02r.support import BootstrapRunner, bootstrap_config, cloud_init_status_output, connection, deadline, result
 from cloud_network_benchmark.bootstrap import SourceBuild, run_bootstrap, _required_capabilities
 from cloud_network_benchmark.bootstrap import _build_config_prelude, _capabilities_observed, _compiler_identity_observed, _identity_preflight_script, _recipe
 
@@ -29,6 +29,72 @@ def test_preparation_observes_both_tools_on_both_vms_and_private_servers(tmp_pat
     assert any("10.0.0.2" in rule and "11111" in rule and "drop" in rule for rule in acl_rules)
     assert any("10.0.0.1/32" in rule and "10.0.0.2" in rule and "5201" in rule and "accept" in rule for rule in acl_rules)
     assert any("10.0.0.2" in rule and "5201" in rule and "drop" in rule for rule in acl_rules)
+
+
+def test_cloud_init_accepts_only_complete_json_or_bounded_recoverable_exit_two(tmp_path):
+    import json
+    from datetime import datetime, timezone
+    from cloud_network_benchmark.contracts.execution import CommandResult
+
+    class StatusRunner(BootstrapRunner):
+        def __init__(self, payload, *, exit_code=0, outcome="succeeded", warning_role=None):
+            super().__init__(); self.payload = payload; self.exit_code = exit_code
+            self.outcome = outcome; self.warning_role = warning_role
+        def run(self, request):
+            if request.action_id.endswith("cloud-init"):
+                self.requests.append(request)
+                warning = self.warning_role == request.action_id.split("-")[1]
+                stdout = cloud_init_status_output(recoverable=warning) if self.payload == "auto" else self.payload
+                return CommandResult(action_id=request.action_id,
+                    outcome="failed" if warning else self.outcome,
+                    started_at=datetime.now(timezone.utc), finished_at=datetime.now(timezone.utc),
+                    duration_seconds=0, exit_code=2 if warning else self.exit_code,
+                    stdout=stdout, stderr="")
+            return super().run(request)
+
+    (tmp_path / "accepted").mkdir()
+    runner = StatusRunner("auto", warning_role="vm_b")
+    outcome = run_bootstrap(connection(tmp_path / "accepted"), bootstrap_config(),
+        runner, deadline=deadline(), clock=lambda: 100)
+    assert outcome.succeeded
+    command = next(request for request in runner.requests if request.action_id == "f02r-vm_b-cloud-init")
+    assert "cloud-init status --wait --format json" in command.argv[-1]
+    raw = next(action.result for action in outcome.actions if action.action_id == command.action_id)
+    assert raw["exit_code"] == 2 and json.loads(raw["stdout"])["recoverable_errors"]
+
+    (tmp_path / "o36").mkdir()
+    rejected = run_bootstrap(connection(tmp_path / "o36"), bootstrap_config(),
+        StatusRunner("status: done\n", exit_code=2, outcome="failed"), deadline=deadline(), clock=lambda: 100)
+    assert not rejected.succeeded and rejected.failure.category == "cloud_init_failed"
+    assert any(action.result["exit_code"] == 2 and action.result["stdout"] == "status: done\n"
+        for action in rejected.actions)
+
+    (tmp_path / "bad").mkdir()
+    fatal = json.loads(cloud_init_status_output())
+    fatal["errors"] = ["fatal"]
+    rejected = run_bootstrap(connection(tmp_path / "bad"), bootstrap_config(),
+        StatusRunner(json.dumps(fatal), exit_code=1, outcome="failed"), deadline=deadline(), clock=lambda: 100)
+    assert not rejected.succeeded and rejected.failure.category == "cloud_init_failed"
+
+    malformed = ["not json", "{}"]
+    for value in ("running", "disabled", "error", "future-status"):
+        item = json.loads(cloud_init_status_output()); item["status"] = value
+        malformed.append(json.dumps(item))
+    for field, value in (("boot_status_code", "disabled-by-generator"),
+            ("boot_status_code", "unknown"), ("extended_status", "degraded done")):
+        item = json.loads(cloud_init_status_output()); item[field] = value
+        malformed.append(json.dumps(item))
+    item = json.loads(cloud_init_status_output()); item["modules-final"]["errors"] = ["fatal"]
+    malformed.append(json.dumps(item))
+    item = json.loads(cloud_init_status_output(recoverable=True)); item["extended_status"] = "done"
+    malformed.append(json.dumps(item))
+    item = json.loads(cloud_init_status_output(recoverable=True)); item["recoverable_errors"] = {"modules-final": "warning"}
+    malformed.append(json.dumps(item))
+    for index, payload in enumerate(malformed):
+        target = tmp_path / f"malformed-{index}"; target.mkdir()
+        rejected = run_bootstrap(connection(target), bootstrap_config(),
+            StatusRunner(payload), deadline=deadline(), clock=lambda: 100)
+        assert not rejected.succeeded and rejected.failure.category == "cloud_init_failed"
 
 
 def test_source_digest_mismatch_stops_before_extract_or_other_vm(tmp_path):

@@ -46,6 +46,58 @@ def test_profile_review_timeout_is_source_configured_finite_and_keeps_legacy_def
                 "all_cloud_acceptance_v1")
 
 
+def test_archive_staging_readiness_requires_writable_real_directory_and_original_headroom(tmp_path, monkeypatch):
+    import tempfile
+    from types import SimpleNamespace
+    import cloud_network_benchmark.lifecycle_runtime as lifecycle_runtime
+
+    staging = tmp_path / "staging"
+    staging.mkdir(mode=0o700)
+    sink = {"staging_directory": str(staging), "maximum_staging_bytes": 1024,
+        "minimum_controller_free_bytes": 512, "controller_quota_free_bytes": 4096}
+    lifecycle_runtime._validate_archive_staging_readiness(sink)
+    assert list(staging.iterdir()) == []
+
+    missing = {**sink, "staging_directory": str(tmp_path / "missing")}
+    with pytest.raises(ValueError, match="unavailable"):
+        lifecycle_runtime._validate_archive_staging_readiness(missing)
+    link = tmp_path / "staging-link"
+    link.symlink_to(staging, target_is_directory=True)
+    with pytest.raises(ValueError, match="unavailable"):
+        lifecycle_runtime._validate_archive_staging_readiness({**sink, "staging_directory": str(link)})
+    with pytest.raises(OSError, match="original part and headroom bound"):
+        lifecycle_runtime._validate_archive_staging_readiness({**sink, "controller_quota_free_bytes": 1535})
+
+    monkeypatch.setattr(lifecycle_runtime.shutil, "disk_usage",
+        lambda _path: SimpleNamespace(free=1535))
+    with pytest.raises(OSError, match="original part and headroom bound"):
+        lifecycle_runtime._validate_archive_staging_readiness(sink)
+    monkeypatch.undo()
+
+    def denied_probe(**_kwargs):
+        raise PermissionError("synthetic read-only staging root")
+    monkeypatch.setattr(tempfile, "mkstemp", denied_probe)
+    with pytest.raises(OSError, match="readiness failed: PermissionError"):
+        lifecycle_runtime._validate_archive_staging_readiness(sink)
+
+
+def test_build_runtime_checks_archive_staging_before_constructing_ledger(tmp_path):
+    from types import SimpleNamespace
+    from cloud_network_benchmark.lifecycle_runtime import build_runtime
+
+    campaign = SimpleNamespace(selected_providers=["aws"], mode="acceptance")
+    child = SimpleNamespace(execution_state="initialized", mode="acceptance")
+    runtime = {"providers": {"aws": {}}, "ledger": {"path": str(tmp_path / "ledger.json"),
+        "scope_id": "thesis-primary"}, "archive_sink": {"staging_directory": str(tmp_path / "missing"),
+        "maximum_staging_bytes": 1024, "minimum_controller_free_bytes": 512,
+        "controller_quota_free_bytes": 4096}}
+    with pytest.raises(ValueError, match="staging directory is unavailable"):
+        build_runtime(campaign=campaign, parent=SimpleNamespace(), children={"aws": child},
+            costs=SimpleNamespace(), runtime=runtime, controller_session_id="test",
+            runner=SimpleNamespace(), clock=SimpleNamespace(), private_root=tmp_path)
+    assert not (tmp_path / "ledger.json").exists()
+
+
 def test_post_provision_remainder_uses_only_the_original_reserved_components():
     from cloud_network_benchmark.lifecycle_runtime import _post_provision_seconds
     allowance = WorkflowAllowance(registration_seconds=10, provision_seconds=20,

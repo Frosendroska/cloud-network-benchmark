@@ -511,7 +511,7 @@ def _expected_build_identity(tool: str) -> tuple[str, str, str, str]:
                 "a35a1daf310551b9f675af4fb7d95a6a10389fda4c7605d70a21554be0773f8e")
     return ("2acfcfe94e928e74542c9f107e02aa6dd4748a79",
             "tool_patches/iperf-3.17.1-acquisition.patch",
-            "11b96daadb4a1f17dc24376bb3d0d7feec330efeedc550b1979b1566e9b81661",
+            "0289cff268d6baba375d519d4643afc92f4f54fc482b64455ec6588d49556fa7",
             "d6b4d2c7b20157c5b7fbd2de66f22bd3428958b5f2e28899151b6e22745886fe")
 
 

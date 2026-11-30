@@ -26,7 +26,7 @@ COMMITS = {
         "https://codeload.github.com/Mellanox/sockperf/tar.gz/5ebd327da983225321818c0355db922515e026bd"),
     "iperf3": ("2acfcfe94e928e74542c9f107e02aa6dd4748a79",
         "tool_patches/iperf-3.17.1-acquisition.patch",
-        "11b96daadb4a1f17dc24376bb3d0d7feec330efeedc550b1979b1566e9b81661",
+        "0289cff268d6baba375d519d4643afc92f4f54fc482b64455ec6588d49556fa7",
         "d6b4d2c7b20157c5b7fbd2de66f22bd3428958b5f2e28899151b6e22745886fe",
         "https://codeload.github.com/esnet/iperf/tar.gz/2acfcfe94e928e74542c9f107e02aa6dd4748a79"),
 }
@@ -38,6 +38,35 @@ def source(tool: str) -> SourceBuild:
         archive_name="sockperf.tar.gz" if tool == "sockperf" else "iperf3.tar.gz",
         source_sha256=source_sha, upstream_commit=commit, observation_patch_path=patch,
         observation_patch_sha256=patch_sha)
+
+
+def test_iperf_pinned_patch_resets_both_native_interval_boundaries():
+    patch = Path(__file__).parents[2] / "src/cloud_network_benchmark/tool_patches/iperf-3.17.1-acquisition.patch"
+    text = patch.read_text(encoding="utf-8")
+    assert "rp->start_time = now;\n+\trp->end_time = now;" in text
+    assert "iperf-3.17.1-stats-v1" in text
+
+
+def test_iperf_patch_samples_one_receiver_counter_and_stops_workers_before_final_sample():
+    patch = Path(__file__).parents[2] / "src/cloud_network_benchmark/tool_patches/iperf-3.17.1-acquisition.patch"
+    text = patch.read_text(encoding="utf-8")
+    assert "atomic_load_explicit(&rp->bytes_received, memory_order_relaxed)" in text
+    assert "rp->bytes_received_interval_base = rp->bytes_received_omit;" in text
+    assert "received_interval_bytes = received_snapshot - rp->bytes_received_interval_base;" in text
+    assert "if (!(sp->test->role == 's' && !sp->sender && sp->test->protocol->id == Ptcp))" in text
+    assert "sp->result->bytes_received_this_interval += r;" in text
+
+    server = text[text.index("--- a/src/iperf_server_api.c"):]
+    test_end = server.index("case TEST_END:")
+    stop = server.index("stop_server_workers(test)", test_end)
+    final_sample = server.index("test->stats_callback(test);", stop)
+    assert stop < final_sample
+    assert "if (sp->thread_joined)" in server
+    assert "if (sp->socket > -1 && !sp->socket_closed)" in server
+    assert "sp->socket_closed = 1;" in server
+    assert server.index("test->reporter_callback(test);", final_sample) > final_sample
+    cleanup = server[server.index("cleanup_server(struct iperf_test *test)"):]
+    assert "+    struct iperf_stream *sp;" in cleanup
 
 
 def _result(argv, stdout):
@@ -71,7 +100,8 @@ def evidence(tool: str, binary: bytes, temp: Path) -> dict:
                 "under-load": ("under-load", "-i", "-p", "--full-rtt", "--no-rdtsc", "--full-log")}.items()}
     return {"schema": "CNB_OFFLINE_OPERATIONAL_BUILD_EVIDENCE_V1", "origin": "controller-prebuilt",
         "not_framework_guest_receipt": True, "provider_calls": 0, "success": True,
-        "framework_head": "b52be5252fa081d62b7ef4bd102873908360a200", "driver_sha256": "a"*64,
+        "framework_head": ("b52be5252fa081d62b7ef4bd102873908360a200" if tool == "sockperf"
+            else "85ae0f102fcc8dd0abc937de7486ff150e7b28d2"), "driver_sha256": "a"*64,
         "source": {"tool": tool, "source_url": url, "source_reference": src.source_reference,
             "archive_name": src.archive_name, "source_sha256": source_sha,
             "observation_patch_path": patch, "observation_patch_sha256": patch_sha,
@@ -101,14 +131,21 @@ def make_bundle(tmp_path):
 def test_imported_operational_evidence_builds_a_hash_bound_two_tool_bundle(tmp_path):
     sources, bundle_path, declared = make_bundle(tmp_path)
     assert declared["size_bytes"] < 64 * 1024 * 1024
-    assert validate_bundle(bundle_path, declared["sha256"], sources)["origin"] == "controller-prebuilt"
+    manifest = validate_bundle(bundle_path, declared["sha256"], sources)
+    assert manifest["origin"] == "controller-prebuilt"
+    receipts = manifest["tools"]
+    sockperf_evidence = json.loads(receipts["sockperf"]["operational_build_evidence_json"])
+    iperf_evidence = json.loads(receipts["iperf3"]["operational_build_evidence_json"])
+    assert sockperf_evidence["framework_head"] == "b52be5252fa081d62b7ef4bd102873908360a200"
+    assert iperf_evidence["framework_head"] == "85ae0f102fcc8dd0abc937de7486ff150e7b28d2"
     config = BootstrapConfig(sources=sources, remote_root="/var/lib/cnb", workspace="/var/lib/cnb/work",
         results_workspace="/var/lib/cnb/results", install_prefix="/var/lib/cnb/install",
         prebuilt_bundle={"path": str(bundle_path), "sha256": declared["sha256"]})
     assert config.prebuilt_bundle.sha256 == declared["sha256"]
 
 
-@pytest.mark.parametrize("mutation", ["source", "patch", "compiler", "target", "command_order", "install_args"])
+@pytest.mark.parametrize("mutation", ["source", "patch", "compiler", "target", "command_order", "install_args",
+    "builder_head_old", "builder_head_fabricated"])
 def test_operational_evidence_tampering_fails_bundle_import(tmp_path, mutation):
     sources, binaries, evidence_paths = [source(t) for t in ("sockperf", "iperf3")], {}, {}
     for tool in ("sockperf", "iperf3"):
@@ -117,6 +154,8 @@ def test_operational_evidence_tampering_fails_bundle_import(tmp_path, mutation):
         if tool == "iperf3":
             if mutation == "source": data["archive_sha256"] = "f"*64
             elif mutation == "patch": data["patch_sha256"] = "f"*64
+            elif mutation == "builder_head_old": data["framework_head"] = "31cb271998fc01c7449318d8fc49d67bdd452d90"
+            elif mutation == "builder_head_fabricated": data["framework_head"] = "f"*40
             elif mutation == "compiler": data["target_triples"]["c++"]["stdout"] = "aarch64-linux-gnu"
             elif mutation == "target": data["target_os_release"] = 'ID=ubuntu\nVERSION_ID="22.04"\n'
             elif mutation == "command_order": data["steps"][1], data["steps"][2] = data["steps"][2], data["steps"][1]
@@ -374,6 +413,14 @@ def test_prebuilt_package_script_bounds_apt_and_preserves_stage_failure(
     source_text = script.split("\ntry:\n    sys.exit(main())", 1)[0]
     calls = []
     def fake_run(argv, **kwargs):
+        if argv[0] == "dpkg-query":
+            calls.append(("prerequisite_check", argv, kwargs))
+            return SimpleNamespace(returncode=1, stdout="dpkg-query: package not installed\n")
+        if argv[0] == "apt-cache":
+            calls.append(("metadata_check", argv, kwargs))
+            return SimpleNamespace(returncode=0, stdout=(
+                "build-essential:\n  Candidate: (none)\n"
+                "python3-venv:\n  Candidate: (none)\n"))
         operation = "update" if "update" in argv else "install"
         calls.append((operation, argv, kwargs))
         code = update_code if operation == "update" else install_code
@@ -390,7 +437,7 @@ def test_prebuilt_package_script_bounds_apt_and_preserves_stage_failure(
         result_code = ns["main"]()
 
     assert result_code == expected_exit
-    assert [call[0] for call in calls] == expected_calls
+    assert [call[0] for call in calls] == ["prerequisite_check", "metadata_check", *expected_calls]
     update_argv = next(argv for operation, argv, _ in calls if operation == "update")
     assert update_argv[0] == "apt-get" and update_argv[-1] == "update"
     assert "Acquire::Retries=0" in update_argv
@@ -406,6 +453,267 @@ def test_prebuilt_package_script_bounds_apt_and_preserves_stage_failure(
     assert "name:secret@" not in rendered.getvalue()
 
 
+def test_prebuilt_package_script_skips_index_fetch_only_for_exact_installed_prerequisites():
+    import contextlib
+    import io
+    import subprocess as real_subprocess
+    from types import SimpleNamespace
+    from cloud_network_benchmark.bootstrap import _prebuilt_package_setup_script
+
+    packages = ["build-essential", "python3-venv"]
+    script = _prebuilt_package_setup_script(packages, 90)
+    source_text = script.split("\ntry:\n    sys.exit(main())", 1)[0]
+    calls = []
+    def verify_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0,
+            stdout="install ok installed\ninstall ok installed\n")
+
+    ns = {}
+    exec(compile(source_text, "<prebuilt-package-script>", "exec"), ns)
+    ns["subprocess"] = SimpleNamespace(run=verify_run,
+        TimeoutExpired=real_subprocess.TimeoutExpired, PIPE=real_subprocess.PIPE,
+        STDOUT=real_subprocess.STDOUT)
+    rendered = io.StringIO()
+    with contextlib.redirect_stdout(rendered):
+        assert ns["main"]() == 0
+
+    assert len(calls) == 1
+    argv, options = calls[0]
+    assert argv == ["dpkg-query", "--show", "--showformat=${Status}\\n", "--", *packages]
+    assert options["timeout"] <= 87
+    assert "CNB_APT_PREREQUISITES=already-installed" in rendered.getvalue()
+    assert "CNB_APT_RESULT=success" in rendered.getvalue()
+    assert not any("apt-get" in str(call) for call in calls)
+
+
+@pytest.mark.parametrize("post_status,expected_exit", [
+    ("install ok installed\ninstall ok installed\n", 0),
+    ("install ok installed\ndeinstall ok config-files\n", 1),
+])
+def test_prebuilt_package_uses_cached_candidates_then_verifies_installed_state(post_status, expected_exit):
+    import contextlib
+    import io
+    import subprocess as real_subprocess
+    from types import SimpleNamespace
+    from cloud_network_benchmark.bootstrap import _prebuilt_package_setup_script
+
+    packages = ["build-essential", "python3-venv"]
+    candidates = """build-essential:
+  Installed: (none)
+  Candidate: 12.9
+python3-venv:
+  Installed: (none)
+  Candidate: 3.12.3
+"""
+    calls = []
+    query_count = 0
+    def cached_install(argv, **kwargs):
+        nonlocal query_count
+        calls.append((argv, kwargs))
+        if argv[0] == "dpkg-query":
+            query_count += 1
+            return SimpleNamespace(returncode=1, stdout="missing before install\n") if query_count == 1 else SimpleNamespace(
+                returncode=0, stdout=post_status)
+        if argv[0] == "apt-cache":
+            return SimpleNamespace(returncode=0, stdout=candidates)
+        assert argv[0] == "apt-get" and argv[-3:] == ["-y", *packages]
+        return SimpleNamespace(returncode=0, stdout="ok\n")
+
+    script = _prebuilt_package_setup_script(packages, 90)
+    source_text = script.split("\ntry:\n    sys.exit(main())", 1)[0]
+    ns = {}
+    exec(compile(source_text, "<prebuilt-package-script>", "exec"), ns)
+    ns["subprocess"] = SimpleNamespace(run=cached_install,
+        TimeoutExpired=real_subprocess.TimeoutExpired, PIPE=real_subprocess.PIPE,
+        STDOUT=real_subprocess.STDOUT)
+    ns["diagnostics"] = lambda *_args: None
+    rendered = io.StringIO()
+    with contextlib.redirect_stdout(rendered):
+        assert ns["main"]() == expected_exit
+
+    assert [row[0][0] for row in calls] == ["dpkg-query", "apt-cache", "apt-get", "dpkg-query"]
+    assert calls[2][0][1:3] == ["-o", "Acquire::Retries=0"]
+    assert "APT_CACHED_METADATA=missing-or-unverified" not in rendered.getvalue()
+    assert "stage:update" not in rendered.getvalue()
+    if expected_exit:
+        assert "CNB_APT_RESULT=stage:post_install_verification exit=1" in rendered.getvalue()
+    else:
+        assert "CNB_APT_RESULT=success" in rendered.getvalue()
+
+
+@pytest.mark.parametrize("apt_output", [
+    "E: Hash Sum mismatch\n",
+    "E: Failed to fetch http://archive.ubuntu.com/a.deb 404 Not Found\n"
+    "E: Failed to fetch http://archive.ubuntu.com/b.deb Hash Sum mismatch\n",
+    "E: Failed to fetch http://archive.ubuntu.com/a.deb 404 Not Found\n"
+    "E: The repository 'https://archive.ubuntu.com/ubuntu noble InRelease' is not signed.\n",
+    "E: Failed to fetch http://archive.ubuntu.com/a.deb 404 Not Found\n"
+    "W: GPG error: https://archive.ubuntu.com/ubuntu noble InRelease: The following signatures couldn't be verified: NO_PUBKEY 0123456789ABCDEF\n",
+    "E: Failed to fetch http://archive.ubuntu.com/a.deb 404 Not Found\n"
+    "E: Sub-process /usr/bin/dpkg returned an unexpected error\n",
+])
+def test_prebuilt_cached_install_fatal_apt_error_does_not_retry_or_bypass_failure(apt_output):
+    import contextlib
+    import io
+    import subprocess as real_subprocess
+    from types import SimpleNamespace
+    from cloud_network_benchmark.bootstrap import _prebuilt_package_setup_script
+
+    calls = []
+    def apt_error(argv, **kwargs):
+        calls.append(argv)
+        if argv[0] == "dpkg-query":
+            return SimpleNamespace(returncode=1, stdout="missing\n")
+        if argv[0] == "apt-cache":
+            return SimpleNamespace(returncode=0, stdout="build-essential:\n  Candidate: 12.9\n")
+        return SimpleNamespace(returncode=100, stdout=apt_output)
+
+    script = _prebuilt_package_setup_script(["build-essential"], 90)
+    source_text = script.split("\ntry:\n    sys.exit(main())", 1)[0]
+    ns = {}
+    exec(compile(source_text, "<prebuilt-package-script>", "exec"), ns)
+    ns["subprocess"] = SimpleNamespace(run=apt_error,
+        TimeoutExpired=real_subprocess.TimeoutExpired, PIPE=real_subprocess.PIPE,
+        STDOUT=real_subprocess.STDOUT)
+    ns["diagnostics"] = lambda *_args: None
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert ns["main"]() == 100
+
+    assert [argv[0] for argv in calls] == ["dpkg-query", "apt-cache", "apt-get"]
+    assert calls[2][-2:] == ["-y", "build-essential"]
+
+
+@pytest.mark.parametrize("cache_failure", [
+    "E: Unable to locate package build-essential\n",
+    "E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/b/build-essential.deb 404 Not Found [IP: 1.2.3.4 80]\n",
+])
+def test_prebuilt_cached_resolution_miss_uses_one_bounded_update_fallback(cache_failure):
+    import contextlib
+    import io
+    import subprocess as real_subprocess
+    from types import SimpleNamespace
+    from cloud_network_benchmark.bootstrap import _prebuilt_package_setup_script
+
+    calls = []
+    dpkg_queries = 0
+    installs = 0
+    def apt_sequence(argv, **kwargs):
+        nonlocal dpkg_queries, installs
+        calls.append((argv, kwargs))
+        if argv[0] == "dpkg-query":
+            dpkg_queries += 1
+            return SimpleNamespace(returncode=1, stdout="missing\n") if dpkg_queries == 1 else SimpleNamespace(
+                returncode=0, stdout="install ok installed\n")
+        if argv[0] == "apt-cache":
+            return SimpleNamespace(returncode=0, stdout="build-essential:\n  Candidate: 12.9\n")
+        if argv[-1] == "update":
+            return SimpleNamespace(returncode=0, stdout="indexes refreshed\n")
+        installs += 1
+        if installs == 1:
+            return SimpleNamespace(returncode=100, stdout=cache_failure)
+        return SimpleNamespace(returncode=0, stdout="installed\n")
+
+    script = _prebuilt_package_setup_script(["build-essential"], 90)
+    source_text = script.split("\ntry:\n    sys.exit(main())", 1)[0]
+    ns = {}
+    exec(compile(source_text, "<prebuilt-package-script>", "exec"), ns)
+    ns["subprocess"] = SimpleNamespace(run=apt_sequence,
+        TimeoutExpired=real_subprocess.TimeoutExpired, PIPE=real_subprocess.PIPE,
+        STDOUT=real_subprocess.STDOUT)
+    ns["diagnostics"] = lambda *_args: None
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert ns["main"]() == 0
+
+    assert [row[0][0] for row in calls] == [
+        "dpkg-query", "apt-cache", "apt-get", "apt-get", "apt-get", "dpkg-query"]
+    assert calls[2][0][-2:] == ["-y", "build-essential"]
+    assert calls[3][0][-1] == "update"
+    assert calls[4][0][-2:] == ["-y", "build-essential"]
+    assert all(row[1]["timeout"] <= 87 for row in calls)
+
+
+def test_prebuilt_cached_metadata_timeout_cannot_extend_original_update_deadline():
+    import contextlib
+    import io
+    import subprocess as real_subprocess
+    from types import SimpleNamespace
+    from cloud_network_benchmark.bootstrap import _prebuilt_package_setup_script
+
+    calls = []
+    def timed_metadata(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[0] == "dpkg-query":
+            return SimpleNamespace(returncode=1, stdout="missing\n")
+        assert argv[0] == "apt-cache"
+        raise real_subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"partial policy output")
+
+    script = _prebuilt_package_setup_script(["build-essential"], 90)
+    source_text = script.split("\ntry:\n    sys.exit(main())", 1)[0]
+    ns = {}
+    exec(compile(source_text, "<prebuilt-package-script>", "exec"), ns)
+    ns["subprocess"] = SimpleNamespace(run=timed_metadata,
+        TimeoutExpired=real_subprocess.TimeoutExpired, PIPE=real_subprocess.PIPE,
+        STDOUT=real_subprocess.STDOUT)
+    ticks = iter((100.0, 100.0, 100.0, 100.0, 187.0))
+    ns["time"] = SimpleNamespace(monotonic=lambda: next(ticks))
+    ns["diagnostics"] = lambda *_args: None
+    rendered = io.StringIO()
+    with contextlib.redirect_stdout(rendered):
+        assert ns["main"]() == 124
+
+    assert [row[0][0] for row in calls] == ["dpkg-query", "apt-cache"]
+    assert calls[1][1]["timeout"] == pytest.approx(87.0)
+    assert "[stage budget exhausted]" in rendered.getvalue()
+    assert "CNB_APT_RESULT=stage:update exit=124" in rendered.getvalue()
+
+
+@pytest.mark.parametrize("metadata_code,metadata_output", [
+    (0, "build-essential:\n  Candidate: (none)\npython3-venv:\n  Candidate: (none)\n"),
+    (2, "apt-cache policy failed\n"),
+    (0, "build-essential:\n  Candidate: 12.9\nbuild-essential:\n  Candidate: 12.10\npython3-venv:\n  Candidate: 3.12.3\n"),
+    (0, "build-essential:\n  Candidate: 12.9\n  Candidate: 12.10\npython3-venv:\n  Candidate: 3.12.3\n"),
+])
+def test_prebuilt_package_script_acquires_when_any_required_package_is_unverified(metadata_code, metadata_output):
+    import contextlib
+    import io
+    import subprocess as real_subprocess
+    from types import SimpleNamespace
+    from cloud_network_benchmark.bootstrap import _prebuilt_package_setup_script
+
+    script = _prebuilt_package_setup_script(["build-essential", "python3-venv"], 90)
+    source_text = script.split("\ntry:\n    sys.exit(main())", 1)[0]
+    calls = []
+    status_queries = 0
+    def verify_and_acquire(argv, **kwargs):
+        calls.append(argv)
+        if argv[0] == "dpkg-query":
+            nonlocal status_queries
+            status_queries += 1
+            if status_queries == 1:
+                return SimpleNamespace(returncode=0,
+                    stdout="install ok installed\ndeinstall ok config-files\n")
+            return SimpleNamespace(returncode=0,
+                stdout="install ok installed\ninstall ok installed\n")
+        if argv[0] == "apt-cache":
+            return SimpleNamespace(returncode=metadata_code, stdout=metadata_output)
+        return SimpleNamespace(returncode=0, stdout="ok\n")
+
+    ns = {}
+    exec(compile(source_text, "<prebuilt-package-script>", "exec"), ns)
+    ns["subprocess"] = SimpleNamespace(run=verify_and_acquire,
+        TimeoutExpired=real_subprocess.TimeoutExpired, PIPE=real_subprocess.PIPE,
+        STDOUT=real_subprocess.STDOUT)
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert ns["main"]() == 0
+
+    assert calls[0][0] == "dpkg-query"
+    assert calls[1][0] == "apt-cache"
+    assert calls[2][0] == "apt-get" and calls[2][-1] == "update"
+    assert calls[3][0] == "apt-get" and calls[3][-3:] == ["-y", "build-essential", "python3-venv"]
+    assert calls[4][0] == "dpkg-query"
+
+
 def test_prebuilt_package_script_timeout_is_reported_and_stops_before_install():
     import contextlib
     import io
@@ -417,18 +725,63 @@ def test_prebuilt_package_script_timeout_is_reported_and_stops_before_install():
     source_text = script.split("\ntry:\n    sys.exit(main())", 1)[0]
     calls = []
     def timeout_run(argv, **kwargs):
-        calls.append(argv)
-        raise real_subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"partial apt output")
+        calls.append((argv, kwargs))
+        if argv[0] == "dpkg-query":
+            return SimpleNamespace(returncode=1, stdout="required package missing\n")
+        if argv[0] == "apt-cache":
+            return SimpleNamespace(returncode=0, stdout="build-essential:\n  Candidate: (none)\n")
+        raise real_subprocess.TimeoutExpired(argv, kwargs["timeout"],
+            output=b"Hit:1 http://europe-north1.gce.archive.ubuntu.com/ubuntu noble InRelease\n"
+                   b"Ign:2 http://europe-north1.gce.archive.ubuntu.com/ubuntu noble/universe amd64 Packages\n")
     ns = {}
     exec(compile(source_text, "<prebuilt-package-script>", "exec"), ns)
     ns["subprocess"] = SimpleNamespace(run=timeout_run, TimeoutExpired=real_subprocess.TimeoutExpired,
                                        PIPE=real_subprocess.PIPE, STDOUT=real_subprocess.STDOUT)
+    ticks = iter((100.0, 100.0, 100.0, 100.0, 120.0))
+    ns["time"] = SimpleNamespace(monotonic=lambda: next(ticks))
     ns["diagnostics"] = lambda *_args: None
     rendered = io.StringIO()
     with contextlib.redirect_stdout(rendered):
         assert ns["main"]() == 124
-    assert len(calls) == 1 and calls[0][-1] == "update"
+    assert len(calls) == 3 and calls[0][0][0] == "dpkg-query" and calls[1][0][0] == "apt-cache"
+    assert calls[2][0][-1] == "update"
+    assert calls[0][1]["timeout"] == pytest.approx(87.0)
+    assert calls[1][1]["timeout"] == pytest.approx(87.0)
+    assert calls[2][1]["timeout"] == pytest.approx(67.0)
+    assert "Ign:2 http://europe-north1.gce.archive.ubuntu.com/ubuntu noble/universe amd64 Packages" in rendered.getvalue()
     assert "stage:update exit=124" in rendered.getvalue()
+
+
+@pytest.mark.parametrize("mode,expected_exit", [("timeout", 124), ("query_error", 2)])
+def test_prebuilt_prerequisite_check_failure_does_not_skip_or_outlive_budget(mode, expected_exit):
+    import contextlib
+    import io
+    import subprocess as real_subprocess
+    from types import SimpleNamespace
+    from cloud_network_benchmark.bootstrap import _prebuilt_package_setup_script
+
+    script = _prebuilt_package_setup_script(["build-essential"], 90)
+    source_text = script.split("\ntry:\n    sys.exit(main())", 1)[0]
+    calls = []
+    def failed_query(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if mode == "timeout":
+            raise real_subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"partial status output")
+        return SimpleNamespace(returncode=2, stdout="dpkg-query: database read failed\n")
+
+    ns = {}
+    exec(compile(source_text, "<prebuilt-package-script>", "exec"), ns)
+    ns["subprocess"] = SimpleNamespace(run=failed_query,
+        TimeoutExpired=real_subprocess.TimeoutExpired, PIPE=real_subprocess.PIPE,
+        STDOUT=real_subprocess.STDOUT)
+    ns["diagnostics"] = lambda *_args: None
+    rendered = io.StringIO()
+    with contextlib.redirect_stdout(rendered):
+        assert ns["main"]() == expected_exit
+
+    assert len(calls) == 1 and calls[0][0][0] == "dpkg-query"
+    assert calls[0][1]["timeout"] <= 87
+    assert f"CNB_APT_RESULT=stage:prerequisite_check exit={expected_exit}" in rendered.getvalue()
 
 
 def test_prebuilt_package_script_interruption_keeps_interrupted_status_without_install():
@@ -442,6 +795,10 @@ def test_prebuilt_package_script_interruption_keeps_interrupted_status_without_i
     calls = []
     def interrupted_run(argv, **kwargs):
         calls.append(argv)
+        if argv[0] == "dpkg-query":
+            return SimpleNamespace(returncode=1, stdout="required package missing\n")
+        if argv[0] == "apt-cache":
+            return SimpleNamespace(returncode=0, stdout="build-essential:\n  Candidate: (none)\n")
         raise KeyboardInterrupt()
     ns = {}
     source_text = script.split("\ntry:\n    sys.exit(main())", 1)[0]
@@ -452,7 +809,8 @@ def test_prebuilt_package_script_interruption_keeps_interrupted_status_without_i
     rendered = io.StringIO()
     with contextlib.redirect_stdout(rendered):
         assert ns["main"]() == 130
-    assert len(calls) == 1 and calls[0][-1] == "update"
+    assert len(calls) == 3 and calls[0][0] == "dpkg-query" and calls[1][0] == "apt-cache"
+    assert calls[2][-1] == "update"
     assert "CNB_APT_RESULT=stage:update exit=130" in rendered.getvalue()
     assert "CNB_DIAGNOSTICS_ERROR=RuntimeError" in rendered.getvalue()
 
@@ -468,13 +826,24 @@ def test_prebuilt_package_output_write_failure_preserves_apt_failure():
     source_text = script.split("\ntry:\n    sys.exit(main())", 1)[0]
     ns = {}
     exec(compile(source_text, "<prebuilt-package-script>", "exec"), ns)
-    ns["subprocess"] = SimpleNamespace(run=lambda *_args, **_kwargs: SimpleNamespace(
-        returncode=17, stdout="apt update failed"), TimeoutExpired=real_subprocess.TimeoutExpired,
+    calls = []
+    def fake_run(argv, **_kwargs):
+        calls.append(argv)
+        if argv[0] == "dpkg-query":
+            if sum(call[0] == "dpkg-query" for call in calls) == 1:
+                return SimpleNamespace(returncode=1, stdout="required package missing\n")
+            return SimpleNamespace(returncode=0, stdout="install ok installed\n")
+        if argv[0] == "apt-cache":
+            return SimpleNamespace(returncode=0, stdout="build-essential:\n  Candidate: (none)\n")
+        return SimpleNamespace(returncode=17, stdout="apt update failed")
+    ns["subprocess"] = SimpleNamespace(run=fake_run, TimeoutExpired=real_subprocess.TimeoutExpired,
         PIPE=real_subprocess.PIPE, STDOUT=real_subprocess.STDOUT)
     ns["emit_output"] = lambda _value: (_ for _ in ()).throw(OSError("report write failed"))
     ns["diagnostics"] = lambda *_args: None
     with contextlib.redirect_stdout(io.StringIO()):
         assert ns["main"]() == 17
+    assert [command[0] for command in calls] == ["dpkg-query", "apt-cache", "apt-get"]
+    assert calls[2][-1] == "update"
     diagnostic = ns["DIAGNOSTIC_PROGRAM"]
     assert "/etc/apt/sources.list.d/ubuntu.sources" in diagnostic
     assert 'getattr(os, "O_NOFOLLOW", 0)' in diagnostic and "read(65536)" in diagnostic
@@ -623,7 +992,8 @@ def test_prebuilt_bootstrap_timeout_keeps_both_role_evidence_and_cancels_followu
         def run(self, request):
             self.requests.append(request)
             if request.action_id.endswith("cloud-init"):
-                return result(request.action_id, "status: done")
+                from tests.fixtures.f02r.support import cloud_init_status_output
+                return result(request.action_id, cloud_init_status_output())
             if "listener-inspect-" in request.action_id:
                 return result(request.action_id, "LoadState=not-found")
             if request.action_id.endswith("prebuilt-packages"):
