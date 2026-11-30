@@ -10,6 +10,7 @@ import copy
 import hashlib
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -112,6 +113,7 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
         build_admission_request, load_initialized_campaign, load_runtime_config,
     )
     from cloud_network_benchmark.admission import load_cost_inputs
+    from tests.integration import test_f09_aws_runtime_factory as aws_fixture
     from tests.integration import test_f09_multi_provider_factory as lifecycle_fixture
     from decimal import Decimal, localcontext
 
@@ -155,7 +157,18 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
         batch_id=batch_id, scope_id=settings["ledger"]["scope_id"])
     now = datetime.now(timezone.utc).replace(microsecond=0)
     monkeypatch.setattr(lifecycle_fixture, "NOW", now)
+    monkeypatch.setattr(aws_fixture, "NOW", now)
     lifecycle_clock = lifecycle_fixture.Clock()
+    real_monotonic = time.monotonic
+    lifecycle_clock.utc_now = lambda: now + timedelta(seconds=lifecycle_clock._offset())
+    lifecycle_clock.monotonic = lambda: real_monotonic() + lifecycle_clock._offset()
+    original_clock_sleep = lifecycle_clock.sleep
+
+    def bounded_clock_sleep(seconds):
+        original_clock_sleep(seconds)
+        time.sleep(min(max(float(seconds), 0.0), 0.005))
+
+    lifecycle_clock.sleep = bounded_clock_sleep
     lifecycle_fixture._bridge_gcp_monotonic(monkeypatch, lifecycle_clock)
     start = now + timedelta(minutes=3)
     window = {"not_before_utc": start.isoformat(),
