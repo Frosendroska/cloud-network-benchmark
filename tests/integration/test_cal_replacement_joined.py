@@ -243,8 +243,13 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
         external_bytes = external_file.read_bytes()
         if hashlib.sha256(external_bytes).hexdigest() != external_sha:
             raise AssertionError("external-liability Source differs from its supplied digest")
+        external_payload = json.loads(external_bytes)
+        external_reference = {"path": str(external_file), "sha256": external_sha,
+            "official_urls": external_payload.get("official_urls"),
+            "checked_at": external_payload.get("checked_at"),
+            "valid_until": external_payload.get("valid_until")}
         card_data["external_liabilities"] = CheckedSource.model_validate(
-            json.loads(external_bytes)).model_dump(mode="json")
+            external_reference).model_dump(mode="json")
     card_data["cal_replacement_decision"] = {
         "schema_version": 1,
         "kind": "cal-replacement-financial-decision-v1",
