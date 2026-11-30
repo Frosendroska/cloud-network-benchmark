@@ -144,13 +144,13 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
     if (results_root == owning_repository or not results_root.is_relative_to(owning_repository)
             or not results_root.is_dir()):
         raise AssertionError("CAL joined results root must be a pre-created directory inside the owning repository")
+    if results_root.resolve(strict=True) != (owning_repository / "results").resolve(strict=True):
+        raise AssertionError("CAL joined results root must use the standard repository/results base")
     cursor = owning_repository
     for part in results_root.relative_to(owning_repository).parts:
         cursor = cursor / part
         if cursor.is_symlink():
             raise AssertionError("CAL joined results root must not traverse repository symlinks")
-    if any(results_root.iterdir()):
-        raise AssertionError("CAL joined results root must be empty before this generated run")
     ledger_path = state_root / "replacement-ledger.json"
     state_root.mkdir(mode=0o700)
     settings["backup_destination"] = str(temp_root / "exports")
@@ -246,8 +246,53 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
     settings_path = temp_root / "operator-settings.yaml"
     settings_path.write_text(yaml.safe_dump(settings, sort_keys=False), encoding="utf-8")
     draft_path = state_root / "replacement-draft.json"
-    stage = campaign_inputs.prepare_stage({"stage": "calibration"}, settings,
-        repository_root, state_root, results_root, lifecycle_clock, draft=True)
+    stage_clock_now = lifecycle_clock.utc_now().astimezone(timezone.utc)
+    expected_stage_id = None
+    exclusion_path = owning_repository / ".git" / "info" / "exclude"
+    if (exclusion_path.is_symlink() or not exclusion_path.is_file()
+            or (owning_repository / ".git").is_symlink()):
+        raise AssertionError("native joined fixture requires the owning repository's regular git exclude file")
+    real_uuid_module = campaign_inputs.uuid
+
+    class StageUuidProxy:
+        registered = False
+
+        def uuid4(self):
+            nonlocal expected_stage_id
+            value = real_uuid_module.uuid4()
+            if not self.registered:
+                self.registered = True
+                expected_stage_id = (f"calibration-{stage_clock_now:%Y%m%dT%H%M%SZ}-"
+                    f"{value.hex[:8]}")
+                generated_results = results_root / expected_stage_id
+                if generated_results.exists() or generated_results.is_symlink():
+                    raise AssertionError("generated CAL results path already exists")
+                pattern = f"/results/{expected_stage_id}/"
+                current = exclusion_path.read_bytes()
+                if pattern.encode() in current.splitlines():
+                    raise AssertionError("fresh generated CAL results exclusion unexpectedly exists")
+                with exclusion_path.open("ab") as stream:
+                    if current and not current.endswith(b"\n"):
+                        stream.write(b"\n")
+                    stream.write(pattern.encode("ascii") + b"\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            return value
+
+    campaign_inputs.uuid = StageUuidProxy()
+    try:
+        stage = campaign_inputs.prepare_stage({"stage": "calibration"}, settings,
+            repository_root, state_root, results_root,
+            type("FrozenStageClock", (), {"utc_now": staticmethod(lambda: stage_clock_now)})(),
+            draft=True)
+    finally:
+        campaign_inputs.uuid = real_uuid_module
+    if (stage.get("stage_id") != expected_stage_id
+            or Path(stage.get("results_root", "")).resolve(strict=False)
+                != results_root / str(expected_stage_id)
+            or not (exclusion_path.read_bytes().splitlines().count(
+                f"/results/{expected_stage_id}/".encode()) == 1)):
+        raise AssertionError("generated CAL results path and pre-write repository exclusion differ")
     cal_plan_path = repository_root / "plans/calibration.yaml"
     bundle = create_draft_bundle(plan={"plans": [{"path": str(cal_plan_path),
         "stage": "calibration"}], "batch_id": batch_id}, stages=[stage],
