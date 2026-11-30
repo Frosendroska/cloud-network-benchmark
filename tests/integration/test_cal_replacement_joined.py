@@ -52,6 +52,45 @@ def _source_ref(path: Path, expected_sha256: str) -> dict[str, str]:
     return ref
 
 
+def _write_synthetic_auxiliary_cleanup_card(stage: dict, root: Path,
+        *, created_at: datetime) -> Path | None:
+    """Use the generated exact CAL cohort scope for the TEMP cleanup fixture."""
+    scope_ref = stage.get("azure_auxiliary_cleanup_scope")
+    if not isinstance(scope_ref, dict):
+        return None
+    scope_path = Path(scope_ref["path"]).resolve(strict=True)
+    scope_bytes = scope_path.read_bytes()
+    scope_sha = hashlib.sha256(scope_bytes).hexdigest()
+    if scope_sha != scope_ref.get("sha256"):
+        raise AssertionError("generated Azure cleanup cohort scope changed")
+    scope = json.loads(scope_bytes)
+    card_path = Path(scope_ref["card_path"])
+    decision_path = root / "synthetic-azure-cleanup-decision.txt"
+    decision_path.write_text(
+        "SYNTHETIC OFFLINE TEST ONLY: no Azure cleanup authority\n",
+        encoding="utf-8")
+    card = {"schema_version": 1, "approval_status": "approved",
+        "action": "delete_exact_auto_created_network_watcher_and_empty_parent",
+        "profile": scope["profile"], "cohort_id": scope["cohort_id"],
+        "subscription_id": scope["subscription_id"], "region": scope["region"],
+        "resource_group_id": scope["resource_group_id"], "watcher_id": scope["watcher_id"],
+        "cohort_manifest_path": str(scope_path), "cohort_manifest_sha256": scope_sha,
+        "owners": scope["owners"],
+        "expected_watcher_create_caller": "00000000-0000-0000-0000-000000000001",
+        "expected_owned_write_caller": "00000000-0000-0000-0000-000000000002",
+        "maximum_leaf_deletes": 1, "maximum_group_deletes": 1,
+        "source_path": str(scope_path), "source_sha256": scope_sha,
+        "decision_source_path": str(decision_path),
+        "decision_source_sha256": hashlib.sha256(decision_path.read_bytes()).hexdigest(),
+        "approved_by": "synthetic-offline-test", "approved_at_utc": created_at.isoformat(),
+        "not_before_utc": (created_at - timedelta(minutes=1)).isoformat(),
+        "not_after_utc": (created_at + timedelta(hours=6)).isoformat()}
+    card_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    card_path.write_text(json.dumps(card, sort_keys=True) + "\n", encoding="utf-8")
+    card_path.chmod(0o600)
+    return card_path
+
+
 @pytest.mark.parametrize("scenario", ["healthy", "altered-plan", "failed-peer"],
     ids=["healthy-plan", "altered-plan", "failed-peer"])
 def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkeypatch,
@@ -172,7 +211,11 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
         output_path=draft_path,
         missing_prerequisites={stage["stage_id"]: stage.get("pending_prerequisites", [])},
         preparer=campaign_inputs.prepare_stage)
-    draft = load_and_verify_draft(draft_path)
+    cleanup_card_path = _write_synthetic_auxiliary_cleanup_card(stage,
+        temp_root, created_at=now)
+    draft = load_and_verify_draft(draft_path,
+        allow_frozen_auxiliary_cleanup_for=stage["stage_id"],
+        require_frozen_auxiliary_cleanup=False)
     if bundle.get("draft_sha256") != draft.get("draft_sha256"):
         raise AssertionError("public draft builder returned a different frozen draft")
     cal_stages = [row for row in draft["stages"] if row.get("stage") == "calibration"]
@@ -270,6 +313,18 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
     approval.update(confirmed=True, source=str(card_path),
         sha256=hashlib.sha256(card_path.read_bytes()).hexdigest())
     settings["approvals"]["paid_authorization"] = approval
+    # The protected NOT-READY settings deliberately omit these declarations.
+    # Keep activation's regular gate validation enabled with explicit local,
+    # non-operative test evidence; the genuine paid_acceptance Source remains
+    # the one supplied by the protected settings.
+    synthetic_gate_source = temp_root / "synthetic-offline-gate-input.txt"
+    synthetic_gate_source.write_text(
+        "SYNTHETIC OFFLINE TEST ONLY: no F10 qualification or quota approval\n",
+        encoding="utf-8")
+    for gate_name in ("f10_offline", "quota_review"):
+        settings["approvals"][gate_name] = {"confirmed": True,
+            "source": str(synthetic_gate_source),
+            "fields": {"fixture_scope": "synthetic-offline-test-only"}}
     settings_path.write_text(yaml.safe_dump(settings, sort_keys=False), encoding="utf-8")
 
     # Install the exact protected closed snapshot only in the disposable
