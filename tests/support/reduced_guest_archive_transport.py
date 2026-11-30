@@ -145,12 +145,17 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
                 "capabilities=" + ",".join(receipt["capabilities"]), ""))
             origin = {"schema": "CNB_PREBUILT_V1", "origin": "controller-prebuilt",
                 "tool": tool, "role": role, "binary_sha256": receipt["binary_sha256"],
+                "build_host": {key: receipt[key] for key in ("c_compiler_version",
+                    "cxx_compiler_version", "c_target_triple", "cxx_target_triple")},
                 "bundle_sha256": bundle.sha256,
                 "bundle_artifact_id": "f02r-controller-prebuilt-bundle",
                 "controller_receipt": receipt,
                 "guest_verification": {"binary_sha256": receipt["binary_sha256"],
                     "binary_version": version,
-                    "binary_path": f"{config.install_prefix}/bin/{tool}"}}
+                    "binary_path": f"{config.install_prefix}/bin/{tool}",
+                    "elf_header": "ELF Header: Class: ELF64; Machine: Advanced Micro Devices X86-64",
+                    "guest_glibc": "ldd (Ubuntu GLIBC 2.39-0ubuntu8)",
+                    "guest_dependencies": "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6"}}
             modes = ({"server": "Usage: sockperf server -i -p",
                 "under-load": "Usage: sockperf under-load -i -p --full-rtt --no-rdtsc --full-log"}
                 if tool == "sockperf" else {})

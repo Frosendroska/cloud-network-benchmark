@@ -641,6 +641,23 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
             or capsule.get("status") != "archive_pending_replay"
             or set(capsule.get("providers", [])) != {"aws", "azure", "gcp"}):
         raise AssertionError("CAL lifecycle did not persist the actual three-provider replay capsule")
+    parent_manifest = json.loads(Path(capsule["parent_manifest_path"]).read_bytes())
+    replay_campaign_id = str(parent_manifest.get("campaign_id", ""))
+    if not replay_campaign_id:
+        raise AssertionError("replay capsule parent manifest has no campaign identity")
+    replay_output = owning_repository / "results" / "analysis" / "archive-replays" / replay_campaign_id
+    if replay_output.exists() or replay_output.is_symlink():
+        raise AssertionError("generated CAL archive replay output already exists")
+    replay_exclusion = f"/results/analysis/archive-replays/{replay_campaign_id}/"
+    exclude_bytes = exclusion_path.read_bytes()
+    if replay_exclusion.encode() in exclude_bytes.splitlines():
+        raise AssertionError("fresh archive replay exclusion unexpectedly exists")
+    with exclusion_path.open("ab") as stream:
+        if exclude_bytes and not exclude_bytes.endswith(b"\n"):
+            stream.write(b"\n")
+        stream.write(replay_exclusion.encode("ascii") + b"\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     archive = settings["archive_sink"]
     entry_staging = Path(archive["staging_directory"]) / "CAL-S1"
     entry_restore = Path(archive["restore_path"]) / "CAL-S1"
