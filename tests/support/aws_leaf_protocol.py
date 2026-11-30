@@ -222,6 +222,11 @@ class AwsLeafProtocol:
                 raise ValueError("AWS cancel request differs from its actual start identity")
             started["cancelled"] = True
             return self._source_result(self._source.run(request))
+        if request.action_id.startswith("aws-expiry-role-absence-"):
+            # After the production safety destroy, preserve the existing
+            # typed NoSuchEntity response instead of the earlier live-role
+            # permissions-boundary readback.
+            return self._source_result(self._source.run(request))
         if (len(request.argv) >= 3 and Path(request.argv[0]).name == "aws"
                 and request.argv[1:3] == ["iam", "get-role"]):
             argv = request.argv
