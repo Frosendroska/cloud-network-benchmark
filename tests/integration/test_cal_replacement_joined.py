@@ -170,7 +170,22 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
 
     lifecycle_clock.sleep = bounded_clock_sleep
     lifecycle_fixture._bridge_gcp_monotonic(monkeypatch, lifecycle_clock)
-    start = now + timedelta(minutes=3)
+    from cloud_network_benchmark.providers import aws as aws_provider
+
+    class AwsMonotonicBridge:
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        @staticmethod
+        def monotonic():
+            return lifecycle_clock.monotonic()
+
+    # Keep AWS's module-local monotonic reads on the same bounded epoch as
+    # lifecycle reservation evidence, without changing stdlib time globally.
+    monkeypatch.setattr(aws_provider, "time", AwsMonotonicBridge())
+    # Start promptly so the prepared workflow cap anchor is not artificially
+    # moved into the future while the supervisor advances its bounded clock.
+    start = now + timedelta(seconds=5)
     window = {"not_before_utc": start.isoformat(),
         "not_after_utc": (start + timedelta(hours=5)).isoformat()}
     cal_inputs = settings["stage_inputs"]["calibration"]
@@ -380,6 +395,7 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
         router._remote_for = one_peer_fails_after_a_real_measurement
     router.install_hook_observers(monkeypatch, lifecycle_adapters)
     plan_protocol = ReducedPlanProtocol(repository_root)
+    rejected_plan_scopes = []
     if scenario == "altered-plan":
         original_document = plan_protocol._document
 
@@ -394,6 +410,21 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
             return document
 
         monkeypatch.setattr(plan_protocol, "_document", document_with_unsafe_resource)
+        original_validate_scope = terraform_plan.validate_scope
+
+        def observe_actual_unsafe_scope(plan, provider, root, variables):
+            addresses = [row.get("address") for row in plan.get("resource_changes", [])
+                if isinstance(row, dict)]
+            try:
+                return original_validate_scope(plan, provider, root, variables)
+            except terraform_plan.PlanReviewError as exc:
+                if "google_compute_instance.cnb_unsafe_extra" in addresses:
+                    rejected_plan_scopes.append({"provider": provider,
+                        "root": Path(root).name, "addresses": addresses,
+                        "reason": str(exc)})
+                raise
+
+        monkeypatch.setattr(terraform_plan, "validate_scope", observe_actual_unsafe_scope)
     router.install_plan_protocol(plan_protocol)
     router.install_command_boundary(monkeypatch)
     class TrackingFakeGCS(FakeGCS):
@@ -435,9 +466,16 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
         activation_error = exc
     cli_boundary.join_all(timeout=180.0)
     if scenario == "altered-plan":
-        if activation_error is None and not any(
-                process.returncode not in (None, 0) for process in cli_boundary.processes):
-            raise AssertionError("altered Terraform plan was not rejected")
+        assert len(rejected_plan_scopes) == 1, (
+            "the actual GCP saved-plan validator did not inspect/reject the injected resource")
+        rejected = rejected_plan_scopes[0]
+        assert rejected["provider"] == "gcp" and rejected["root"] == "pair"
+        assert "resource address scope" in rejected["reason"]
+        assert "google_compute_instance.cnb_unsafe_extra" in rejected["addresses"]
+        assert any(request.action_id.startswith("gcp-") and request.action_id.endswith("-plan")
+            for request in router.requests), "the actual GCP saved-plan request was never routed"
+        assert any(request.action_id.startswith("gcp-") and request.action_id.endswith("-show")
+            for request in router.requests), "the actual GCP saved-plan JSON was never inspected"
         gcp_apply = [request for request in router.requests
             if request.action_id.startswith("gcp-") and "apply" in request.argv]
         if gcp_apply:
