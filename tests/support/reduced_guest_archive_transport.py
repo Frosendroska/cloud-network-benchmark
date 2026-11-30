@@ -149,6 +149,31 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
 
     def run(self, request):
         action = request.action_id
+        if action.startswith("f02r-vm_") and action.endswith("-bundle-identity-preflight"):
+            match = re.fullmatch(
+                r"f02r-(vm_[ab])-(sockperf|iperf3)-bundle-identity-preflight", action)
+            if match is None:
+                raise ValueError("prebuilt identity preflight has an unexpected action identity")
+            role, tool = match.groups()
+            config = getattr(self, "cal_bootstrap_config", None)
+            if config is None or config.prebuilt_bundle is None:
+                raise ValueError("prebuilt identity preflight has no frozen bundle configuration")
+            source = next((row for row in config.sources if row.tool == tool), None)
+            if source is None:
+                raise ValueError("prebuilt identity preflight tool is absent from the frozen bundle config")
+            from cloud_network_benchmark.bootstrap import _identity_preflight_script
+            expected = ["sh", "-c", _identity_preflight_script(source, config)]
+            if shlex.split(request.argv[-1]) != expected:
+                raise ValueError("prebuilt identity request differs from the frozen source and bundle selection")
+            binary = f"{config.install_prefix}/bin/{tool}"
+            marker = f"{config.install_prefix}/.f02r-{tool}.identity"
+            # The fake guest begins with an empty cache. Preserve a conflict if
+            # a prior fake action actually populated either selected path.
+            cached_paths = self.remote_files.setdefault(role, {})
+            stdout = ("present" if binary in cached_paths or marker in cached_paths
+                else "missing")
+            self.actions.append(action)
+            return self._command_result(request, stdout=stdout)
         if action == "f02r-vm_b-cloud-init" and self.azure_recoverable_cloud_init is not None:
             state = self.azure_recoverable_cloud_init
             with state["lock"]:

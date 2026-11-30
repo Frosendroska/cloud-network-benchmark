@@ -383,16 +383,17 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
 
     router = ReducedCommandRouter(remote_root=temp_root / "native-guest-fixtures",
         repository_root=repository_root, clock=lifecycle_clock)
-    if scenario == "failed-peer":
-        original_remote_for = router._remote_for
+    original_remote_for = router._remote_for
 
-        def one_peer_fails_after_a_real_measurement(provider, run_id, deployment_id):
-            responder = original_remote_for(provider, run_id, deployment_id)
-            if provider == "aws":
-                responder.partial_after_first_unit = True
-            return responder
+    def bind_frozen_bootstrap_and_failure(provider, run_id, deployment_id):
+        responder = original_remote_for(provider, run_id, deployment_id)
+        if hasattr(router, "cal_bootstrap_config"):
+            responder.cal_bootstrap_config = router.cal_bootstrap_config
+        if scenario == "failed-peer" and provider == "aws":
+            responder.partial_after_first_unit = True
+        return responder
 
-        router._remote_for = one_peer_fails_after_a_real_measurement
+    router._remote_for = bind_frozen_bootstrap_and_failure
     router.install_hook_observers(monkeypatch, lifecycle_adapters)
     plan_protocol = ReducedPlanProtocol(repository_root)
     rejected_plan_scopes = []
@@ -449,9 +450,24 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
     def runtime_loader(*args, **kwargs):
         loaded = original_runtime_loader(*args, **kwargs)
         loaded["sleep"] = lifecycle_clock.sleep
+        router.cal_bootstrap_config = loaded["access"]["bootstrap"]
         return loaded
 
     monkeypatch.setattr(lifecycle_cli, "load_runtime_config", runtime_loader)
+    from cloud_network_benchmark.providers.aws import AwsProviderDriver
+    aws_creation_errors = []
+    original_aws_provision = AwsProviderDriver.provision
+
+    def capture_aws_provision_error(driver, deployment):
+        try:
+            return original_aws_provision(driver, deployment)
+        except Exception as exc:
+            aws_creation_errors.append({"type": type(exc).__name__,
+                "category": getattr(exc, "category", None),
+                "action_id": getattr(exc, "action_id", None), "message": str(exc)})
+            raise
+
+    monkeypatch.setattr(AwsProviderDriver, "provision", capture_aws_provision_error)
     def forbidden_review(*_args, **_kwargs):
         raise AssertionError("CAL replacement called manual plan review")
     monkeypatch.setattr(terraform_plan, "await_review", forbidden_review)
@@ -465,6 +481,8 @@ def test_cal_replacement_generated_public_join(repository_root, tmp_path, monkey
     except BaseException as exc:
         activation_error = exc
     cli_boundary.join_all(timeout=180.0)
+    if aws_creation_errors:
+        raise AssertionError(f"actual AWS provision failed: {aws_creation_errors}")
     if scenario == "altered-plan":
         assert len(rejected_plan_scopes) == 1, (
             "the actual GCP saved-plan validator did not inspect/reject the injected resource")
