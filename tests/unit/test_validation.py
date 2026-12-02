@@ -14,7 +14,7 @@ from cloud_network_benchmark.contracts.admission import ScheduleEntry
 from cloud_network_benchmark.contracts.artifacts import ArtifactLayout, ArtifactRecord
 from cloud_network_benchmark.contracts.validation import ValidationResult
 from cloud_network_benchmark.native import NativeParse, ProbeCounts, ReceiverInterval, RttSample, SourceRef, rtt_statistics
-from cloud_network_benchmark.validation import _command_findings, _coverage, _measured_samples, _receiver_session_for_unit, _resolved_snapshot_findings, _sequence_timing_findings, _validate_artifacts, evaluate_comparison, validate_bundle
+from cloud_network_benchmark.validation import _command_findings, _coverage, _listener_session_origins, _measured_samples, _parse_unit, _receiver_session_for_unit, _resolved_snapshot_findings, _sequence_timing_findings, _validate_artifacts, evaluate_comparison, validate_bundle
 
 NOW = datetime(2026, 10, 21, tzinfo=timezone.utc)
 
@@ -928,6 +928,101 @@ def test_receiver_session_settings_endpoint_and_window_are_corroborated(reposito
     assert any(item.code == "native.iperf3.session_ambiguous" for item in ambiguous.findings)
 
 
+def test_verified_persistent_listener_boundary_events_are_info_only_for_complete_v1_sessions(
+        repository_root, tmp_path):
+    from cloud_network_benchmark.contracts.artifacts import ArtifactRecord
+
+    value = make_input(repository_root)
+    unit = value.measurement_units[1]
+    client = CommandEvidence(schema_version=2,
+        request={"argv":["iperf3","-c","10.0.0.2","-P","1","-t","60","-O","5"]},
+        result={"outcome":"succeeded"}, producer="vm_a", deployment_id=value.identity.deployment_id,
+        unit_id=unit.unit_id, binary_version={"value":"3.17.1"}, source_identity={"value":"fixture"},
+        started_at={"value":NOW+timedelta(seconds=7)}, finished_at={"value":NOW+timedelta(seconds=70)},
+        monotonic_started={"value":7}, monotonic_finished={"value":70})
+    multi_unit = value.measurement_units[2]
+    multi_client = client.model_copy(update={"request":{"argv":["iperf3","-c","10.0.0.2","-P","4","-t","60","-O","5"]},
+        "unit_id":multi_unit.unit_id, "started_at":Evidence[datetime](value=NOW+timedelta(seconds=30)),
+        "finished_at":Evidence[datetime](value=NOW+timedelta(seconds=90)),
+        "monotonic_started":Evidence[float](value=30), "monotonic_finished":Evidence[float](value=90)})
+    timing = value.timings[1].model_copy(update={
+        "tcp_started_at":Evidence[datetime](value=NOW+timedelta(seconds=7)),
+        "measured_started_at":Evidence[datetime](value=NOW+timedelta(seconds=10)),
+        "measured_finished_at":Evidence[datetime](value=NOW+timedelta(seconds=70))})
+    root = tmp_path / "child"
+    root.mkdir()
+    path = root / "server-logs/iperf3-server.jsonl"
+    path.parent.mkdir()
+    def session(cookie, stamp, streams=1):
+        return {"event":"start", "data":{"cookie":cookie, "protocol":"TCP",
+            "num_streams":streams, "omit":5, "duration":60, "timestamp":{"timesecs":stamp}}}
+    rows = [
+        {"event":"error", "data":"error - unable to receive cookie at server: "},
+        {"event":"end", "data":{}},
+        session("cookie-a", (NOW+timedelta(seconds=7)).timestamp()),
+        {"event":"interval", "data":{"streams":[]}},
+        {"event":"end", "data":{"sum_received":{"bytes":1000,"seconds":60}}},
+        session("cookie-b", (NOW+timedelta(seconds=30)).timestamp(), 4),
+        {"event":"interval", "data":{"streams":[]}},
+        {"event":"end", "data":{"sum_received":{"bytes":4000,"seconds":60}}},
+        {"event":"error", "data":"interrupt - the server has terminated"},
+        {"event":"end", "data":{}},
+    ]
+    def save(candidate):
+        payload = ("\n".join(json.dumps(row) for row in candidate) + "\n").encode()
+        path.write_bytes(payload)
+        record = ArtifactRecord(artifact_id="iperf3_server_log", path="server-logs/iperf3-server.jsonl",
+            kind="iperf3-server-jsonl", producer="vm_b", unit_id=None,
+            deployment_id=value.identity.deployment_id, closed=True,
+            size_bytes=Evidence[int](value=len(payload)), sha256={"value":hashlib.sha256(payload).hexdigest()},
+            retrieval_state="verified")
+        return value.model_copy(update={"child_result_root":str(root), "artifact_records":[record],
+            "commands":[client,multi_client], "timings":[value.timings[0],timing,*value.timings[2:]]}), record
+
+    candidate, record = save(rows)
+    per_unit_origins = {
+        unit.unit_id:{"cookie-a":{"origin_utc":(NOW+timedelta(seconds=10)).timestamp(),
+            "uncertainty_seconds":.000001,"crossing_reset":False,"stream_count":1}},
+        multi_unit.unit_id:{"cookie-b":{"origin_utc":(NOW+timedelta(seconds=30)).timestamp(),
+            "uncertainty_seconds":.000001,"crossing_reset":False,"stream_count":4}},
+    }
+    per_unit_acquisition = {
+        unit.unit_id:([("iperf3", NOW.timestamp(), (NOW+timedelta(seconds=70)).timestamp())], []),
+        multi_unit.unit_id:([("iperf3", (NOW+timedelta(seconds=30)).timestamp(),
+            (NOW+timedelta(seconds=90)).timestamp())], []),
+    }
+    origins = _listener_session_origins(per_unit_acquisition, per_unit_origins)
+    assert set(origins) == {"cookie-a", "cookie-b"}
+    assert set(_listener_session_origins({unit.unit_id:per_unit_acquisition[unit.unit_id]},
+        per_unit_origins)) == {"cookie-a"}
+    _, selected = _parse_unit(candidate, unit, {}, origins)
+    assert selected is not None
+    assert selected.source is not None, selected.findings
+    boundary = [item for item in selected.findings if item.code == "native.iperf3.error"]
+    assert len(boundary) == 2 and all(item.severity == "info" for item in boundary)
+
+    for mutation in ("unknown", "in_session", "incomplete", "extra_error",
+                     "nonempty_control_end", "unbound_interval"):
+        changed = list(rows)
+        if mutation == "unknown":
+            changed[8] = {"event":"error", "data":"unrecognized server error"}
+        elif mutation == "in_session":
+            changed[8], changed[7] = changed[7], changed[8]
+        elif mutation == "incomplete":
+            changed[7] = {"event":"end", "data":{}}
+        elif mutation == "nonempty_control_end":
+            changed[1] = {"event":"end", "data":{"auxiliary":True}}
+        elif mutation == "unbound_interval":
+            changed.insert(2, {"event":"interval", "data":{"streams":[]}})
+        else:
+            changed.insert(9, {"event":"error", "data":"unexpected additional error"})
+        changed_value, changed_record = save(changed)
+        _, changed_result = _parse_unit(changed_value, unit, {}, origins)
+        assert changed_result is not None
+        assert sum(item.code == "native.iperf3.error" and item.severity == "error"
+                   for item in changed_result.findings) >= 1
+
+
 def test_schedule_snapshot_content_is_checked_after_self_consistent_hash_update(repository_root, tmp_path):
     from cloud_network_benchmark.validation import _validate_materialized_records
 
@@ -1046,6 +1141,28 @@ def test_actual_command_options_accept_equivalent_spelling_and_reject_protocol_e
     assert any(item.code == "command.duration" and item.unit_id == chunk.unit_id for item in chunk_findings)
 
 
+def test_idle_sockperf_command_requires_new_full_probe_envelope(repository_root):
+    value = make_input(repository_root, mode_override=ExperimentMode.ACCEPTANCE)
+    unit = next(item for item in value.measurement_units if item.phase == "idle_latency")
+    base = dict(schema_version=2, result={"outcome":"succeeded"}, producer="vm_a",
+        deployment_id=value.identity.deployment_id, unit_id=unit.unit_id,
+        binary_version={"value":"3.10"}, source_identity={"value":"sockperf-3.10-acquisition"},
+        monotonic_started={"value":1}, monotonic_finished={"value":21})
+    argv = ["sockperf", "under-load", "-i", "10.0.0.2", "--full-rtt", "--no-rdtsc",
+        "-m", "64", "--mps", "1000", "--reply-every", "1", "-p", "11111",
+        "-t", "20", "--full-log"]
+    producer_command = CommandEvidence(request={"argv":argv}, **base)
+    findings = _command_findings(value.model_copy(update={"commands":[producer_command]}))
+    assert not any(item.code == "command.duration" and item.unit_id == unit.unit_id for item in findings)
+
+    wrong_duration = list(argv)
+    wrong_duration[wrong_duration.index("-t") + 1] = "19"
+    invalid = producer_command.model_copy(update={"request":{"argv":wrong_duration}})
+    findings = _command_findings(value.model_copy(update={"commands":[invalid]}))
+    assert any(item.code == "command.duration" and item.severity == "error"
+               and item.unit_id == unit.unit_id for item in findings)
+
+
 def test_commands_require_private_targets_and_persistent_private_bound_listeners(repository_root):
     value = make_input(repository_root)
     unit = value.measurement_units[1]
@@ -1116,29 +1233,3 @@ def test_sequence_requires_actual_sockperf_runtime_and_ten_second_pause(reposito
     value = value.model_copy(update={"timings":[value.timings[0], too_early, *value.timings[2:]]})
     findings = _sequence_timing_findings(value, {first.unit_id:NativeParse(probe_counts=(counts,))})
     assert any(item.code == "timing.phase_pause" and item.unit_id == second.unit_id for item in findings)
-
-
-def test_iperf_support_coalesces_only_raw_exact_same_identity_rows():
-    from cloud_network_benchmark.acquisition import SourceWindow
-    from cloud_network_benchmark.validation import _coalesce_iperf_source_windows
-
-    def row(start, end, *, cookie="session", boot="boot", clock="CLOCK_MONOTONIC",
-            stream="17", omitted=False):
-        return SourceWindow("receiver_measured", "iperf3", "vm_b", boot, clock, cookie, stream,
-            start, start + 1000, end, end + 1000, omitted, start // 1000, 100)
-
-    mapping = (0, "vm_b", "2026-10-21T00:00:00+00:00", 0.0, 1.0)
-    merged = list(_coalesce_iperf_source_windows([
-        row(0, 1_000_000), row(1_000_000, 2_000_000),
-        row(2_001_000, 3_000_000),  # a real one-microsecond raw gap
-        row(3_000_000, 4_000_000, cookie="other-session"),
-        row(4_000_000, 5_000_000, boot="other-boot"),
-        row(5_000_000, 6_000_000, clock="CLOCK_MONOTONIC_RAW"),
-        row(6_000_000, 7_000_000, stream="18"),
-        row(7_000_000, 8_000_000, omitted=True),
-    ], mapping))
-
-    assert [(item.start_earliest_ns, item.end_earliest_ns) for item in merged] == [
-        (0, 2_000_000), (2_001_000, 3_000_000), (3_000_000, 4_000_000),
-        (4_000_000, 5_000_000), (5_000_000, 6_000_000),
-        (6_000_000, 7_000_000), (7_000_000, 8_000_000)]

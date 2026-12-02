@@ -85,7 +85,7 @@ class SourceBuild(StrictModel):
                 "a35a1daf310551b9f675af4fb7d95a6a10389fda4c7605d70a21554be0773f8e", "sockperf-"),
             "2acfcfe94e928e74542c9f107e02aa6dd4748a79": (
                 "tool_patches/iperf-3.17.1-acquisition.patch",
-                "11b96daadb4a1f17dc24376bb3d0d7feec330efeedc550b1979b1566e9b81661",
+                "0289cff268d6baba375d519d4643afc92f4f54fc482b64455ec6588d49556fa7",
                 "d6b4d2c7b20157c5b7fbd2de66f22bd3428958b5f2e28899151b6e22745886fe", "iperf-"),
         }
         expected_prefix = "sockperf-" if self.tool == "sockperf" else "iperf-"
@@ -674,10 +674,80 @@ def _sha256sum_output(text: str, expected_path: str) -> str | None:
 
 
 def render_commands(config: BootstrapConfig, role: str) -> List[List[str]]:
-    commands: List[List[str]] = [["cloud-init", "status", "--wait"]]
+    commands: List[List[str]] = [["cloud-init", "status", "--wait", "--format", "json"]]
     for source in config.sources:
         commands.extend(_recipe(source, config))
     return commands
+
+
+def _cloud_init_status(stdout: str) -> str | None:
+    """Validate cloud-init's JSON envelope and bounded recoverable diagnostics."""
+    if not isinstance(stdout, str) or len(stdout.encode("utf-8")) > 131072:
+        return None
+    try:
+        parsed = json.loads(stdout)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    required = {"datasource", "boot_status_code", "status", "extended_status",
+        "detail", "errors", "recoverable_errors", "last_update"}
+    enabled_codes = {"enabled-by-generator", "enabled-by-kernel-command-line", "enabled-by-sysvinit"}
+    if (not isinstance(parsed, dict) or not required.issubset(parsed) or
+        parsed["status"] != "done" or not isinstance(parsed["boot_status_code"], str) or
+        parsed["boot_status_code"] not in enabled_codes or
+        not isinstance(parsed["extended_status"], str) or
+        not isinstance(parsed["last_update"], str) or not parsed["last_update"] or
+        not isinstance(parsed["detail"], str) or not parsed["detail"] or
+        (parsed["datasource"] is not None and not isinstance(parsed["datasource"], str)) or
+        not isinstance(parsed["errors"], list) or len(parsed["errors"]) > 32 or
+        any(not isinstance(item, str) or not item or len(item) > 512 for item in parsed["errors"]) or
+        not isinstance(parsed["recoverable_errors"], dict) or len(parsed["recoverable_errors"]) > 16):
+        return None
+    def valid_recoverables(value: Any) -> bool:
+        return (isinstance(value, dict) and len(value) <= 16 and
+            all(isinstance(key, str) and key and len(key) <= 128 and
+                isinstance(items, list) and items and len(items) <= 16 and
+                all(isinstance(item, str) and item and len(item) <= 512 for item in items)
+                for key, items in value.items()))
+
+    recoverable = parsed["recoverable_errors"]
+    if not valid_recoverables(recoverable):
+        return None
+    stage_errors = []
+    stage_recoverable: dict[str, list[str]] = {}
+    stage_fields = [(key, value) for key, value in parsed.items() if key not in required]
+    if len(stage_fields) > 32:
+        return None
+    for key, value in stage_fields:
+        if key == "stage":
+            if value is not None:
+                return None
+            continue
+        if not isinstance(key, str) or not key or not isinstance(value, dict):
+            return None
+        errors = value.get("errors", [])
+        stage_warnings = value.get("recoverable_errors", {})
+        if (not isinstance(errors, list) or len(errors) > 32 or
+            any(not isinstance(item, str) or not item or len(item) > 512 for item in errors) or
+            not valid_recoverables(stage_warnings)):
+            return None
+        stage_errors.extend(errors)
+        for name, items in stage_warnings.items():
+            stage_recoverable.setdefault(name, []).extend(items)
+    if (stage_errors != parsed["errors"] or stage_recoverable != recoverable or parsed["errors"] or
+        sum(len(key) + sum(len(item) for item in items)
+            for key, items in recoverable.items()) > 8192):
+        return None
+    if not recoverable and parsed["extended_status"] == "done":
+        return "complete"
+    if recoverable and parsed["extended_status"] == "degraded done":
+        return "recoverable"
+    return None
+
+
+def _cloud_init_status_accepted(stdout: str, result: Any) -> bool:
+    status = _cloud_init_status(stdout)
+    return ((status == "complete" and result.outcome == CommandOutcome.SUCCEEDED and result.exit_code == 0) or
+        (status == "recoverable" and result.outcome == CommandOutcome.FAILED and result.exit_code == 2))
 
 
 def _failure_result(connection, actions, vm, request, result, category, message, builds, listeners):
@@ -888,7 +958,7 @@ try:
 except Exception as exc:
     print("CNB_SECURITY_ENDPOINT_OBSERVATION_ERROR=" + type(exc).__name__)
 '''
-    return f'''import json, re, subprocess, sys, time
+    return f'''import json, os, re, subprocess, sys, time
 PACKAGES = json.loads({package_json!r})
 OUTER_TIMEOUT = {timeout_literal}
 DIAGNOSTIC_PROGRAM = {diagnostic_program!r}
@@ -952,6 +1022,105 @@ def run_stage(stage, args, deadline):
         return 124, (exc.stdout or b"") + (exc.stderr or b"") + b"\\n[apt stage timed out]\\n"
     except Exception as exc:
         return 127, "[apt invocation failed: " + type(exc).__name__ + "]"
+def prerequisites_already_installed(deadline):
+    if not PACKAGES:
+        say("CNB_APT_PREREQUISITES=none-requested")
+        return True, 0
+    command = ["dpkg-query", "--show", "--showformat=${{Status}}\\\\n", "--", *PACKAGES]
+    say("CNB_APT_STAGE=prerequisite_check COMMAND=" + json.dumps(command, separators=(",", ":")))
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return False, 124
+    try:
+        completed = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=left, check=False)
+    except KeyboardInterrupt:
+        return False, 130
+    except subprocess.TimeoutExpired:
+        return False, 124
+    except Exception:
+        return False, 127
+    states = (completed.stdout or "").splitlines()
+    installed = (completed.returncode == 0 and len(states) == len(PACKAGES)
+                 and all(state == "install ok installed" for state in states))
+    if installed:
+        say("CNB_APT_PREREQUISITES=already-installed")
+        return True, 0
+    if completed.returncode not in (0, 1):
+        return False, completed.returncode
+    say("CNB_APT_PREREQUISITES=acquisition-required-or-unverified")
+    return False, None
+def cached_candidates_available(deadline):
+    if not PACKAGES:
+        return True, None
+    command = ["apt-cache", "policy", *PACKAGES]
+    say("CNB_APT_STAGE=cached_metadata_check COMMAND=" + json.dumps(command, separators=(",", ":")))
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return False, None
+    try:
+        completed = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=left, check=False,
+                                   env={{**os.environ, "LC_ALL": "C"}})
+    except Exception:
+        return False, None
+    if completed.returncode != 0:
+        return False, None
+    candidates = {{}}
+    seen_packages = set()
+    current = None
+    for line in (completed.stdout or "").splitlines():
+        if line and not line[0].isspace() and line.endswith(":"):
+            current = line[:-1]
+            if current in PACKAGES:
+                if current in seen_packages:
+                    return False, None
+                seen_packages.add(current)
+            continue
+        if current in PACKAGES:
+            match = re.fullmatch(r"\\s+Candidate:\\s+(\\S+)", line)
+            if match:
+                if current in candidates:
+                    return False, None
+                candidates[current] = match.group(1)
+    return (len(seen_packages) == len(PACKAGES) and len(candidates) == len(PACKAGES)
+            and all(value != "(none)" for value in candidates.values())), None
+def verify_installed_after_install(deadline):
+    installed, code = prerequisites_already_installed(deadline)
+    if installed:
+        return 0
+    return code if code is not None else 1
+def install_from_cached_metadata(deadline):
+    code, output = run_stage("cached_install", [*APT_OPTIONS, "install", "-y", *PACKAGES], deadline)
+    try:
+        emit_output(output)
+    except Exception:
+        pass
+    if code == 0:
+        verify_code = verify_installed_after_install(deadline)
+        if verify_code != 0:
+            say("CNB_APT_RESULT=stage:post_install_verification exit=" + str(verify_code))
+        return verify_code, False
+    text = output.decode("utf-8", "replace") if isinstance(output, bytes) else (output or "")
+    errors = [line.strip() for line in text.splitlines() if re.match(r"(?i)^\\s*E:", line)]
+    fatal_trust_error = re.search(
+        r"(?i)hash sum mismatch|no_pubkey|badsig|expkeysig|unauthenticated|not signed|signature verification failed|signatures? could not be verified",
+        text)
+    recognized_errors = [
+        re.fullmatch(r"(?i)E:\\s*Unable to locate package\\s+[A-Za-z0-9][A-Za-z0-9+.-]{{0,63}}", line)
+        or re.fullmatch(r"(?i)E:\\s*Package '[A-Za-z0-9][A-Za-z0-9+.-]{{0,63}}' has no installation candidate", line)
+        or re.fullmatch(r"(?i)E:\\s*Failed to fetch https?://\\S+ 404 Not Found(?: \\[IP: [A-Fa-f0-9:.]+ \\d+\\])?", line)
+        for line in errors]
+    cache_miss = (code == 100 and not fatal_trust_error and bool(errors) and all(recognized_errors)
+        and any(re.search(r"(?i)Unable to locate package|has no installation candidate", line) for line in errors))
+    stale_archive = (code == 100 and not fatal_trust_error and bool(errors) and all(recognized_errors)
+        and any(re.search(r"(?i)Failed to fetch .* 404 Not Found", line) for line in errors))
+    if cache_miss or stale_archive:
+        say("CNB_APT_CACHED_METADATA=package_resolution_miss" if cache_miss
+            else "CNB_APT_CACHED_METADATA=archive_not_found")
+        return None, True
+    say("CNB_APT_RESULT=stage:cached_install exit=" + str(code))
+    return code, False
 def main():
     command_deadline = time.monotonic() + max(0.0, OUTER_TIMEOUT)
     apt_deadline = command_deadline - 3.0
@@ -960,6 +1129,25 @@ def main():
         say("CNB_APT_RESULT=stage:update exit=124")
         best_effort_diagnostics(command_deadline)
         return 124
+    installed, check_code = prerequisites_already_installed(apt_deadline)
+    if installed:
+        say("CNB_APT_RESULT=success")
+        return 0
+    if check_code is not None:
+        say("CNB_APT_RESULT=stage:prerequisite_check exit=" + str(check_code))
+        best_effort_diagnostics(command_deadline)
+        return check_code
+    cached, _ = cached_candidates_available(apt_deadline)
+    if cached:
+        cached_code, fallback = install_from_cached_metadata(apt_deadline)
+        if not fallback:
+            if cached_code == 0:
+                say("CNB_APT_RESULT=success")
+            else:
+                best_effort_diagnostics(command_deadline)
+            return cached_code
+    else:
+        say("CNB_APT_CACHED_METADATA=missing-or-unverified")
     update_args = [*UPDATE_OPTIONS, "update"]
     code, output = run_stage("update", update_args, apt_deadline)
     try:
@@ -978,6 +1166,11 @@ def main():
         pass
     if code != 0:
         say("CNB_APT_RESULT=stage:install exit=" + str(code))
+        best_effort_diagnostics(command_deadline)
+        return code
+    code = verify_installed_after_install(apt_deadline)
+    if code != 0:
+        say("CNB_APT_RESULT=stage:post_install_verification exit=" + str(code))
         best_effort_diagnostics(command_deadline)
         return code
     say("CNB_APT_RESULT=success")
@@ -1019,7 +1212,7 @@ def run_bootstrap(connection: ConnectionOutput, config: BootstrapConfig, runner:
         listeners: List[ListenerObservation] = []
         tool_index = 0
         command_runner = _CancellationRunner(runner, cancellation) if cancellation is not None else runner
-        init = [(["cloud-init", "status", "--wait"], "cloud_init_seconds", "cloud_init")]
+        init = [(["cloud-init", "status", "--wait", "--format", "json"], "cloud_init_seconds", "cloud_init")]
         if not _identity_references_available(vm):
             failed_request, failed_result = _request_failure(f"f02r-{role}-transport-preflight", vm, connection.timeouts.command_seconds, ValueError("credential reference unavailable between VMs"))
             actions.append(_action(failed_request.action_id, "ssh", vm, failed_request, failed_result))
@@ -1027,12 +1220,41 @@ def run_bootstrap(connection: ConnectionOutput, config: BootstrapConfig, runner:
         if deadline.remaining(clock, readiness=True) <= 0:
             return BootstrapResult(succeeded=False, identity=connection.identity, deployment_id=connection.deployment_id, actions=actions, failure=AccessFailureEvidence(stage="bootstrap", role=role, category="readiness_deadline_exhausted", message="no time remains before remote preparation", occurred_at=datetime.now(timezone.utc)), builds=builds, listeners=listeners)
         for argv, timeout_name, kind in init:
-            timeout = min(getattr(connection.timeouts, timeout_name), deadline.remaining(clock, readiness=True))
-            req = _request(f"f02r-{role}-cloud-init", vm, argv, timeout)
-            result = _execute(command_runner, req)
-            actions.append(_action(req.action_id, "ssh", vm, req, result))
-            if result.outcome != CommandOutcome.SUCCEEDED or "done" not in result.stdout.lower():
-                return _failure_result(connection, actions, vm, req, result, "cloud_init_failed", "cloud-init completion was not observed", builds, listeners)
+            action_base = f"f02r-{role}-cloud-init"
+            attempt = 0
+            while True:
+                remaining = deadline.remaining(clock, readiness=True)
+                if remaining <= 0:
+                    return BootstrapResult(succeeded=False, identity=connection.identity,
+                        deployment_id=connection.deployment_id, actions=actions,
+                        failure=AccessFailureEvidence(stage="bootstrap", role=role,
+                            category="readiness_deadline_exhausted",
+                            message="no time remains before remote preparation",
+                            occurred_at=datetime.now(timezone.utc)), builds=builds, listeners=listeners)
+                action_id = (action_base if attempt == 0 else f"{action_base}-retry-{attempt + 1:02d}")
+                req = _request(action_id, vm, argv, min(getattr(connection.timeouts, timeout_name), remaining))
+                result = _execute(command_runner, req)
+                actions.append(_action(req.action_id, "ssh", vm, req, result))
+                if _cloud_init_status_accepted(result.stdout, result):
+                    break
+                exact_gcp_key_propagation_denial = (
+                    str(getattr(connection.provider, "value", connection.provider)) == "gcp"
+                    and result.outcome == CommandOutcome.FAILED and result.exit_code == 255
+                    and not result.stdout.strip()
+                    and result.stderr.strip() == f"{vm.user}@{vm.host}: Permission denied (publickey).")
+                if exact_gcp_key_propagation_denial:
+                    if deadline.remaining(clock, readiness=True) > 0:
+                        attempt += 1
+                        continue
+                    return BootstrapResult(succeeded=False, identity=connection.identity,
+                        deployment_id=connection.deployment_id, actions=actions,
+                        failure=AccessFailureEvidence(stage="bootstrap", vm_id=vm.host,
+                            role=role, category="readiness_deadline_exhausted",
+                            message="SSH key authentication did not become ready before the existing readiness deadline",
+                            action_id=req.action_id, occurred_at=result.finished_at),
+                        builds=builds, listeners=listeners)
+                return _failure_result(connection, actions, vm, req, result, "cloud_init_failed",
+                    "cloud-init completion was not observed", builds, listeners)
         if not _identity_references_available(vm):
             failed_request, failed_result = _request_failure(f"f02r-{role}-transport-preflight", vm, connection.timeouts.command_seconds, ValueError("credential reference unavailable"))
             actions.append(_action(failed_request.action_id, "ssh", vm, failed_request, failed_result))

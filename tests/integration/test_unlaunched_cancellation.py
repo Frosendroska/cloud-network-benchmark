@@ -40,33 +40,44 @@ def _hash_write(path: Path, payload: dict) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _reservation(book: BudgetLedger) -> None:
+def _reservation(book: BudgetLedger, *, attempt: str = ATTEMPT,
+                 remap_existing_id: bool = True):
     costs = load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json")
     campaign, _ = resolve_campaign(ROOT / "configs/tests/exp-903-three-provider-smoke.yaml", ROOT)
     providers = [Provider.AWS, Provider.AZURE, Provider.GCP]
-    children = {p.value: f"{ATTEMPT}-{p.value}" for p in providers}
+    children = {p.value: f"{attempt}-{p.value}" for p in providers}
     funding = {"primary": Decimal("0.5")}
+    before = book.inspect()
+    current_spent = sum((Decimal(str(item.get("incurred_usd", "0")))
+        for item in before["reservations"].values()), Decimal(0))
+    current_active = sum((max(Decimal(str(item["reserved_cost_usd"]))
+        - Decimal(str(item.get("incurred_usd", "0")))
+        - Decimal(str(item.get("released_usd", "0"))), Decimal(0))
+        for item in before["reservations"].values()), Decimal(0))
     allowance = WorkflowAllowance(10, 20, 10, 60, 76, 1, 10, 10,
         "synthetic-test-policy", {p.value: 60 for p in providers})
-    request = ReservationRequest(schema_version=2, campaign_id=ATTEMPT,
+    request = ReservationRequest(schema_version=2, campaign_id=attempt,
         config_id=campaign.config_id,
         schedule_entry_id=Evidence[str](unavailable_reason="acceptance has no scheduled row"),
         selected_providers=providers, mode=campaign.mode, priority=campaign.admission.priority,
         lifetime_cap_seconds=1200, estimated_cost_usd=Evidence[float](value=.5),
         source_path=costs.source_path, source_sha256=costs.payload_sha256,
-        incurred_cost_usd=Evidence[float](value=0), active_reserved_usd=Evidence[float](value=0),
+        incurred_cost_usd=Evidence[float](value=float(current_spent)),
+        active_reserved_usd=Evidence[float](value=float(current_active)),
         outstanding_cleanup=False)
     plan = AdmissionPlan(campaign, children,
-        {p.value: f"{ATTEMPT}-{p.value}-ns" for p in providers}, costs, allowance,
+        {p.value: f"{attempt}-{p.value}-ns" for p in providers}, costs, allowance,
         funding=funding, cost_envelopes=make_synthetic_envelopes(campaign, children, funding))
     assert book.reserve(request, plan=plan).newly_reserved
+    if not remap_existing_id:
+        return request, plan
     state = book._read()
     old_id, rec = next(iter(state["reservations"].items()))
     del state["reservations"][old_id]
     state["cleanup_open"] = []
     state["cleanup_blocked"] = []
     rec["reservation_id"] = RID
-    rec["request"]["campaign_id"] = ATTEMPT
+    rec["request"]["campaign_id"] = attempt
     rec["child_identities"] = children
     rec["provider_cleanup"] = {p.value: True for p in providers}
     rec["cleanup_open"] = False
@@ -82,7 +93,7 @@ def _reservation(book: BudgetLedger) -> None:
         "batch_id": "synthetic-batch", "stage_id": "synthetic-stage"}
     rec.pop("expiry_fingerprint", None)
     rec["evidence"] = ReservationEvidence.model_validate(rec["evidence"]).model_copy(
-        update={"reservation_id": Evidence[str](value=RID), "campaign_id": ATTEMPT}).model_dump(mode="json")
+        update={"reservation_id": Evidence[str](value=RID), "campaign_id": attempt}).model_dump(mode="json")
     for claim in state["claims"].values():
         claim["evidence"] = rec["evidence"]
     for claim in state.get("campaign_claims", {}).values():
@@ -210,6 +221,83 @@ def test_protected_cwd_exception_reads_each_live_ancestry_identity(tmp_path, mon
     identities[65733] = dict(identities[65733], start_ticks=identities[65733]["start_ticks"] + 1)
     assert admission._protected_proc_exception(
         tmp_path, 65770, RID, admission._PROTECTED_PROC_BOOT_ID) is None
+
+
+def test_o29_protected_cwd_exception_is_bound_to_both_caps_and_full_live_chain(
+        tmp_path, monkeypatch):
+    import cloud_network_benchmark.admission as admission
+
+    monkeypatch.setattr(admission.os, "getuid", lambda: admission._O29_PROTECTED_PROC_UID)
+    monkeypatch.setattr(admission.os, "sysconf", lambda _name: admission._O29_PROTECTED_PROC_CLK_TCK)
+    identities = {}
+    for chain in admission._O29_PROTECTED_PROC_CHAINS.values():
+        for pid, uid, ppid, start_ticks, cmd_sha in chain:
+            identities[pid] = {"pid": pid, "uid": uid, "ppid": ppid,
+                "start_ticks": start_ticks, "cmdline_sha256": cmd_sha,
+                "argv0": ("sshd -D [listener] 1 of 10-100 startups" if pid == 3981 else "captured"),
+                "argc": 1}
+    monkeypatch.setattr(admission, "_proc_identity", lambda _proc, pid: identities[pid])
+
+    for reservation_id in admission._O29_RESERVATION_IDS:
+        cap = admission._O29_PROTECTED_PROC_CAP_START_MONOTONIC[reservation_id]
+        for pid, chain in admission._O29_PROTECTED_PROC_CHAINS.items():
+            live = admission._o29_protected_proc_exception(
+                tmp_path, pid, reservation_id, admission._O29_PROTECTED_PROC_BOOT_ID)
+            assert live == [identities[item[0]] for item in chain]
+            row = {"pid": pid, "uid": chain[0][1], "start_ticks": chain[0][3],
+                "cmdline_sha256": chain[0][4], "cwd": None,
+                "cwd_observation": "permission_denied_preexisting_infrastructure",
+                "infrastructure_ancestry": live,
+                "infrastructure_evidence": {
+                    "observation_path": admission._O29_PROTECTED_PROC_OBSERVATION_PATH,
+                    "observation_sha256": admission._O29_PROTECTED_PROC_OBSERVATION_SHA256,
+                    "ancestry_path": admission._O29_PROTECTED_PROC_ANCESTRY_PATH,
+                    "ancestry_sha256": admission._O29_PROTECTED_PROC_ANCESTRY_SHA256,
+                    "boot_id": admission._O29_PROTECTED_PROC_BOOT_ID,
+                    "uid": admission._O29_PROTECTED_PROC_UID,
+                    "clock_ticks": admission._O29_PROTECTED_PROC_CLK_TCK,
+                    "cap_started_at": admission._O29_PROTECTED_PROC_CAP_START_UTC[reservation_id],
+                    "cap_start_monotonic": cap}}
+            scan = {"boot_id": admission._O29_PROTECTED_PROC_BOOT_ID,
+                "uid": admission._O29_PROTECTED_PROC_UID}
+            assert admission._valid_o29_protected_exception_row(row, scan, reservation_id)
+
+            changed = dict(row, pid=pid + 1)
+            assert not admission._valid_o29_protected_exception_row(changed, scan, reservation_id)
+            changed_chain = [dict(item) for item in live]
+            changed_chain[0]["start_ticks"] += 1
+            assert not admission._valid_o29_protected_exception_row(
+                dict(row, infrastructure_ancestry=changed_chain), scan, reservation_id)
+            changed_hash = [dict(item) for item in live]
+            changed_hash[0]["cmdline_sha256"] = "0" * 64
+            assert not admission._valid_o29_protected_exception_row(
+                dict(row, infrastructure_ancestry=changed_hash), scan, reservation_id)
+            assert not admission._valid_o29_protected_exception_row(
+                row, dict(scan, boot_id="other-boot"), reservation_id)
+            changed_evidence = dict(row["infrastructure_evidence"],
+                ancestry_sha256="0" * 64)
+            assert not admission._valid_o29_protected_exception_row(
+                dict(row, infrastructure_evidence=changed_evidence), scan, reservation_id)
+            for changed_key, bad_value in (("cap_started_at", "2026-11-28T15:45:15Z"),
+                    ("cap_start_monotonic", cap - 1), ("uid", 0), ("clock_ticks", 1)):
+                changed_evidence = dict(row["infrastructure_evidence"], **{changed_key: bad_value})
+                assert not admission._valid_o29_protected_exception_row(
+                    dict(row, infrastructure_evidence=changed_evidence), scan, reservation_id)
+
+    first_id = admission._O29_RESERVATION_IDS[0]
+    changed_live = dict(identities[3037065], start_ticks=133094778)
+    identities[3037065] = changed_live
+    assert admission._o29_protected_proc_exception(
+        tmp_path, 3037065, first_id, admission._O29_PROTECTED_PROC_BOOT_ID) is None
+    assert admission._o29_protected_proc_exception(
+        tmp_path, 3037065, first_id, "other-boot") is None
+    monkeypatch.setattr(admission.os, "getuid", lambda: admission._O29_PROTECTED_PROC_UID + 1)
+    assert admission._o29_protected_proc_exception(
+        tmp_path, 3037065, first_id, admission._O29_PROTECTED_PROC_BOOT_ID) is None
+    monkeypatch.setattr(admission.os, "getuid", lambda: admission._O29_PROTECTED_PROC_UID)
+    monkeypatch.setattr(admission.os, "sysconf", lambda _name: admission._O29_PROTECTED_PROC_CLK_TCK + 1)
+    assert admission._o29_protected_proc_exception(
+        tmp_path, 3037065, first_id, admission._O29_PROTECTED_PROC_BOOT_ID) is None
 
 
 def test_sshd_listener_title_normalization_is_exact_and_retains_live_hash():
@@ -423,6 +511,441 @@ def test_real_proof_validator_accepts_the_four_pinned_source_records(tmp_path):
             with pytest.raises(ValueError, match="controller owner is active"):
                 admission._verify_unlaunched_cancellation_proof(proof.__class__(**{
                     **proof.__dict__, "controller_quiescence_sha256": owner_hash}), rec)
+
+
+def test_o29_single_member_path_rejects_missing_pin_and_forged_pair_context(monkeypatch):
+    """Only the source-bound typed pair entrypoint can reach O29 member logic."""
+    import cloud_network_benchmark.admission as admission
+
+    historical = {
+        "609687d8ec5928cde1915b7d2fc2cc49",
+        "a331c6b0be290a7723782d478a4c4b33",
+        "f26710f8218ba3061a480b21337feebd",
+        "306102d70d8e0cd0533e07e8d1ff4f06",
+    }
+    assert set(admission._UNLAUNCHED_RESERVATIONS) == historical
+    monkeypatch.setattr(admission, "_O29_ACCOUNTING_AUTHORIZATION_PIN", None)
+
+    proof = UnlaunchedCancellationEvidence(
+        reservation_id="6d3f3c457207e55d0bab15a8bc7081cb",
+        expected_ledger_sha256="0" * 64,
+        source_commit="0" * 40,
+        source_tree="0" * 40,
+        terminal_journal_path="/does/not/exist/terminal.json",
+        terminal_journal_sha256="0" * 64,
+        recovery_path="/does/not/exist/recovery.json",
+        recovery_sha256="0" * 64,
+        controller_quiescence_path="/does/not/exist/owner.json",
+        controller_quiescence_sha256="0" * 64,
+        campaign_lock_path="/does/not/exist/journal.lock",
+        campaign_driver_lock_path="/does/not/exist/driver.lock",
+        authority_receipt_path="/does/not/exist/authority.json",
+        authority_receipt_sha256="0" * 64,
+    )
+    with pytest.raises(ValueError, match="genuine accounting Source pin is absent"):
+        admission._verify_unlaunched_cancellation_proof(proof, {})
+    with pytest.raises(ValueError, match="genuine accounting Source pin is absent"):
+        BudgetLedger._cancel_proven_unlaunched(None, proof, preview=True)
+    with pytest.raises(ValueError, match="genuine accounting Source pin is absent"):
+        BudgetLedger._cancel_proven_unlaunched(None, proof, preview=True,
+            _prevalidated_evidence={"proof_type": "caller-supplied"},
+            _o29_pair_context={"source": {}})
+    monkeypatch.setattr(admission, "_O29_ACCOUNTING_AUTHORIZATION_PIN",
+        {"path": "/synthetic/private-source.json", "sha256": "a" * 64})
+    with pytest.raises(ValueError, match="exact pair preview/cancel entrypoint"):
+        BudgetLedger._cancel_proven_unlaunched(None, proof, preview=False,
+            _prevalidated_evidence={"proof_type": "caller-supplied"},
+            _o29_pair_context={"source": {}})
+
+
+def test_o29_partial_pair_accounting_blocks_new_reservations():
+    import cloud_network_benchmark.admission as admission
+
+    first, second = admission._O29_RESERVATION_IDS
+    untouched = {"reservations": {first: {}, second: {}}, "events": {}}
+    assert admission._o29_pair_accounting_incomplete(untouched) is False
+
+    partial = {"reservations": {first: {"financial_terminal_state": "cancelled_unused",
+        "financial_cancellation": {"status": "cancelled_unused", "event_id": f"cancel-unused:{first}"}},
+        second: {}}, "events": {}}
+    assert admission._o29_pair_accounting_incomplete(partial) is True
+    assert admission._o29_pair_accounting_incomplete({"reservations": {
+        first: partial["reservations"][first]}, "events": {}}) is True
+    event_only = {"reservations": {first: {}, second: {}}, "events": {
+        f"cancel-unused:{first}": {"payload": {"event_type": "cancelled_unused"}}}}
+    assert admission._o29_pair_accounting_incomplete(event_only) is True
+
+    closed = {"reservations": {}, "events": {}}
+    for rid in (first, second):
+        event_id = f"cancel-unused:{rid}"
+        proof_sha = "b" * 64
+        payload = {"event_type": "cancelled_unused", "reservation_id": rid,
+            "proof_sha256": proof_sha}
+        closed["reservations"][rid] = {"financial_terminal_state": "cancelled_unused",
+            "financial_cancellation": {"status": "cancelled_unused", "event_id": event_id,
+                "proof_sha256": proof_sha,
+                "proof": {"verified_evidence": {
+                    "accounting_source_sha256": admission._O29_ACCOUNTING_AUTHORIZATION_PIN["sha256"],
+                    "artifacts": [{"kind": "user_accounting_authorization",
+                        "path": admission._O29_ACCOUNTING_AUTHORIZATION_PIN["path"],
+                        "sha256": admission._O29_ACCOUNTING_AUTHORIZATION_PIN["sha256"]}]}}}}
+        closed["events"][event_id] = {"payload": payload,
+            "digest": hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()}
+    assert admission._o29_pair_accounting_incomplete(closed) is False
+    closed["events"][f"cancel-unused:{second}"]["payload"]["reservation_id"] = first
+    assert admission._o29_pair_accounting_incomplete(closed) is True
+
+
+def _synthetic_o29_pair(tmp_path, monkeypatch, book):
+    """Build bounded temporary O29-shaped artifacts; no real approval is used."""
+    import copy
+    import cloud_network_benchmark.admission as admission
+
+    ids = ("synthetic-o29-reservation-a", "synthetic-o29-reservation-b")
+    stage = "synthetic-o29-stage"
+    source_commit, source_tree = "1" * 40, "2" * 40
+    terminal_hash = "3" * 64
+    attempts = ("synthetic-o29-attempt-a", "synthetic-o29-attempt-b")
+    entries = ("SYN-A", "SYN-B")
+    configs = ("exp-903-acceptance", "exp-903-acceptance")
+    cap_times = ("2026-11-23T00:00:00.000000+00:00", "2026-11-23T00:00:00.000000+00:00")
+    cap_ticks = (1.0, 1.0)
+    _first_request, _first_plan = _reservation(book)
+    second_request, second_plan = _reservation(book, attempt=attempts[1], remap_existing_id=False)
+    state = book._read()
+    old_rows = {row["request"]["campaign_id"]: row
+        for row in state["reservations"].values()}
+    for old_id in tuple(state["reservations"]):
+        del state["reservations"][old_id]
+    state["cleanup_open"] = []
+    state["cleanup_blocked"] = []
+    child_map = {}
+    identities = {}
+    rows = {}
+    for index, rid in enumerate(ids):
+        original_campaign = ATTEMPT if index == 0 else attempts[1]
+        row = copy.deepcopy(old_rows[original_campaign])
+        attempt, entry, config = attempts[index], entries[index], configs[index]
+        children = {provider: f"{attempt}-{provider}" for provider in ("aws", "azure", "gcp")}
+        row["reservation_id"] = rid
+        row["request"]["campaign_id"] = attempt
+        row["request"]["config_id"] = config
+        row["child_identities"] = children
+        row["plan"]["namespaces"] = {provider: f"{attempt}-{provider}-ns"
+            for provider in ("aws", "azure", "gcp")}
+        row["cap_start_monotonic"] = cap_ticks[index]
+        row["creation_claims"] = []
+        row["lifecycle_terminal"] = True
+        row["cleanup_open"] = False
+        row["provider_cleanup"] = {provider: True for provider in ("aws", "azure", "gcp")}
+        row["evidence"]["reservation_id"]["value"] = rid
+        row["evidence"]["campaign_id"] = attempt
+        row["evidence"]["cap_started_at"]["value"] = cap_times[index].replace("+00:00", "Z")
+        financial = row.get("financial")
+        if financial is None:
+            financial = copy.deepcopy(old_rows[ATTEMPT]["financial"])
+            row["financial"] = financial
+        config_hash, runtime_hash = ("4" * 64, "5" * 64)
+        financial["stage_id"] = stage
+        financial["binding"] = {"campaign_id": attempt, "config_id": config,
+            "config_sha256": config_hash, "cost_sha256": row["request"]["source_sha256"],
+            "run_ids": children, "namespaces": row["plan"]["namespaces"],
+            "runtime": {"implementation_revision": source_commit,
+                "initialized_revisions": [source_commit], "runtime_source": {"sha256": runtime_hash}}}
+        identities[rid] = {"attempt_id": attempt, "stage_id": stage, "entry_id": entry,
+            "config_id": config, "cap_started_at": cap_times[index],
+            "cap_start_monotonic": cap_ticks[index]}
+        child_map[rid] = children
+        rows[rid] = row
+        state["reservations"][rid] = row
+    for claim in state["claims"].values():
+        claim["evidence"] = copy.deepcopy(rows[ids[0]]["evidence"])
+    for claim in state.get("campaign_claims", {}).values():
+        claim["evidence"] = copy.deepcopy(rows[ids[0]]["evidence"])
+    # Preserve the original claim maps as historical fixture data. They are
+    # immutable during pair accounting and their real sizes are pinned below.
+    book._write(state)
+    original_path = tmp_path / "SYNTHETIC-original-closed-ledger.json"
+    original_path.write_bytes(book.path.read_bytes())
+    ledger_hash = hashlib.sha256(original_path.read_bytes()).hexdigest()
+    monkeypatch.setattr(admission, "_O29_RESERVATION_IDS", ids)
+    monkeypatch.setattr(admission, "_O29_PROTECTED_PROC_CAP_START_MONOTONIC", {
+        ids[0]: 1491138.306796962, ids[1]: 1491140.630296985})
+    monkeypatch.setattr(admission, "_O29_PROTECTED_PROC_CAP_START_UTC", {
+        ids[0]: "2026-11-28T15:45:15.517395+00:00",
+        ids[1]: "2026-11-28T15:45:17.840894+00:00"})
+    monkeypatch.setattr(admission, "_O29_STAGE_ID", stage)
+    monkeypatch.setattr(admission, "_O29_SOURCE_COMMIT", source_commit)
+    monkeypatch.setattr(admission, "_O29_SOURCE_TREE", source_tree)
+    monkeypatch.setattr(admission, "_O29_LEDGER_SHA256", ledger_hash)
+    original = json.loads(original_path.read_text())
+    monkeypatch.setattr(admission, "_O29_LEDGER_COUNTS", {
+        "reservations": len(original["reservations"]), "claims": len(original["claims"]),
+        "campaign_claims": len(original["campaign_claims"]), "events": len(original["events"]),
+        "source_history": len(original["source_history"])})
+    recovery_hashes = {rid: ("6" if index == 0 else "7") * 64 for index, rid in enumerate(ids)}
+    monkeypatch.setattr(admission, "_O29_RECOVERY_SHA256S", recovery_hashes)
+    monkeypatch.setattr(admission, "_O29_TERMINAL_JOURNAL_SHA256", terminal_hash)
+    monkeypatch.setattr(admission, "_O29_MEMBER_IDENTITIES", identities)
+    monkeypatch.setattr(admission, "_O29_APPROVAL_CONVERSATION_ID", "SYNTHETIC-ONLY")
+    monkeypatch.setattr(admission, "_O29_APPROVAL_TURN_ID", "questionItemId:SYNTHETIC-ONLY-TURN")
+    monkeypatch.setattr(admission, "_O29_APPROVAL_QUESTION_ITEM_ID", "SYNTHETIC-ONLY-TURN")
+    monkeypatch.setattr(admission, "_O29_APPROVAL_MESSAGE_SHA256", "8" * 64)
+    monkeypatch.setattr(admission, "_O29_APPROVAL_ANSWER", "SYNTHETIC TEST ONLY")
+
+    state_root = tmp_path / "synthetic-state"
+    stage_root = state_root / stage
+    stage_root.mkdir(parents=True)
+    driver_path = state_root / ".campaign-driver.lock"
+    journal_path = stage_root / "campaign-journal.lock"
+    driver_path.touch()
+    journal_path.touch()
+    driver_stat, journal_stat = driver_path.stat(), journal_path.stat()
+    terminal = {"stage_id": stage, "entries": {}, "input_digests": {}}
+    members = []
+    recoveries = {}
+    owners = {}
+    for index, rid in enumerate(ids):
+        identity = identities[rid]
+        entry = identity["entry_id"]
+        config_hash, runtime_hash = "4" * 64, "5" * 64
+        terminal["input_digests"][entry] = {"config_path": config_hash,
+            "runtime_config_path": runtime_hash}
+        terminal["entries"][entry] = {"state": "failed", "result": {
+            "cleanup_open": False, "provider_results": {provider: {"primary_failure": (
+                f"{provider} protect failed: operator inspection required before saved-plan apply; "
+                f"deadline expired; {('expiry_registration: ' if provider == 'azure' else '')}"
+                "synthetic pre-apply protection failure")}
+                for provider in ("aws", "azure", "gcp")}}}
+        journal_references = []
+        for provider in ("aws", "azure", "gcp"):
+            journal = stage_root / entry / provider / "ns" / "run" / "deployment" / "attempt.json"
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal_references.append({"provider": provider, "journal_reference": str(journal),
+                "deployment_id": f"{child_map[rid][provider]}-deployment",
+                "expiry_registered": False, "creation_may_have_started": False,
+                "cleanup_open": False})
+        recovery = {"schema_version": 1, "attempt_id": identity["attempt_id"],
+            "reservation_id": rid, "controller_session_id": f"synthetic-session-{index}",
+            "providers": journal_references}
+        recovery_path = tmp_path / f"SYNTHETIC-recovery-{index}.json"
+        actual_recovery_hash = _hash_write(recovery_path, recovery)
+        recovery_hashes[rid] = actual_recovery_hash
+        recoveries[rid] = recovery_path
+        process_rows = []
+        for protected_pid, protected_chain in admission._O29_PROTECTED_PROC_CHAINS.items():
+            ancestry = [{"pid": pid, "uid": uid, "ppid": ppid,
+                "start_ticks": ticks, "cmdline_sha256": cmd_sha,
+                "argv0": ("sshd -D [listener] 1 of 10-100 startups" if pid == 3981 else "captured"),
+                "argc": 1} for pid, uid, ppid, ticks, cmd_sha in protected_chain]
+            process_rows.append({"pid": protected_pid, "uid": protected_chain[0][1],
+                "start_ticks": protected_chain[0][3], "cwd": None,
+                "cmdline_sha256": protected_chain[0][4],
+                "ancestry_pids": [item[0] for item in protected_chain[1:]],
+                "attempt_scope_match": False,
+                "cwd_observation": "permission_denied_preexisting_infrastructure",
+                "infrastructure_ancestry": ancestry,
+                "infrastructure_evidence": {
+                    "observation_path": admission._O29_PROTECTED_PROC_OBSERVATION_PATH,
+                    "observation_sha256": admission._O29_PROTECTED_PROC_OBSERVATION_SHA256,
+                    "ancestry_path": admission._O29_PROTECTED_PROC_ANCESTRY_PATH,
+                    "ancestry_sha256": admission._O29_PROTECTED_PROC_ANCESTRY_SHA256,
+                    "boot_id": admission._O29_PROTECTED_PROC_BOOT_ID,
+                    "uid": admission._O29_PROTECTED_PROC_UID,
+                    "clock_ticks": admission._O29_PROTECTED_PROC_CLK_TCK,
+                    "cap_started_at": admission._O29_PROTECTED_PROC_CAP_START_UTC[rid],
+                    "cap_start_monotonic": admission._O29_PROTECTED_PROC_CAP_START_MONOTONIC[rid]}})
+        owner = {"attempt_id": identity["attempt_id"],
+            "controller_session_id": recovery["controller_session_id"], "state": "terminal",
+            "active_processes": [], "observed_at": datetime.now(timezone.utc).isoformat(),
+            "proc_scan": {"proc_root": "/proc", "complete": True,
+                "attempt_id": identity["attempt_id"],
+                "boot_id": admission._O29_PROTECTED_PROC_BOOT_ID,
+                "uid": admission._O29_PROTECTED_PROC_UID,
+                "process_count": len(process_rows), "processes": process_rows},
+            "locks": {"driver": {"path": str(driver_path), "held_exclusive": True,
+                    "device": driver_stat.st_dev, "inode": driver_stat.st_ino},
+                "journal": {"path": str(journal_path), "held_exclusive": True,
+                    "device": journal_stat.st_dev, "inode": journal_stat.st_ino}}}
+        owner_path = tmp_path / f"SYNTHETIC-owner-{index}.json"
+        _hash_write(owner_path, owner)
+        owners[rid] = (owner_path, owner)
+    monkeypatch.setattr(admission, "_O29_RECOVERY_SHA256S", recovery_hashes)
+    terminal_path = tmp_path / "SYNTHETIC-terminal.json"
+    terminal_hash = _hash_write(terminal_path, terminal)
+    monkeypatch.setattr(admission, "_O29_TERMINAL_JOURNAL_SHA256", terminal_hash)
+    closeout = {"stage_id": stage, "source_revision": source_commit,
+        "source_tree": source_tree, "reservation_rows": [
+            {"reservation_id": rid, "cleanup_open": False, "lifecycle_terminal": True,
+                "provider_cleanup": {provider: True for provider in ("aws", "azure", "gcp")}}
+            for rid in ids]}
+    closeout_path = tmp_path / "SYNTHETIC-closeout.json"
+    closeout_hash = _hash_write(closeout_path, closeout)
+    monkeypatch.setattr(admission, "_O29_CLOSEOUT_SHA256", closeout_hash)
+    scope = {"reservation_ids": list(ids), "stage_id": stage,
+        "source_commit": source_commit, "source_tree": source_tree,
+        "ledger_sha256": ledger_hash, "closeout_sha256": closeout_hash,
+        "terminal_journal_sha256": terminal_hash, "recovery_sha256s": recovery_hashes}
+    verbatim_text = json.dumps([{"questionItemId": "SYNTHETIC-ONLY-TURN",
+        "question": "SYNTHETIC O29 700 16 8 15.14 reuse test only",
+        "answer": "SYNTHETIC TEST ONLY"}])
+    message_hash = hashlib.sha256(verbatim_text.encode("utf-8")).hexdigest()
+    monkeypatch.setattr(admission, "_O29_APPROVAL_MESSAGE_SHA256", message_hash)
+    source = {"schema_version": 1,
+        "kind": "genuine-human-o29-unused-accounting-cancellation",
+        "evidence_id": "SYNTHETIC-ONLY-O29", "approved_by": "SYNTHETIC TEST ONLY",
+        "approved_at_utc": datetime.now(timezone.utc).isoformat(),
+        "decision": "authorize_exact_o29_pair_cancellation_and_funding_reuse",
+        "source_message": {"verbatim_text": verbatim_text, "raw_message_sha256": message_hash,
+            "conversation_id": "SYNTHETIC-ONLY",
+            "turn_id": "questionItemId:SYNTHETIC-ONLY-TURN"},
+        "scope": scope, "limits": {"project_eur": "700", "batch_eur": "16",
+            "parent_eur": "8", "new_reserve_release_eur": "0"},
+        "authorizes_new_run": False, "authorizes_provider_calls": False,
+        "authorizes_reserve_release": False, "claims_invoice_zero": False}
+    source_path = tmp_path / "SYNTHETIC-only-accounting-source.json"
+    source_hash = _hash_write(source_path, source)
+    monkeypatch.setattr(admission, "_O29_ACCOUNTING_AUTHORIZATION_PIN",
+        {"path": str(source_path), "sha256": source_hash})
+    members = tuple(UnlaunchedCancellationEvidence(
+        reservation_id=rid, expected_ledger_sha256=ledger_hash,
+        source_commit=source_commit, source_tree=source_tree,
+        terminal_journal_path=str(terminal_path), terminal_journal_sha256=terminal_hash,
+        recovery_path=str(recoveries[rid]), recovery_sha256=recovery_hashes[rid],
+        controller_quiescence_path=str(owners[rid][0]),
+        controller_quiescence_sha256=hashlib.sha256(owners[rid][0].read_bytes()).hexdigest(),
+        campaign_lock_path=str(journal_path), campaign_driver_lock_path=str(driver_path),
+        authority_receipt_path=str(source_path), authority_receipt_sha256=source_hash)
+        for rid in ids)
+    pair = admission.O29PairCancellationEvidence(ledger_hash, str(original_path),
+        str(closeout_path), closeout_hash, str(source_path), source_hash, members)
+    return pair, original, second_request, second_plan, owners
+
+
+def test_o29_pair_uses_full_production_preview_cancel_and_partial_recovery(tmp_path, monkeypatch):
+    import cloud_network_benchmark.admission as admission
+
+    costs = load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json")
+    book = _ledger(tmp_path / "SYNTHETIC-live-ledger.json")
+    book.initialize(costs)
+    pair, original, request, plan, owners = _synthetic_o29_pair(tmp_path, monkeypatch, book)
+    original_bytes = book.path.read_bytes()
+    original_funding = {key: Decimal(value) for key, value in original["funding_remaining"].items()}
+    monkeypatch.setattr(admission, "_live_proc_quiescence",
+        lambda stage, attempt, reservation: {"complete": True, "processes": [],
+            "scan_sha256": "f" * 64})
+
+    # The real source schema, closeout loader, per-member evidence validator,
+    # actual campaign lock acquisition, and existing ledger preview all run.
+    preview = book.preview_proven_unlaunched_pair(pair)
+    assert preview["status"] == "pair_eligible_proven_unused"
+    assert book.path.read_bytes() == original_bytes
+    assert all(item["status"] == "eligible_proven_unused" for item in preview["members"])
+
+    # Wrong Source identity and a fresh but active owner are independently rejected.
+    with pytest.raises(ValueError, match="differs from the reviewed code pin"):
+        book.preview_proven_unlaunched_pair(pair.__class__(**{
+            **pair.__dict__, "authority_source_path": str(tmp_path / "wrong-source.json")}))
+    first_owner_path, first_owner = owners[pair.members[0].reservation_id]
+    first_owner["active_processes"] = [{"pid": 12345, "start_ticks": 67890}]
+    bad_owner_hash = _hash_write(first_owner_path, first_owner)
+    bad_member = pair.members[0].__class__(**{**pair.members[0].__dict__,
+        "controller_quiescence_sha256": bad_owner_hash})
+    bad_pair = pair.__class__(**{**pair.__dict__, "members": (bad_member, pair.members[1])})
+    with pytest.raises(ValueError, match="not quiescent"):
+        book.preview_proven_unlaunched_pair(bad_pair)
+    first_owner["active_processes"] = []
+    _hash_write(first_owner_path, first_owner)
+    pair = pair.__class__(**{**pair.__dict__, "members": (
+        pair.members[0].__class__(**{**pair.members[0].__dict__,
+            "controller_quiescence_sha256": hashlib.sha256(first_owner_path.read_bytes()).hexdigest()}),
+        pair.members[1])})
+
+    # The first member uses its actual validator and durable ledger commit. The
+    # injected second-member exception is a negative failure path only; retry
+    # below returns to the actual validator for both members.
+    original_validator = admission._verify_o29_member_proof
+    fail_id = pair.members[1].reservation_id
+    def reject_second(proof, record, *, source, current_ledger_sha256):
+        if proof.reservation_id == fail_id:
+            raise ValueError("synthetic second-member evidence failure")
+        return original_validator(proof, record, source=source,
+            current_ledger_sha256=current_ledger_sha256)
+    monkeypatch.setattr(admission, "_verify_o29_member_proof", reject_second)
+    partial = book.cancel_proven_unlaunched_pair(pair)
+    assert partial["status"] == "pair_cancellation_incomplete"
+    assert partial["completed_member_ids"] == [pair.members[0].reservation_id]
+    assert partial["pending_member_ids"] == [fail_id]
+    assert partial["new_reservations_blocked_until_both_terminal"] is True
+    blocked = book.reserve(request, plan=plan)
+    assert blocked.status == "rejected"
+    assert blocked.reasons == ("accounting_pair_incomplete",)
+    mid_state = book.inspect()
+    assert admission._validate_o29_pair_ledger_state(original,
+        mid_state) == (pair.members[0].reservation_id,)
+
+    monkeypatch.setattr(admission, "_verify_o29_member_proof", original_validator)
+    completed = book.cancel_proven_unlaunched_pair(pair)
+    assert completed["status"] == "pair_cancelled_unused"
+    final = book.inspect()
+    assert admission._validate_o29_pair_ledger_state(original, final) == tuple(
+        member.reservation_id for member in pair.members)
+    assert final["source_history"] == original["source_history"]
+    assert final["claims"] == original["claims"]
+    assert final["campaign_claims"] == original["campaign_claims"]
+    assert set(final["events"]) - set(original["events"]) == {
+        f"cancel-unused:{member.reservation_id}" for member in pair.members}
+    expected_funding = dict(original_funding)
+    for member in pair.members:
+        for bucket, amount in original["reservations"][member.reservation_id]["funding_moves"].items():
+            expected_funding[bucket] = expected_funding.get(bucket, Decimal(0)) + Decimal(amount)
+        assert final["reservations"][member.reservation_id]["financial_cancellation"][
+            "reservation_snapshot"] == original["reservations"][member.reservation_id]
+    assert {key: Decimal(value) for key, value in final["funding_remaining"].items()} == expected_funding
+    revision = final["revision"]
+    replay = book.cancel_proven_unlaunched_pair(pair)
+    assert replay["status"] == "pair_cancelled_unused"
+    assert book.inspect()["revision"] == revision
+
+
+def test_synthetic_cancellation_preserves_shared_finance_exposure_with_returned_funding(
+        tmp_path, monkeypatch):
+    costs = load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json")
+    book = _ledger(tmp_path / "ledger.json")
+    book.initialize(costs)
+    _reservation(book)
+    proof = _proof_files(tmp_path, book)
+    _synthetic_apply(monkeypatch, proof)
+
+    before = book.inspect()
+    original = before["reservations"][RID]
+    from cloud_network_benchmark.financial_controls import liability
+    rate = Decimal(original["financial"]["rate"])
+    remaining_before = sum((Decimal(v) for v in before["funding_remaining"].values()), Decimal(0))
+    before_total = Decimal(original["financial"]["gross_eur"]) + liability(remaining_before * rate)
+    snapshot = {**original["financial"], "gross_eur": "0", "cash_eur": "0",
+        "providers_eur": dict.fromkeys(original["financial"]["providers_eur"], "0")}
+    snapshot["caps"] = {"project_eur": str(before_total), "working_eur": str(before_total),
+        "protected_eur": "0", "personal_cash_eur": str(before_total),
+        "run_eur": "1000", "batch_eur": "1000", "stage_eur": "1000",
+        "providers_eur": dict.fromkeys(original["financial"]["providers_eur"], "1000")}
+    check_shared_finances(before, snapshot, remaining_usd=remaining_before)
+
+    result = _apply_synthetic(book, proof)
+    after = book.inspect()
+    remaining_after = sum((Decimal(v) for v in after["funding_remaining"].values()), Decimal(0))
+    assert Decimal(result["restored_funding_usd"]) == Decimal("0.5")
+    assert remaining_after == remaining_before + Decimal("0.5")
+    assert check_shared_finances(after, snapshot, remaining_usd=remaining_after) is None
+    assert liability(remaining_after * rate) == before_total
+
+
+def test_o29_preview_gross_filter_matches_only_cancelled_unused_terminal():
+    from scripts.o29_financial_preview import _counts_as_prior_gross
+
+    assert _counts_as_prior_gross({}) is True
+    assert _counts_as_prior_gross({"financial_terminal_state": "some_other_terminal"}) is True
+    assert _counts_as_prior_gross({"financial_terminal_state": "cancelled_unused"}) is False
 
 
 def test_real_lock_contention_blocks_cancellation(tmp_path, monkeypatch):

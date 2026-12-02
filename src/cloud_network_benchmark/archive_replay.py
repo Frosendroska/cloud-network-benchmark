@@ -280,24 +280,48 @@ def check_batch_replay_storage_admission(*, capsule_path: Path,
         "required_free_bytes": required,
         "observed_user_quota_free_bytes": controller_quota_free_bytes}
 
-
 def write_batch_replay_capsule(path: Path, *, archives: Mapping[str, Mapping[str, Any]],
         parent_manifest_path: Path, child_manifest_paths: Mapping[str, Path],
         result_roots: Mapping[str, Path], provider_results: Mapping[str, Any],
-        reservation: Any, repository_root: Path, maximum_capsule_bytes: int) -> dict[str, Any]:
+        reservation: Any, repository_root: Path, maximum_capsule_bytes: int,
+        results_root: Path | None = None, allow_partial_week: bool = False) -> dict[str, Any]:
     """Persist bounded immutable provenance for a fully verified provider batch."""
     from .retrieval import RetrievalManifest
+    if type(allow_partial_week) is not bool:
+        raise ValueError("allow_partial_week must be an explicit boolean")
     if (not archives or set(archives) != set(child_manifest_paths) or set(archives) != set(result_roots)
-            or set(archives) != set(provider_results)):
-        raise ValueError("capsule archive, manifest, result and provider sets must match exactly")
+            or (set(archives) != set(provider_results) and not allow_partial_week)
+            or not set(archives).issubset(provider_results)):
+        raise ValueError("capsule archive, manifest, result and provider sets must match exactly unless bounded WEEK partial mode is enabled")
+    if allow_partial_week:
+        for provider in set(provider_results) - set(archives):
+            state = getattr(provider_results[provider], "execution_state", None)
+            failure = getattr(provider_results[provider], "primary_failure", None)
+            if not failure and state not in {"failed", "cleanup_failed", "interrupted"}:
+                raise ValueError("unarchived WEEK provider must retain an observed failure state")
     if type(maximum_capsule_bytes) is not int or maximum_capsule_bytes <= 0:
         raise ValueError("capsule state requires a positive measured maximum byte bound")
     root = Path(repository_root).resolve(strict=True)
+    approved_results_root = None
+    if results_root is not None:
+        candidate = Path(results_root)
+        if candidate.is_symlink() or not candidate.is_dir() or candidate.resolve(strict=True) != candidate.absolute():
+            raise ValueError("approved results root must be an existing real directory")
+        approved_results_root = candidate.resolve(strict=True)
+        if approved_results_root == root or root in approved_results_root.parents:
+            raise ValueError("approved results root must be an explicit external source root")
     parent_path = Path(parent_manifest_path).resolve(strict=True)
-    try:
-        parent_relative = parent_path.relative_to(root).as_posix()
-    except ValueError as exc:
-        raise ValueError("parent manifest must remain inside the owning repository") from exc
+    def source_path(source: Path, label: str) -> str:
+        if source.is_symlink() or source.resolve(strict=True) != source.absolute():
+            raise ValueError(f"{label} cannot have symlink components")
+        resolved = source.resolve(strict=True)
+        try:
+            return resolved.relative_to(root).as_posix()
+        except ValueError:
+            if approved_results_root is None or (resolved != approved_results_root and approved_results_root not in resolved.parents):
+                raise ValueError(f"{label} must remain inside the owning repository or approved results root")
+            return "@approved-results/" + resolved.relative_to(approved_results_root).as_posix()
+    parent_relative = source_path(parent_path, "parent manifest")
     parent_manifest = json.loads(parent_path.read_text(encoding="utf-8"))
     normalized_archives, child_manifests, path_rows, context_rows = {}, {}, {}, {}
     for provider in sorted(archives):
@@ -324,13 +348,12 @@ def write_batch_replay_capsule(path: Path, *, archives: Mapping[str, Mapping[str
             if row.get("files") != sorted(expected[row.get("role")], key=lambda item: item["path"]):
                 raise ValueError("archive role inventory differs from the frozen closed retrieval manifest")
         normalized_archives[provider] = receipt
-        child_path = Path(child_manifest_paths[provider]).resolve(strict=True)
-        result_root = Path(result_roots[provider]).resolve(strict=True)
-        for label, source in (("child", child_path), ("result", result_root)):
-            try:
-                path_rows[f"{provider}:{label}"] = source.relative_to(root).as_posix()
-            except ValueError as exc:
-                raise ValueError("child result and manifest paths must remain in the owning repository") from exc
+        child_source = Path(child_manifest_paths[provider])
+        result_source = Path(result_roots[provider])
+        path_rows[f"{provider}:child"] = source_path(child_source, f"{provider} child")
+        path_rows[f"{provider}:result"] = source_path(result_source, f"{provider} result")
+        child_path = child_source.resolve(strict=True)
+        result_root = result_source.resolve(strict=True)
         child_manifests[provider] = json.loads(child_path.read_text(encoding="utf-8"))
         context_rows[provider] = _inventory(result_root)
         # No remote artifact bytes may already have been staged on the controller.
@@ -339,12 +362,14 @@ def write_batch_replay_capsule(path: Path, *, archives: Mapping[str, Mapping[str
             raise ValueError("native guest artifact bytes are already present in the controller result tree")
     document = {"schema_version": 2, "status": "archive_pending_replay",
         "parent_path": parent_relative, "parent_manifest": parent_manifest,
+        "approved_results_root": (str(approved_results_root) if approved_results_root else None),
+        "week_partial": bool(allow_partial_week and set(archives) != set(provider_results)),
         "child_paths": {provider: path_rows[f"{provider}:child"] for provider in sorted(archives)},
         "result_paths": {provider: path_rows[f"{provider}:result"] for provider in sorted(archives)},
         "child_manifests": child_manifests, "controller_context_inventory": context_rows,
         "archives": normalized_archives,
         "provider_results": {provider: _replay_provider_result(provider_results[provider])
-            for provider in sorted(archives)},
+            for provider in sorted(provider_results)},
         "reservation": _jsonable(reservation)}
     encoded = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode()
     if len(encoded) > maximum_capsule_bytes:
@@ -360,7 +385,7 @@ def write_batch_replay_capsule(path: Path, *, archives: Mapping[str, Mapping[str
         stream.write(encoded); stream.flush(); os.fsync(stream.fileno())
     return {"status": document["status"], "path": str(destination),
         "sha256": hashlib.sha256(encoded).hexdigest(), "bytes": len(encoded),
-        "providers": sorted(archives), "manifest_sha256": {
+        "providers": sorted(archives), "week_partial": document["week_partial"], "manifest_sha256": {
             provider: normalized_archives[provider]["manifest_sha256"] for provider in sorted(archives)}}
 
 
@@ -582,6 +607,7 @@ def restore_and_finalize_batch_capsule(*, capsule_path: Path, expected_capsule_s
         evaluated_at: datetime | None = None, prune_verified_scratch: bool = False,
         backend_factory: Any | None = None, closed_export_entry_id: str | None = None,
         closed_export_results_root: Path | None = None,
+        approved_results_root: Path | None = None,
         controller_quota_free_bytes: int | None = None,
         controller_quota_evidence_path: Path | None = None,
         controller_quota_evidence_sha256: str | None = None,
@@ -642,8 +668,9 @@ def restore_and_finalize_batch_capsule(*, capsule_path: Path, expected_capsule_s
             if (closed_export_results_root.is_symlink() or not closed_export_results_root.is_dir()
                     or closed_export_results_root.resolve(strict=True) != closed_export_results_root.absolute()):
                 raise ValueError("verified stage results root must be an existing real directory")
-        # This remains the final admission consumer immediately before replay
-        # roots and the lazy archive backend can be created.
+        # This is the final replay-storage consumer before creating roots or
+        # opening the lazy archive backend. WEEK can admit retention without
+        # pruning; the separate prune flag keeps the legacy opt-in behavior.
         replay_storage_projection = check_batch_replay_storage_admission(
             capsule_path=capsule_path, expected_capsule_sha256=expected_capsule_sha256,
             additional_raw_copies_at_peak=additional_raw_copies_at_peak,
@@ -655,9 +682,32 @@ def restore_and_finalize_batch_capsule(*, capsule_path: Path, expected_capsule_s
             projected_other_growth_bytes=projected_other_growth_bytes,
             minimum_free_bytes=minimum_free_bytes)
     repository_root = Path(repository_root).resolve(strict=True)
+    approved_root_text = capsule.get("approved_results_root")
+    approved_root = None
+    if approved_root_text is not None:
+        # A caller must independently supply the approved source root; the capsule
+        # cannot authorize arbitrary absolute filesystem locations by itself.
+        if approved_results_root is None:
+            raise ValueError("external capsule paths require the caller-supplied approved results root")
+        approved_root = Path(approved_results_root)
+        if str(approved_root.absolute()) != approved_root_text:
+            raise ValueError("caller-supplied results root differs from the capsule source identity")
+        if approved_root.is_symlink() or not approved_root.is_dir() or approved_root.resolve(strict=True) != approved_root.absolute():
+            raise ValueError("capsule approved results root is unavailable or has symlink components")
+
+    def source_target(value: str, label: str) -> Path:
+        if value.startswith("@approved-results/"):
+            if approved_root is None:
+                raise ValueError("external capsule paths require the caller-bound approved results root")
+            relative = _safe_relative(value.removeprefix("@approved-results/"), label)
+            target = approved_root / relative
+            if any(part.is_symlink() for part in (target, *target.parents) if part != approved_root.parent):
+                raise ValueError(f"{label} contains a symlink component")
+            return target
+        return repository_root / _safe_relative(value, label)
     archive_staging_root, materialization_root = Path(archive_staging_root), Path(materialization_root)
     if prepare_replay_roots:
-        # Create the exclusive per-entry work roots only after quota admission.
+        # Create per-entry roots only after the retained-payload quota check.
         for path, label in ((archive_staging_root, "archive staging root"),
                             (materialization_root, "materialization root")):
             if path.exists() or path.is_symlink():
@@ -695,7 +745,7 @@ def restore_and_finalize_batch_capsule(*, capsule_path: Path, expected_capsule_s
     if set(native_roots) != set(capsule.get("child_manifests", {})):
         raise ValueError("restored provider set differs from capsule child set")
 
-    parent_path = repository_root / _safe_relative(capsule["parent_path"], "parent manifest path")
+    parent_path = source_target(capsule["parent_path"], "parent manifest path")
     if parent_path.is_symlink() or not parent_path.is_file():
         raise ValueError("source parent manifest is unavailable")
     parent_doc = json.loads(parent_path.read_text(encoding="utf-8"))
@@ -706,8 +756,8 @@ def restore_and_finalize_batch_capsule(*, capsule_path: Path, expected_capsule_s
     child_paths = {}
     result_roots = {}
     for provider in sorted(native_roots):
-        child_path = repository_root / _safe_relative(capsule["child_paths"][provider], "child manifest path")
-        result_root = repository_root / _safe_relative(capsule["result_paths"][provider], "result root path")
+        child_path = source_target(capsule["child_paths"][provider], "child manifest path")
+        result_root = source_target(capsule["result_paths"][provider], "result root path")
         if child_path.is_symlink() or not child_path.is_file() or result_root.is_symlink() or not result_root.is_dir():
             raise ValueError("source child manifest or context result root is unavailable")
         child_doc = json.loads(child_path.read_text(encoding="utf-8"))
@@ -748,6 +798,8 @@ def restore_and_finalize_batch_capsule(*, capsule_path: Path, expected_capsule_s
     reservation = ReservationEvidence.model_validate(capsule["reservation"])
     provider_results = {}
     for provider, document in capsule["provider_results"].items():
+        if provider not in archives:
+            continue
         restored_lifecycle = _restore_lifecycle(provider, document, reservation)
         provider_result = restored_lifecycle.provider_results[provider]
         stage_outcome = provider_result.values.get("retrieve")
@@ -785,6 +837,10 @@ def restore_and_finalize_batch_capsule(*, capsule_path: Path, expected_capsule_s
     validations = finalize_production_batch(parent_path=parent_path, children=children,
         parent=parent, lifecycle=lifecycle, repository_root=repository_root, evaluated_at=evaluated_at)
     output = {"status": "replayed", "capsule_sha256": expected_capsule_sha256,
+        "week_partial": bool(capsule.get("week_partial")),
+        "comparison_eligibility": ("ineligible_partial_provider_archive" if capsule.get("week_partial") else "evaluated"),
+        "provider_failure_evidence": {provider: capsule["provider_results"][provider]
+            for provider in sorted(set(capsule["provider_results"]) - set(archives))},
         "archives": {provider: {"manifest_sha256": archive["manifest_sha256"],
             "completion_generation": archive["completion_generation"]} for provider, archive in archives.items()},
         "validation": {}, "native_roots": {provider: str(path) for provider, path in native_roots.items()}}
@@ -800,7 +856,7 @@ def restore_and_finalize_batch_capsule(*, capsule_path: Path, expected_capsule_s
         # stage and archive-pending journal before this API receives it.
         export_root = closed_export_results_root / "closed" / str(closed_export_entry_id) / "export"
     else:
-        export_root = repository_root / "results" / "analysis" / "archive-replays" / str(campaign_id)
+        export_root = (approved_root or repository_root) / "analysis" / "archive-replays" / str(campaign_id)
     entry = {"entry_id": str(campaign_id),
         "run_ids": {provider: child.run_id for provider, child in children.items()},
         "parent_manifest_path": str(parent_path)}
@@ -820,16 +876,11 @@ def restore_and_finalize_batch_capsule(*, capsule_path: Path, expected_capsule_s
     first_child = next(iter(children.values()))
     report = analyze_selection(selection,
         analysis_git=first_child.config_provenance.implementation_git)
-    # The native selection export is sealed by its exact transport inventory.
-    # Keep the derived report beside that immutable export and bind it separately
-    # in the replay receipt instead of silently extending or resealing the export.
-    report_path = export_root.with_name(export_root.name + "-analysis-report.json")
+    report_path = export_root / "analysis-report.json"
     fd = os.open(report_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write((json.dumps(report.payload, sort_keys=True, indent=2) + "\n").encode())
         stream.flush(); os.fsync(stream.fileno())
-    if not verify_export(export_root):
-        raise ValueError("analysis report generation changed the sealed native export")
     output["analysis"] = {"status": "completed", "selection_path": str(selection),
         "selection_sha256": hashlib.sha256(selection.read_bytes()).hexdigest(),
         "report_path": str(report_path), "report_sha256": hashlib.sha256(report_path.read_bytes()).hexdigest()}

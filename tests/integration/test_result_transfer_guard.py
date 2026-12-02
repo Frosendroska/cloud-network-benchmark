@@ -19,8 +19,13 @@ from cloud_network_benchmark.contracts.execution import (
     BOUNDED_COPY_EOF_MARKER, CommandRequest, CommandResult, SubprocessCommandRunner,
 )
 from cloud_network_benchmark.financial_controls import (
-    FinancialError, financial_binding, transfer_terms, validate_authority,
+    FinancialError, _SOURCE_VALIDATION_CACHE, _begin_ledger_source_validation_scope,
+    _clear_source_validation_scope_after_fork, _end_ledger_source_validation_scope,
+    Source, _o3_predecessor_cleanup_event_index,
+    _validate_o3_predecessor_terminal, _verified_settlement_amounts,
+    financial_binding, transfer_terms, validate_authority, validate_stored_commitment,
 )
+from cloud_network_benchmark import financial_controls
 from cloud_network_benchmark.lifecycle_bundle import retrieve_closed_bundle_with_ledger
 from cloud_network_benchmark.orchestration import SavedLifecycleRecovery, write_recovery_journal
 from cloud_network_benchmark.orchestration import _remaining_f11_allowance
@@ -36,6 +41,272 @@ def _paid_reservation(tmp_path):
     decision = book.reserve(plans[0][0], plan=plans[0][1])
     assert decision.status == "reserved", decision.reasons
     return book, decision.evidence.reservation_id.value, plans[0][1].allowance
+
+
+def test_stored_commitment_validation_memo_is_row_and_lock_scope_bound(tmp_path, monkeypatch):
+    book, reservation_id, _ = _paid_reservation(tmp_path)
+    record = book._read()["reservations"][reservation_id]
+
+    # Public validation outside a ledger lock scope never creates a cache.
+    validate_stored_commitment(record, scope_id=book.scope_id)
+    assert _SOURCE_VALIDATION_CACHE.get() is None
+
+    token = _begin_ledger_source_validation_scope()
+    try:
+        validate_stored_commitment(record, scope_id=book.scope_id)
+        cache = _SOURCE_VALIDATION_CACHE.get()
+        assert len(cache["stored_commitments"]) == 1
+        validate_stored_commitment(record, scope_id=book.scope_id)
+        assert len(cache["stored_commitments"]) == 1
+
+        # A complete-row change cannot reuse the prior positive validation.
+        changed = {**record, "incurred_usd": "0.01"}
+        validate_stored_commitment(changed, scope_id=book.scope_id)
+        assert len(cache["stored_commitments"]) == 2
+
+        # A failed row is never memoized.
+        invalid = {**record, "financial": {**record["financial"], "scope_id": "other-scope"}}
+        before = len(cache["stored_commitments"])
+        with pytest.raises(FinancialError, match="financial_ledger_invalid"):
+            validate_stored_commitment(invalid, scope_id=book.scope_id)
+        assert len(cache["stored_commitments"]) == before
+    finally:
+        _end_ledger_source_validation_scope(token)
+    assert _SOURCE_VALIDATION_CACHE.get() is None
+
+    # A new lock scope starts empty and cannot inherit prior positive results.
+    token = _begin_ledger_source_validation_scope()
+    try:
+        cache = _SOURCE_VALIDATION_CACHE.get()
+        assert cache["stored_commitments"] == {}
+        validate_stored_commitment(record, scope_id=book.scope_id)
+        assert len(cache["stored_commitments"]) == 1
+        # A transitive verified source read that exceeded the byte-cache bound
+        # during this validation prevents memoizing the row.
+        source_path = tmp_path / "SYNTHETIC-uncached-source.json"
+        source_path.write_bytes(b"{}")
+        source = Source(path=str(source_path),
+            sha256=hashlib.sha256(source_path.read_bytes()).hexdigest())
+        original_key = financial_controls._stored_commitment_validation_key
+        monkeypatch.setattr(financial_controls, "_SOURCE_VALIDATION_CACHE_MAX_SOURCES", 0)
+        def key_with_uncached_nested_source(row, scope_id):
+            key = original_key(row, scope_id)
+            source.read()
+            return key
+        monkeypatch.setattr(financial_controls, "_stored_commitment_validation_key",
+            key_with_uncached_nested_source)
+        changed_again = {**record, "incurred_usd": "0.02"}
+        validate_stored_commitment(changed_again, scope_id=book.scope_id)
+        assert len(cache["stored_commitments"]) == 1
+    finally:
+        _end_ledger_source_validation_scope(token)
+
+    _clear_source_validation_scope_after_fork()
+    assert _SOURCE_VALIDATION_CACHE.get() is None
+    token = _begin_ledger_source_validation_scope()
+    try:
+        assert _SOURCE_VALIDATION_CACHE.get()["stored_commitments"] == {}
+    finally:
+        _end_ledger_source_validation_scope(token)
+
+    # The memo entry count has a hard per-operation bound.
+    monkeypatch.setattr(financial_controls, "_SOURCE_VALIDATION_CACHE_MAX_SOURCES", 128)
+    monkeypatch.setattr(financial_controls,
+        "_STORED_COMMITMENT_VALIDATION_CACHE_MAX_ROWS", 1)
+    token = _begin_ledger_source_validation_scope()
+    try:
+        cache = _SOURCE_VALIDATION_CACHE.get()
+        validate_stored_commitment(record, scope_id=book.scope_id)
+        validate_stored_commitment({**record, "incurred_usd": "0.03"},
+            scope_id=book.scope_id)
+        assert len(cache["stored_commitments"]) == 1
+    finally:
+        _end_ledger_source_validation_scope(token)
+
+
+def test_nonlegacy_stored_timing_memo_uses_persisted_authorization_instants(tmp_path, monkeypatch):
+    book, reservation_id, _ = _paid_reservation(tmp_path)
+    record = book._read()["reservations"][reservation_id]
+    financial = record["financial"]
+    authority_path = Path(financial["authority"]["path"])
+    authority = json.loads(authority_path.read_text())
+    unused = {"path": str(tmp_path / "SYNTHETIC-unused-source.json"), "sha256": "a" * 64}
+    exposure = {"path": unused["path"], "sha256": financial_controls._O4_RETRY_CAP_REMOVAL_SHA256}
+    authority.update(continuation_authorization=unused,
+        financial_policy_amendment=unused,
+        continuation_exposure_amendment=exposure,
+        continuation_resume_source=unused,
+        continuation_budget_amendment=unused,
+        continuation_timing_proposal=unused)
+    authority_path.write_text(json.dumps(authority, sort_keys=True) + "\n")
+    financial["authority"] = {"path": str(authority_path),
+        "sha256": hashlib.sha256(authority_path.read_bytes()).hexdigest()}
+    financial.update(continuation_authorization=unused,
+        financial_policy_amendment={"sha256": financial_controls._O2_AMENDMENT_SHA256},
+        continuation_exposure_amendment=exposure,
+        continuation_resume_source=unused,
+        continuation_budget_amendment=unused,
+        continuation_timing_proposal=unused)
+
+    observed = []
+    monkeypatch.setattr(financial_controls, "validate_o9_resume_source", lambda *_a, **_k: None)
+    monkeypatch.setattr(financial_controls, "validate_o9_budget_amendment_source", lambda *_a, **_k: None)
+    def capture_timing(_ref, **kwargs):
+        observed.append((kwargs["now"], kwargs["end"]))
+    monkeypatch.setattr(financial_controls, "validate_continuation_timing_proposal_source",
+        capture_timing)
+    expected = (datetime.fromisoformat(authority["approved_at"]),
+        datetime.fromisoformat(authority["valid_until"]))
+    token = _begin_ledger_source_validation_scope()
+    try:
+        validate_stored_commitment(record, scope_id=book.scope_id)
+        assert observed == [expected]
+        validate_stored_commitment(record, scope_id=book.scope_id)
+        assert observed == [expected]
+    finally:
+        _end_ledger_source_validation_scope(token)
+
+
+def test_lock_source_cache_keeps_small_monkeypatched_bounds(tmp_path, monkeypatch):
+    first = tmp_path / "SYNTHETIC-source-one.json"
+    second = tmp_path / "SYNTHETIC-source-two.json"
+    first.write_bytes(b"1234")
+    second.write_bytes(b"56")
+    first_ref = Source(path=str(first), sha256=hashlib.sha256(first.read_bytes()).hexdigest())
+    second_ref = Source(path=str(second), sha256=hashlib.sha256(second.read_bytes()).hexdigest())
+    monkeypatch.setattr(financial_controls, "_SOURCE_VALIDATION_CACHE_MAX_SOURCES", 1)
+    monkeypatch.setattr(financial_controls, "_SOURCE_VALIDATION_CACHE_MAX_BYTES", 4)
+    token = _begin_ledger_source_validation_scope()
+    try:
+        assert first_ref.read() == b"1234"
+        assert second_ref.read() == b"56"
+        cache = _SOURCE_VALIDATION_CACHE.get()
+        assert len(cache["bytes"]) == 1
+        assert cache["bytes_total"] == 4
+        assert cache["uncached_source_read_count"] == 1
+    finally:
+        _end_ledger_source_validation_scope(token)
+
+
+def test_next_debit_lock_scope_rechecks_changed_authority_source(tmp_path):
+    book, rid, _ = _paid_reservation(tmp_path)
+    assert book.debit_result_transfer(rid, provider="aws", attempt_id="vm-a:1",
+        maximum_payload_bytes=1)
+    record = book.inspect()["reservations"][rid]
+    authority_path = Path(record["financial"]["authority"]["path"])
+    authority_path.write_bytes(authority_path.read_bytes() + b" ")
+    assert not book.debit_result_transfer(rid, provider="aws", attempt_id="vm-a:2",
+        maximum_payload_bytes=1)
+
+
+def test_o3_cleanup_index_checks_sources_once_and_current_open_flags_each_time(tmp_path, monkeypatch):
+    reservation_id = "SYNTHETIC-PREDECESSOR"
+    providers = {"aws", "azure", "gcp"}
+    events = {}
+    for provider in sorted(providers):
+        source_path = tmp_path / f"{provider}.json"
+        source_path.write_text(f"synthetic {provider}")
+        payload = {"reservation_id": reservation_id, "provider": provider,
+            "source_path": str(source_path),
+            "source_sha256": hashlib.sha256(source_path.read_bytes()).hexdigest(),
+            "cleanup_verified_absent": True, "billable_resources_present": False,
+            "absence_evidence_id": f"absence-{provider}",
+            "absent_resource_ids": [f"resource-{provider}"]}
+        events[f"event-{provider}"] = {"payload": payload,
+            "digest": hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()}
+    malformed_payload = {"reservation_id": [], "provider": {}}
+    events["malformed"] = {"payload": malformed_payload, "digest": "0" * 64}
+    reads = []
+    original_source_read = Source.read
+    def count_source_read(source):
+        reads.append(source.path)
+        return original_source_read(source)
+    monkeypatch.setattr(Source, "read", count_source_read)
+    index = _o3_predecessor_cleanup_event_index(events, {reservation_id: providers})
+    assert index == {(reservation_id, provider) for provider in providers}
+    assert len(reads) == len(providers)
+
+    record = {"plan": {"providers": sorted(providers)}, "cleanup_open": False,
+        "lifecycle_terminal": True, "provider_cleanup": {p: True for p in providers},
+        "provider_billing": {p: {"final": False} for p in providers}}
+    state = {"events": events, "cleanup_open": [], "cleanup_blocked": []}
+    _validate_o3_predecessor_terminal(state, reservation_id, record, index)
+    state["cleanup_open"].append(reservation_id)
+    with pytest.raises(FinancialError, match="financial_continuation_predecessor_open"):
+        _validate_o3_predecessor_terminal(state, reservation_id, record, index)
+    assert len(reads) == len(providers)
+
+    wrong_digest = {"payload": events["event-aws"]["payload"], "digest": "0" * 64}
+    missing_payload = {**events["event-azure"]["payload"],
+        "source_path": str(tmp_path / "missing-source.json")}
+    missing_source = {"payload": missing_payload,
+        "digest": hashlib.sha256(json.dumps(missing_payload, sort_keys=True).encode()).hexdigest()}
+    invalid_index = _o3_predecessor_cleanup_event_index(
+        {"wrong": wrong_digest, "missing": missing_source},
+        {reservation_id: providers})
+    assert invalid_index == set()
+    with pytest.raises(FinancialError, match="financial_continuation_predecessor_open"):
+        _validate_o3_predecessor_terminal(
+            {"events": {"wrong": wrong_digest, "missing": missing_source},
+             "cleanup_open": [], "cleanup_blocked": []},
+            reservation_id, record, invalid_index)
+
+
+def test_unknown_provider_bill_skips_irrelevant_settlement_event_scan():
+    class NoEventScan(dict):
+        def items(self):
+            raise AssertionError("unknown bills must retain conservative liability without scanning events")
+
+    providers = {"aws", "azure", "gcp"}
+    record = {"reservation_id": "SYNTHETIC-UNKNOWN-BILL",
+        "plan": {"providers": sorted(providers)},
+        "provider_billing": {p: {"final": False} for p in providers},
+        "cleanup_open": False, "lifecycle_terminal": True,
+        "provider_cleanup": {p: True for p in providers}}
+    state = {"events": NoEventScan(), "cleanup_open": [], "cleanup_blocked": []}
+    assert _verified_settlement_amounts(record, state) is None
+
+
+def test_check_stage_fit_revalidation_scope_resets_and_rechecks_live_source(tmp_path, monkeypatch):
+    from cloud_network_benchmark import admission as admission_module
+    from cloud_network_benchmark.orchestration import _remaining_f11_allowance
+
+    book, rid, allowance = _paid_reservation(tmp_path)
+    begins = []
+    ends = []
+    original_begin = admission_module._begin_ledger_source_validation_scope
+    original_end = admission_module._end_ledger_source_validation_scope
+    def begin_scope():
+        token = original_begin()
+        begins.append(token)
+        return token
+    def end_scope(token):
+        ends.append(token)
+        return original_end(token)
+    monkeypatch.setattr(admission_module, "_begin_ledger_source_validation_scope", begin_scope)
+    monkeypatch.setattr(admission_module, "_end_ledger_source_validation_scope", end_scope)
+    remaining = _remaining_f11_allowance(allowance, "retrieval")
+
+    first = book.check_stage_fit(rid, stage="retrieval", remaining=remaining)
+    assert first.eligible
+    assert len(begins) == len(ends) == 1  # ledger read and revalidation share one lock scope
+    assert _SOURCE_VALIDATION_CACHE.get() is None
+
+    record = book.inspect()["reservations"][rid]
+    authority_path = Path(record["financial"]["authority"]["path"])
+    authority_path.write_bytes(authority_path.read_bytes() + b" ")
+    second = book.check_stage_fit(rid, stage="retrieval", remaining=remaining)
+    assert not second.eligible and "financial_source_changed" in second.reason_codes
+    assert len(begins) == len(ends) == 3
+    assert _SOURCE_VALIDATION_CACHE.get() is None
+
+    def fail_revalidation(*_args, **_kwargs):
+        raise FinancialError("synthetic-revalidation-failure")
+    monkeypatch.setattr(admission_module, "revalidate_financial_record", fail_revalidation)
+    failed = book.check_stage_fit(rid, stage="retrieval", remaining=remaining)
+    assert not failed.eligible and failed.reason_codes == ("synthetic-revalidation-failure",)
+    assert len(begins) == len(ends) == 4
+    assert _SOURCE_VALIDATION_CACHE.get() is None
 
 
 def test_sourced_price_requires_payload_and_separate_protocol_allowance(tmp_path):
@@ -445,7 +716,7 @@ def test_archive_sink_bounded_transport_publishes_through_injected_gcs_backend(t
 
 def test_remote_guest_archive_creation_and_bounded_fetch_publish_end_to_end(tmp_path):
     import re
-    from cloud_network_benchmark.guest_archive import create_guest_archive, create_remote_guest_archive
+    from cloud_network_benchmark.guest_archive import create_remote_guest_archive
     from cloud_network_benchmark.gcs_archive import publish_guest_archive_parts
     from cloud_network_benchmark.lifecycle_remote import _fetch_bounded_guest_archive_part
     from tests.unit.test_gcs_archive import FakeGCS
@@ -459,6 +730,9 @@ def test_remote_guest_archive_creation_and_bounded_fetch_publish_end_to_end(tmp_
         target = root / "measurements" / "native.csv"
         target.parent.mkdir(parents=True)
         target.write_bytes((role + " native evidence\n").encode())
+        build = root / "build" / "runtime"
+        build.mkdir(parents=True)
+        (build / "native-link").symlink_to("/etc/passwd")
         content = target.read_bytes()
         inventories[role] = [{"path": "measurements/native.csv", "size_bytes": len(content),
             "sha256": hashlib.sha256(content).hexdigest()}]
@@ -501,16 +775,20 @@ def test_remote_guest_archive_creation_and_bounded_fetch_publish_end_to_end(tmp_
                 argv = shlex.split(remote_command[-1])
                 def option(name): return argv[argv.index(name) + 1]
                 inventory_path = self._remote_path(role, option("--inventory"))
-                try:
-                    manifest = create_guest_archive(workspace_roots[role], archive_roots[role],
-                        maximum_part_bytes=int(option("--maximum-part-bytes")),
-                        maximum_archive_bytes=int(option("--maximum-archive-bytes")),
-                        minimum_free_bytes=int(option("--minimum-free-bytes")),
-                        expected_inventory=json.loads(inventory_path.read_text(encoding="utf-8")))
-                except Exception as exc:
-                    raise AssertionError(
-                        f"fake guest archive creation failed: {type(exc).__name__}: {exc}") from exc
-                return result(request.action_id, json.dumps(manifest, sort_keys=True))
+                staged_package = helper_roots[role] / "cloud_network_benchmark"
+                assert all((staged_package / name).is_file()
+                    for name in ("closed_archive.py", "guest_archive.py"))
+                guest_argv = [sys.executable, "-S", "-m", "cloud_network_benchmark.guest_archive",
+                    "--source", str(workspace_roots[role]), "--destination", str(archive_roots[role]),
+                    "--maximum-part-bytes", option("--maximum-part-bytes"),
+                    "--maximum-archive-bytes", option("--maximum-archive-bytes"),
+                    "--minimum-free-bytes", option("--minimum-free-bytes"),
+                    "--inventory", str(inventory_path)]
+                completed = subprocess.run(guest_argv, cwd=tmp_path,
+                    env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(helper_roots[role])},
+                    capture_output=True, text=True, timeout=request.timeout_seconds, check=False)
+                return result(request.action_id, completed.stdout[:16_384],
+                    success=completed.returncode == 0, stderr=completed.stderr[:16_384])
             return result(request.action_id)
 
         def run_bounded_copy(self, request, destination, maximum_payload_bytes):
@@ -555,6 +833,45 @@ def test_remote_guest_archive_creation_and_bounded_fetch_publish_end_to_end(tmp_
     assert len(receive_actions) == 2
     assert any(action.startswith("f09-guest-archive-") for action in transport.calls)
     assert not list(staging.iterdir())
+
+
+def test_failed_guest_archive_cli_keeps_bounded_command_action_evidence(tmp_path):
+    from cloud_network_benchmark.guest_archive import (
+        GuestArchiveCommandFailure, create_remote_guest_archive,
+    )
+
+    c = connection(tmp_path)
+
+    class FailedGuestCli:
+        def run(self, request):
+            if request.action_id.startswith(f"f09-guest-archive-{c.deployment_id}-"):
+                stdout = (f"auth={c.vm_a.authentication_reference} host_key={c.vm_a.host_key_reference} "
+                    "secret=stdout-secret " + "x" * 5000)
+                stderr = (f"guest archive failed: api_token=stderr-secret auth={c.vm_a.authentication_reference} "
+                    f"host_key={c.vm_a.host_key_reference}\x1b[31m" + "e" * 5000)
+                return result(request.action_id, stdout=stdout, success=False, stderr=stderr)
+            return result(request.action_id)
+
+    with pytest.raises(GuestArchiveCommandFailure) as caught:
+        create_remote_guest_archive(c, role="vm_a", source_directory="/var/lib/cnb/work",
+            archive_directory=f"/tmp/cnb-closed-{c.deployment_id}-vm_a",
+            expected_inventory=[{"path": "measurements/native.csv", "size_bytes": 1,
+                "sha256": "0" * 64}], maximum_part_bytes=4096,
+            maximum_archive_bytes=2_000_000, minimum_free_bytes=0,
+            runner=FailedGuestCli(), deadline=deadline(), clock=lambda: 100)
+
+    action = caught.value.actions[0]
+    assert action["action_id"].startswith("f09-guest-archive-")
+    assert action["result"]["exit_code"] == 1
+    assert action["result"]["stdout"].startswith("auth=[REDACTED] host_key=[REDACTED] secret=[REDACTED] ")
+    assert action["result"]["stdout"].endswith("...[truncated]")
+    assert len(action["result"]["stderr"]) <= 4096 + len("...[truncated]")
+    assert "\x1b" not in action["result"]["stderr"]
+    for secret in (c.vm_a.authentication_reference, c.vm_a.host_key_reference,
+            "stdout-secret", "stderr-secret"):
+        assert secret not in action["result"]["stdout"]
+        assert secret not in action["result"]["stderr"]
+    assert "api_token=[REDACTED]" in action["result"]["stderr"]
 
 
 def test_archive_sink_source_growth_is_bounded_and_not_retried(tmp_path):

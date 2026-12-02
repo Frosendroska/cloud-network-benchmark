@@ -13,6 +13,7 @@ import os
 import re
 import tempfile
 import threading
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
@@ -241,7 +242,9 @@ def validate_guest_progress(value: Mapping[str, Any], *, deployment_id: str) -> 
     """Validate the bounded VM-A progress receipt before controller callbacks."""
     if (not isinstance(value, Mapping)
             or set(value) not in ({"deployment_id", "producer", "sockperf_chunks"},
-                                  {"deployment_id", "producer", "sockperf_chunks", "tcp_client", "iperf3_outputs"})
+                                  {"deployment_id", "producer", "sockperf_chunks", "tcp_client", "iperf3_outputs"},
+                                  {"deployment_id", "producer", "sockperf_chunks", "command_journal"},
+                                  {"deployment_id", "producer", "sockperf_chunks", "tcp_client", "iperf3_outputs", "command_journal"})
             or value.get("deployment_id") != deployment_id):
         raise ValueError("guest observer progress deployment/schema mismatch")
     chunks = value.get("sockperf_chunks")
@@ -293,11 +296,56 @@ def validate_guest_progress(value: Mapping[str, Any], *, deployment_id: str) -> 
                 raise ValueError("guest observer iperf3 output receipt is duplicated or malformed")
             output_paths.add(row["path"])
             normalized_outputs.append({key: output[key] for key in allowed})
+    journal = value.get("command_journal", [])
+    if not isinstance(journal, list) or len(journal) > 576:
+        raise ValueError("guest observer command journal is invalid")
+    normalized_journal = []
+    seen_actions = set()
+    for row in journal:
+        if not isinstance(row, Mapping):
+            raise ValueError("guest observer command journal row is malformed")
+        required = {"kind", "action_id", "unit_id", "path", "argv", "boot_id", "start_ticks",
+            "started_at", "started_monotonic", "timeout_seconds", "requested_seconds",
+            "streaming_output", "state", "exit_code", "finished_at", "finished_monotonic"}
+        if set(row) != required or row["kind"] not in {"producer", "tcp_client"}:
+            raise ValueError("guest observer command journal fields are incomplete")
+        prefix = "sockperf-" if row["kind"] == "producer" else "iperf3-"
+        if (not isinstance(row["action_id"], str) or row["action_id"] != prefix + row["unit_id"]
+                or row["action_id"] in seen_actions or not isinstance(row["argv"], list)
+                or not row["argv"] or any(not isinstance(arg, str) for arg in row["argv"])):
+            raise ValueError("guest observer command journal identity or argv is invalid")
+        seen_actions.add(row["action_id"])
+        if (type(row["start_ticks"]) is not int or row["start_ticks"] <= 0
+                or not isinstance(row["boot_id"], str) or len(row["boot_id"]) != 36
+                or type(row["started_monotonic"]) not in {int, float}
+                or not math.isfinite(row["started_monotonic"])):
+            raise ValueError("guest observer command journal process clock is invalid")
+        if row["state"] not in {"running", "succeeded", "failed", "interrupted"}:
+            raise ValueError("guest observer command journal state is invalid")
+        try:
+            started_at = datetime.fromisoformat(str(row["started_at"]).replace("Z", "+00:00"))
+            if started_at.tzinfo is None or started_at.utcoffset() is None:
+                raise ValueError
+            if row["state"] == "running":
+                if row["finished_at"] is not None or row["finished_monotonic"] is not None or row["exit_code"] is not None:
+                    raise ValueError
+            else:
+                finished_at = datetime.fromisoformat(str(row["finished_at"]).replace("Z", "+00:00"))
+                if (finished_at.tzinfo is None or finished_at.utcoffset() is None
+                        or type(row["finished_monotonic"]) not in {int, float}
+                        or not math.isfinite(row["finished_monotonic"])
+                        or row["finished_monotonic"] < row["started_monotonic"]
+                        or type(row["exit_code"]) is not int):
+                    raise ValueError
+        except (TypeError, ValueError):
+            raise ValueError("guest observer command journal UTC/monotonic interval is invalid") from None
+        normalized_journal.append(dict(row))
         if tcp_client is not None and not any(
                 item["path"] == tcp_client["path"] and item["state"] == "current" for item in normalized_outputs):
             raise ValueError("active iperf3 client is missing its current output mapping")
     return {"deployment_id": deployment_id, "producer": producer, "sockperf_chunks": normalized,
-            **({"tcp_client": tcp_client, "iperf3_outputs": normalized_outputs} if "tcp_client" in value else {})}
+            **({"tcp_client": tcp_client, "iperf3_outputs": normalized_outputs} if "tcp_client" in value else {}),
+            **({"command_journal": normalized_journal} if "command_journal" in value else {})}
 
 
 def _progress_process(value: Mapping[str, Any], kind: str) -> dict[str, Any]:
@@ -341,6 +389,7 @@ class GuestObserverProgress:
         self._chunks: list[dict[str, Any]] = []
         self._tcp_client: dict[str, Any] | None = None
         self._iperf3_outputs: list[dict[str, Any]] = []
+        self._command_journal: dict[str, dict[str, Any]] = {}
         self._units = {}
         self._day_context = None
         if observation is not None:
@@ -372,11 +421,37 @@ class GuestObserverProgress:
         exit_code = event.get("exit_code")
         if event["event"] == "completed" and (type(exit_code) is not int):
             raise ValueError("measurement completion has no actual process exit code")
-        enriched = {key: value for key, value in event.items() if key not in {"event", "exit_code"}}
+        enriched = {key: value for key, value in event.items()
+            if key not in {"event", "exit_code", "argv", "started_at", "started_monotonic",
+                "finished_at", "finished_monotonic"}}
         enriched.update({key: unit[key] for key in ("phase", "streams", "trial_index", "parent_unit_id")})
         process = _progress_process(enriched, kind)
         path = process["path"]
         with self._lock:
+            journal_row = {"kind": kind, "action_id": action_id, "unit_id": unit_id,
+                "path": path, "argv": list(event.get("argv", [])), "boot_id": process["boot_id"],
+                "start_ticks": process["start_ticks"], "started_at": event.get("started_at"),
+                "started_monotonic": event.get("started_monotonic"),
+                "timeout_seconds": process["timeout_seconds"],
+                "requested_seconds": process["requested_seconds"],
+                "streaming_output": process["streaming_output"], "state": "running",
+                "exit_code": None, "finished_at": None, "finished_monotonic": None}
+            if event["event"] == "started":
+                if (journal_row["argv"] and isinstance(journal_row["started_at"], str)
+                        and type(journal_row["started_monotonic"]) in {int, float}):
+                    if action_id in self._command_journal:
+                        raise ValueError("observer command journal action is duplicated")
+                    self._command_journal[action_id] = journal_row
+            else:
+                current_journal = self._command_journal.get(action_id)
+                if current_journal is not None:
+                    if (current_journal["path"] != path
+                            or current_journal["boot_id"] != process["boot_id"]
+                            or current_journal["start_ticks"] != process["start_ticks"]):
+                        raise ValueError("observer command completion differs from its captured start")
+                    current_journal.update({"state": "succeeded" if exit_code == 0 else "failed",
+                        "exit_code": exit_code, "finished_at": event.get("finished_at"),
+                        "finished_monotonic": event.get("finished_monotonic")})
             if kind == "producer":
                 if event["event"] == "started":
                     if self._current_process is not None:
@@ -418,7 +493,8 @@ class GuestObserverProgress:
             snapshot = {"deployment_id": self.deployment_id,
                 "producer": self._current_process,
                 "sockperf_chunks": getattr(self, "_chunks", []),
-                "tcp_client": self._tcp_client, "iperf3_outputs": self._iperf3_outputs}
+                "tcp_client": self._tcp_client, "iperf3_outputs": self._iperf3_outputs,
+                "command_journal": list(self._command_journal.values())}
             _atomic_bytes(self.path, _json_bytes(snapshot), replace=True)
 
 

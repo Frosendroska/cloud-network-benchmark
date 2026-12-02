@@ -26,6 +26,10 @@ MAX_TOOL_BYTES = 256 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 TARGET_OS = "ubuntu-24.04"
 TARGET_ARCH = "x86_64"
+OPERATIONAL_BUILD_HEADS = {
+    "sockperf": "b52be5252fa081d62b7ef4bd102873908360a200",
+    "iperf3": "85ae0f102fcc8dd0abc937de7486ff150e7b28d2",
+}
 
 
 def _sha(path: Path) -> str:
@@ -82,7 +86,7 @@ class BuildReceipt(StrictModel):
                 "sockperf-3.10-enabled-v1"),
             "iperf3": ("https://codeload.github.com/esnet/iperf/tar.gz/2acfcfe94e928e74542c9f107e02aa6dd4748a79",
                 "2acfcfe94e928e74542c9f107e02aa6dd4748a79",
-                "11b96daadb4a1f17dc24376bb3d0d7feec330efeedc550b1979b1566e9b81661",
+                "0289cff268d6baba375d519d4643afc92f4f54fc482b64455ec6588d49556fa7",
                 "iperf-3.17.1-stats-v1"),
         }
         if self.tool not in expected or self.origin != "controller-prebuilt":
@@ -152,7 +156,9 @@ def _receipt_from_evidence(raw: dict[str, Any], source: "SourceBuild", binary_sh
             or raw.get("origin") != "controller-prebuilt" or raw.get("not_framework_guest_receipt") is not True
             or raw.get("provider_calls") != 0 or raw.get("success") is not True):
         raise ValueError("operational build evidence origin or offline status is invalid")
-    if (raw.get("framework_head") != "b52be5252fa081d62b7ef4bd102873908360a200"
+    source_tool = raw.get("source", {}).get("tool") if isinstance(raw.get("source"), dict) else None
+    expected_framework_head = OPERATIONAL_BUILD_HEADS.get(source_tool)
+    if (expected_framework_head is None or raw.get("framework_head") != expected_framework_head
             or not re.fullmatch(r"[a-f0-9]{64}", str(raw.get("driver_sha256", "")))
             or raw.get("offline_artifact_build_ceiling_seconds", 0) > 900
             or raw.get("production_command_seconds_unchanged") != 90):

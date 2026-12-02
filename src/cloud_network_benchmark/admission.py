@@ -6,6 +6,7 @@ Callers receive durable evidence before handing work to the lifecycle layer.
 from __future__ import annotations
 
 import argparse
+import copy
 import fcntl
 import hashlib
 import json
@@ -15,6 +16,7 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -31,8 +33,245 @@ from .contracts.common import Evidence, ExperimentMode, Provider, StringEvidence
 from .scheduling import assess_provider_skew, inspect_schedule, load_schedule
 from .financial_controls import (FinancialError, legacy_usd_budget_exceeded,
     validate_paid_financial_plan, check_shared_finances, revalidate_financial_record,
-    validate_stored_commitment, transfer_terms)
-from .validation_profiles import PROFILE_SPECS, validate_profile_allowance
+    validate_stored_commitment, transfer_terms, _begin_ledger_source_validation_scope,
+    _end_ledger_source_validation_scope, validate_partial_revaluation_sources,
+    partial_revaluation_identity_sha256, Source, FinancialAuthorization, amount, digest,
+    CALReplacementFinancialDecision, _CAL_REPLACEMENT_SOURCE_SHA256,
+    _o3_predecessor_cleanup_event_index, _validate_o3_predecessor_terminal)
+from .validation_profiles import DAY_26H_PROFILE, DAY_27H_PROFILE, DAY_PROFILES, PROFILE_SPECS, validate_profile_allowance
+
+
+_CAL_CURRENT_HISTORY_FUNDING_SOURCE_SHA256 = (
+    "0da37ba8da1490baa6ce132056a6fce76873eb98f85eeba3dae64077fd3a9874")
+_CAL_DELEGATED_CONTINUATION_SOURCE_SHA256 = (
+    "0dca17a100f06943576a839c32677000625366fa73db49eb2b62e604cd75cca7")
+# Deliberately unset until a concrete root-reviewed disposition is installed.
+# Synthetic transaction tests may patch this exact path/hash pin in-process.
+_CAL_ZERO_EFFECTS_DISPOSITION_PIN: tuple[str, str] | None = (
+    "/etc/cloud-network-benchmark/unbound-evidence/unbound-case/operator-case/reviewed-evidence/unbound-case/unbound-case/CAL-controller-only-continuation-disposition-03.json",
+    "02ea80783213af585a48e44a4ad84a50dad9d251635f73f3699de644926ecb80",
+)
+_CAL_CURRENT_HISTORY_FUNDING_USD = {
+    "primary": Decimal("5.8142"), "uncertainty": Decimal("1.7443"),
+    "tax": Decimal("0"), "replacements": Decimal("0"), "optional": Decimal("0")}
+
+
+def _validated_day_current_history_funding(
+        bundle: Mapping[str, Any] | None, financial_plans: Sequence[tuple[Any, Any]] | None,
+        inputs: Any, scope_id: str, now: datetime):
+    expected_keys = {'operator_scope_source', 'expected_closed_ledger',
+        'financial_authorization_sha256', 'normalized_cost_sha256'}
+    if not isinstance(bundle, Mapping) or set(bundle) != expected_keys:
+        raise ValueError('financial_amendment_invalid: exact DAY current-history source bundle required')
+    if not isinstance(financial_plans, Sequence) or len(financial_plans) != 1:
+        raise ValueError('financial_amendment_invalid: exactly one generated DAY plan/request is required')
+    try:
+        scope_source = Source.model_validate(bundle['operator_scope_source'])
+        baseline = bundle['expected_closed_ledger']
+        if (not isinstance(baseline, Mapping) or set(baseline) != {'revision', 'sha256'}
+                or type(baseline['revision']) is not int or baseline['revision'] < 0
+                or not isinstance(baseline['sha256'], str)
+                or not re.fullmatch(r'[0-9a-f]{64}', baseline['sha256'])
+                or bundle['normalized_cost_sha256'] != inputs.payload_sha256
+                or not re.fullmatch(r'[0-9a-f]{64}', str(bundle['financial_authorization_sha256']))):
+            raise ValueError('invalid closed ledger or exact DAY cost/authority binding')
+        plan, request = financial_plans[0]
+        if (getattr(plan, 'costs', None) is None
+                or plan.costs.payload_sha256 != inputs.payload_sha256
+                or plan.costs.source_path != inputs.source_path
+                or plan.execution_scope != 'paid_request'):
+            raise ValueError('DAY plan does not use the reviewed paid cost Source')
+        snapshot = validate_paid_financial_plan(plan, request, scope_id=scope_id, now=now)
+        if not isinstance(snapshot, Mapping):
+            raise ValueError('DAY plan did not produce a canonical financial snapshot')
+        authority = Source.model_validate(snapshot['authority'])
+        card = FinancialAuthorization.model_validate(authority.json())
+        binding = snapshot['binding']
+        proposal = inputs.payload.get('day_financial_proposal')
+        profile_id = binding.get('workflow_profile')
+        if (not isinstance(proposal, Mapping)
+                or authority.sha256 != bundle['financial_authorization_sha256']
+                or snapshot.get('scope_id') != scope_id or card.ledger_scope_id != scope_id
+                or card.price.path != inputs.source_path or card.price.sha256 != inputs.payload_sha256
+                or card.day_scope_source != scope_source
+                or str(binding.get('mode', '')).rsplit('.', 1)[-1].lower() != 'diagnostic_day'
+                or binding.get('config_id') != 'exp-001-day'
+                or profile_id not in DAY_PROFILES
+                or proposal.get('profile_id') != profile_id
+                or binding.get('lifetime_cap_seconds') != (
+                    97200 if profile_id == DAY_27H_PROFILE else 93600)
+                or (profile_id == DAY_27H_PROFILE and
+                    (card.day_numeric_agreement_source is None
+                     or card.day_numeric_agreement_source.model_dump()
+                        != proposal.get('numeric_agreement')))
+                or (profile_id == DAY_26H_PROFILE and
+                    card.day_numeric_agreement_source is not None)
+                or len(card.entries) != 1 or card.approved_run_count != 3
+                or set(binding.get('run_ids', {})) != {'aws', 'azure', 'gcp'}
+                or len(set(binding.get('run_ids', {}).values())) != 3
+                or set(binding.get('resources', {})) != {'aws', 'azure', 'gcp'}
+                or any(binding['resources'][provider].get('vms') != 2
+                    for provider in ('aws', 'azure', 'gcp'))
+                or card.batch_id != snapshot.get('batch_id')
+                or card.stage_id != snapshot.get('stage_id')):
+            raise ValueError('DAY authorization/card/plan scope mismatch')
+        scope = scope_source.json()
+        if (scope.get('binding_sha256') != digest(binding)
+                or scope.get('grant_identity_sha256') != snapshot.get('day_grant_identity_sha256')
+                or scope.get('case_total_eur') != str(sum(
+                    (amount(v) for v in snapshot['providers_eur'].values()), Decimal(0))
+                    + amount(scope.get('archive_cost_eur')))):
+            raise ValueError('DAY operator scope differs from generated finance binding')
+        return scope_source, dict(baseline), authority, card, dict(snapshot), plan, request
+    except Exception as exc:
+        raise ValueError('financial_amendment_invalid: exact typed DAY funding validation failed') from exc
+
+
+def _validated_cal_current_history_funding(
+        bundle: Mapping[str, Any] | None, financial_plans: Sequence[tuple[Any, Any]] | None,
+        inputs: Any, scope_id: str, now: datetime):
+    """Validate the one exact CAL funding exception using a real typed plan."""
+    expected_keys = {"source", "expected_closed_ledger", "financial_authorization_sha256",
+        "normalized_cost_sha256"}
+    if not isinstance(bundle, Mapping) or set(bundle) != expected_keys:
+        raise ValueError("financial_amendment_invalid: exact CAL current-history source bundle required")
+    if not isinstance(financial_plans, Sequence) or len(financial_plans) != 1:
+        raise ValueError("financial_amendment_invalid: exactly one generated CAL plan/request is required")
+    try:
+        source = Source.model_validate(bundle["source"])
+        source.json()
+        if source.sha256 != _CAL_CURRENT_HISTORY_FUNDING_SOURCE_SHA256:
+            raise ValueError("wrong CAL funding source")
+        baseline = bundle["expected_closed_ledger"]
+        if (not isinstance(baseline, Mapping) or set(baseline) != {"revision", "sha256"}
+                or type(baseline["revision"]) is not int or baseline["revision"] < 0
+                or not isinstance(baseline["sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", baseline["sha256"])):
+            raise ValueError("invalid closed-ledger identity")
+        if (bundle["normalized_cost_sha256"] != inputs.payload_sha256
+                or not re.fullmatch(r"[0-9a-f]{64}", str(bundle["financial_authorization_sha256"]))):
+            raise ValueError("CAL cost or authorization binding mismatch")
+        plan, request = financial_plans[0]
+        plan_costs = getattr(plan, "costs", None)
+        if (plan_costs is None or plan_costs.payload_sha256 != inputs.payload_sha256
+                or plan_costs.source_path != inputs.source_path):
+            raise ValueError("CAL plan does not use the reconciled cost Source")
+        snapshot = validate_paid_financial_plan(plan, request, scope_id=scope_id, now=now)
+        if not isinstance(snapshot, Mapping):
+            raise ValueError("CAL plan did not produce a canonical financial snapshot")
+        authority = Source.model_validate(snapshot["authority"])
+        from .financial_controls import FinancialAuthorization
+        card = FinancialAuthorization.model_validate(authority.json())
+        binding = snapshot["binding"]
+        if (authority.sha256 != bundle["financial_authorization_sha256"]
+                or snapshot.get("scope_id") != scope_id
+                or card.ledger_scope_id != scope_id
+                or card.price.path != inputs.source_path
+                or card.price.sha256 != inputs.payload_sha256
+                or card.cal_approval is None
+                or card.continuation_authorization is not None
+                or binding.get("mode") != "calibration"
+                or binding.get("config_id") != "exp-001-calibration"
+                or binding.get("workflow_profile") != "all_cloud_calibration_v1"
+                or binding.get("lifetime_cap_seconds") != 5100
+                or len(card.entries) != 1 or card.approved_run_count != 3
+                or set(binding.get("run_ids", {})) != {"aws", "azure", "gcp"}
+                or len(set(binding.get("run_ids", {}).values())) != 3
+                or set(binding.get("resources", {})) != {"aws", "azure", "gcp"}
+                or any(binding["resources"][provider].get("vms") != 2
+                       for provider in ("aws", "azure", "gcp"))
+                or card.batch_id != snapshot.get("batch_id")
+                or card.stage_id != snapshot.get("stage_id")):
+            raise ValueError("CAL authorization/card/plan scope mismatch")
+        return source, dict(baseline), authority, card, dict(snapshot), plan, request
+    except Exception as exc:
+        raise ValueError("financial_amendment_invalid: exact typed CAL funding validation failed") from exc
+
+
+def _validated_cal_replacement_funding(
+        bundle: Mapping[str, Any] | None, financial_plans: Sequence[tuple[Any, Any]] | None,
+        inputs: Any, scope_id: str, now: datetime):
+    """Validate one replacement CAL decision against the direct human Source and typed card."""
+    expected_keys = {"source", "expected_closed_ledger", "prior_reservation_id",
+        "financial_authorization_sha256", "normalized_cost_sha256"}
+    if not isinstance(bundle, Mapping) or set(bundle) != expected_keys:
+        raise ValueError("financial_amendment_invalid: exact CAL replacement decision required")
+    if not isinstance(financial_plans, Sequence) or len(financial_plans) != 1:
+        raise ValueError("financial_amendment_invalid: exactly one generated replacement CAL plan/request is required")
+    try:
+        source = Source.model_validate(bundle["source"])
+        source.json()
+        if source.sha256 != _CAL_REPLACEMENT_SOURCE_SHA256:
+            raise ValueError("wrong CAL replacement instruction Source")
+        baseline = bundle["expected_closed_ledger"]
+        if (not isinstance(baseline, Mapping) or set(baseline) != {"revision", "sha256"}
+                or type(baseline["revision"]) is not int or baseline["revision"] < 0
+                or not isinstance(baseline["sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", baseline["sha256"])):
+            raise ValueError("invalid closed-ledger identity")
+        plan, request = financial_plans[0]
+        if (getattr(plan, "costs", None) is None
+                or plan.costs.payload_sha256 != inputs.payload_sha256
+                or plan.costs.source_path != inputs.source_path
+                or bundle["normalized_cost_sha256"] != inputs.payload_sha256):
+            raise ValueError("replacement CAL plan does not use the reconciled cost Source")
+        auth = plan.prerequisites.get("paid_authorization", {})
+        if (not isinstance(auth, Mapping)
+                or auth.get("source_sha256") != bundle["financial_authorization_sha256"]
+                or not re.fullmatch(r"[0-9a-f]{64}", str(bundle["financial_authorization_sha256"]))):
+            raise ValueError("replacement CAL decision does not bind the typed financial card")
+        snapshot = validate_paid_financial_plan(plan, request, scope_id=scope_id, now=now)
+        if not isinstance(snapshot, Mapping):
+            raise ValueError("replacement CAL plan did not produce a canonical financial snapshot")
+        authority = Source.model_validate(snapshot["authority"])
+        card = FinancialAuthorization.model_validate(authority.json())
+        binding = snapshot["binding"]
+        decision = card.cal_replacement_decision
+        runtime_ref = Source.model_validate(binding.get("runtime", {}).get("runtime_source", {}))
+        runtime = runtime_ref.json()
+        runtime_authority = Source.model_validate(runtime.get("calibration_plan_authority_source", {}))
+        barrier = runtime.get("measurement_start_barrier", {})
+        if (runtime_authority != source
+                or runtime.get("workflow_profile") != "all_cloud_calibration_v1"
+                or not isinstance(barrier, Mapping)
+                or barrier.get("start_policy") != "independent_ready"
+                or runtime.get("calibration_manual_review_fallback") is not False):
+            raise ValueError("CAL replacement needs the pinned automatic-plan Source, independent-ready barrier, and disabled manual fallback")
+        if (decision is None or card.cal_approval is not None
+                or decision.source != source
+                or decision.predecessor_reservation_id != bundle["prior_reservation_id"]
+                or decision.closed_ledger_revision != baseline["revision"]
+                or decision.closed_ledger_sha256 != baseline["sha256"]
+                or decision.batch_id != card.batch_id
+                or decision.stage_id != card.stage_id
+                or decision.run_ids != binding.get("run_ids")
+                or decision.normalized_cost_sha256 != inputs.payload_sha256
+                or authority.sha256 != bundle["financial_authorization_sha256"]
+                or snapshot.get("scope_id") != scope_id
+                or card.ledger_scope_id != scope_id
+                or card.price.path != inputs.source_path
+                or card.price.sha256 != inputs.payload_sha256
+                or card.continuation_authorization is not None
+                or binding.get("mode") != "calibration"
+                or binding.get("config_id") != "exp-001-calibration"
+                or binding.get("workflow_profile") != "all_cloud_calibration_v1"
+                or binding.get("lifetime_cap_seconds") != 5100
+                or len(card.entries) != 1 or card.approved_run_count != 3
+                or set(binding.get("run_ids", {})) != {"aws", "azure", "gcp"}
+                or len(set(binding.get("run_ids", {}).values())) != 3
+                or set(binding.get("resources", {})) != {"aws", "azure", "gcp"}
+                or any(binding["resources"][provider].get("vms") != 2
+                       for provider in ("aws", "azure", "gcp"))
+                or card.batch_id != snapshot.get("batch_id")
+                or card.stage_id != snapshot.get("stage_id")):
+            raise ValueError("CAL replacement Source/card/plan scope mismatch")
+        return source, dict(baseline), decision, authority, card, dict(snapshot), plan, request
+    except ValueError as exc:
+        if str(exc).startswith("CAL replacement needs the pinned automatic-plan Source"):
+            raise
+        raise ValueError("financial_amendment_invalid: exact typed CAL replacement validation failed") from exc
+    except Exception as exc:
+        raise ValueError("financial_amendment_invalid: exact typed CAL replacement validation failed") from exc
 
 
 def _decimal(value: Any, name: str = "money") -> Decimal:
@@ -45,6 +284,228 @@ def _decimal(value: Any, name: str = "money") -> Decimal:
     if not result.is_finite() or result < 0:
         raise ValueError(f"{name} must be a finite nonnegative Decimal")
     return result
+
+
+def _validated_o32_amendment_sources(bundle: Mapping[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """Validate the non-dispatch O32 source chain used for a locked top-up check."""
+    from .financial_controls import Source, validate_o32_total_ceiling_amendment_source
+    expected_keys = {"total_ceiling_amendment", "prior_budget_amendment", "prior_ceiling_amendment"}
+    if not isinstance(bundle, Mapping) or set(bundle) != expected_keys:
+        raise ValueError("O32 source bundle must contain exactly the O9, O16 and O32 Sources")
+    refs = {key: Source.model_validate(value) for key, value in bundle.items()}
+    validated = validate_o32_total_ceiling_amendment_source(
+        refs["total_ceiling_amendment"],
+        prior_budget_amendment=refs["prior_budget_amendment"],
+        prior_ceiling_amendment=refs["prior_ceiling_amendment"])
+    return validated, refs
+
+
+def _validated_continuation_working_allocation(
+        financial_plans: Sequence[tuple[Any, Any]] | None, inputs: Any,
+        scope_id: str, now: datetime):
+    """Recompute both parents' financial snapshots through the production validator."""
+    if not isinstance(financial_plans, Sequence) or len(financial_plans) != 2:
+        raise ValueError("financial_amendment_invalid: actual two-parent S1/S3 DRAFT plans are required")
+    from .financial_controls import (FinancialAuthorization, Source,
+        validate_continuation_working_allocation_source)
+    canonical = []
+    card = source = None
+    try:
+        for item in financial_plans:
+            if (not isinstance(item, Sequence) or len(item) != 2):
+                raise ValueError("each financial plan item must be a generated plan/request pair")
+            plan, request = item
+            plan_costs = getattr(plan, "costs", None)
+            if (plan_costs is None or plan_costs.payload_sha256 != inputs.payload_sha256
+                    or plan_costs.source_path != inputs.source_path):
+                raise ValueError("DRAFT plan does not use the reviewed cost Source")
+            snapshot = validate_paid_financial_plan(
+                plan, request, scope_id=scope_id, now=now)
+            if not isinstance(snapshot, Mapping):
+                raise ValueError("DRAFT plan did not produce a canonical financial snapshot")
+            authority = Source.model_validate(snapshot["authority"])
+            current_card = FinancialAuthorization.model_validate(authority.json())
+            current_source = current_card.continuation_working_allocation_amendment
+            if (current_source is None
+                    or snapshot.get("continuation_working_allocation_amendment")
+                       != current_source.model_dump(mode="python")):
+                raise ValueError("DRAFT card lacks the standing working-allocation Source")
+            validate_continuation_working_allocation_source(current_source,
+                total_ceiling_amendment=current_card.continuation_total_ceiling_amendment,
+                prior_budget_amendment=current_card.continuation_budget_amendment,
+                prior_ceiling_amendment=current_card.continuation_ceiling_amendment)
+            if (current_card.ledger_scope_id != scope_id
+                    or current_card.price.path != inputs.source_path
+                    or current_card.price.sha256 != inputs.payload_sha256
+                    or snapshot.get("scope_id") != scope_id
+                    or snapshot.get("stage_id") != current_card.stage_id
+                    or snapshot.get("batch_id") != current_card.batch_id):
+                raise ValueError("DRAFT card, cost Source and ledger scope differ")
+            if card is None:
+                card, source = current_card, current_source
+            elif (current_card != card or current_source != source
+                    or snapshot.get("authority", {}).get("sha256")
+                       != canonical[0]["authority"].get("sha256")):
+                raise ValueError("the pair must use one identical typed card and working Source")
+            canonical.append(dict(snapshot))
+    except Exception as exc:
+        raise ValueError("financial_amendment_invalid: actual typed pair DRAFT validation failed") from exc
+    campaign_ids = {row.get("binding", {}).get("campaign_id") for row in canonical}
+    expected_campaign_ids = {entry.get("campaign_id") for entry in card.entries}
+    if (len(campaign_ids) != 2 or campaign_ids != expected_campaign_ids
+            or {entry.get("priority") for entry in card.entries} != {"P0", "P1"}
+            or {entry.get("mode") for entry in card.entries} != {"acceptance"}
+            or any(set(entry.get("run_ids", {})) != {"aws", "azure", "gcp"}
+                   for entry in card.entries)):
+        raise ValueError("financial_amendment_invalid: standing Source is limited to its actual S1/S3 six-child pair")
+    # Build the pair quote from the two canonical production snapshots. External
+    # liabilities remain a shared high-water and are therefore not summed.
+    pair = dict(canonical[0])
+    pair["gross_eur"] = str(sum((_decimal(row["gross_eur"]) for row in canonical), Decimal("0")))
+    pair["cash_eur"] = str(sum((_decimal(row["cash_eur"]) for row in canonical), Decimal("0")))
+    pair["providers_eur"] = {provider: str(sum(
+        (_decimal(row["providers_eur"][provider]) for row in canonical), Decimal("0")))
+        for provider in canonical[0]["providers_eur"]}
+    return source, card, pair
+
+
+def _funding_remaining_after_pair(
+        available: Mapping[str, Any], planned: Mapping[str, Decimal | str]) -> dict[str, Decimal]:
+    """Subtract actual unrounded bucket allocations, refusing cross-bucket netting."""
+    buckets = ("primary", "replacements", "tax", "uncertainty", "optional")
+    free = {bucket: _decimal(available.get(bucket, "0")) for bucket in buckets}
+    required = {bucket: _decimal(planned.get(bucket, "0")) for bucket in buckets}
+    if any(free[bucket] < required[bucket] for bucket in buckets):
+        raise ValueError("budget_exhausted: exact pair funding is insufficient in a required bucket")
+    return {bucket: free[bucket] - required[bucket] for bucket in buckets}
+
+
+class _FifoLedgerLockGate:
+    """Order same-process waiters while flock remains the actual cross-process lock."""
+
+    def __init__(self) -> None:
+        self.condition = threading.Condition()
+        self.next_ticket = 0
+        self.serving_ticket = 0
+        self.cancelled: set[int] = set()
+
+    def enter(self, deadline: float) -> int:
+        with self.condition:
+            ticket = self.next_ticket
+            self.next_ticket += 1
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("ledger_unavailable: lock timeout")
+                    if ticket == self.serving_ticket:
+                        return ticket
+                    self.condition.wait(remaining)
+            except BaseException:
+                self.cancelled.add(ticket)
+                self._advance_cancelled()
+                self.condition.notify_all()
+                raise
+
+    def _advance_cancelled(self) -> None:
+        while self.serving_ticket in self.cancelled:
+            self.cancelled.remove(self.serving_ticket)
+            self.serving_ticket += 1
+
+    def cancel(self, ticket: int) -> None:
+        with self.condition:
+            if ticket == self.serving_ticket:
+                self.serving_ticket += 1
+                self._advance_cancelled()
+            elif ticket > self.serving_ticket:
+                self.cancelled.add(ticket)
+            self.condition.notify_all()
+
+    def release(self, ticket: int) -> None:
+        with self.condition:
+            if ticket != self.serving_ticket:
+                raise RuntimeError("ledger lock FIFO ticket released out of order")
+            self.serving_ticket += 1
+            self._advance_cancelled()
+            self.condition.notify_all()
+
+
+_LEDGER_LOCK_REGISTRY_PID = os.getpid()
+_LEDGER_LOCK_REGISTRY_GUARD = threading.Lock()
+_LEDGER_LOCK_GATES: dict[tuple[int, int], _FifoLedgerLockGate] = {}
+_LEDGER_LOCK_TICKETS: dict[tuple[int, int], tuple[_FifoLedgerLockGate, int]] = {}
+_LEDGER_SOURCE_SCOPES: dict[tuple[int, int, int], Any] = {}
+
+
+def _reset_ledger_lock_registry_after_fork() -> None:
+    """Discard vanished parent-thread tickets in a forked child process."""
+    global _LEDGER_LOCK_REGISTRY_PID, _LEDGER_LOCK_REGISTRY_GUARD
+    global _LEDGER_LOCK_GATES, _LEDGER_LOCK_TICKETS, _LEDGER_SOURCE_SCOPES
+    _LEDGER_LOCK_REGISTRY_PID = os.getpid()
+    _LEDGER_LOCK_REGISTRY_GUARD = threading.Lock()
+    _LEDGER_LOCK_GATES = {}
+    _LEDGER_LOCK_TICKETS = {}
+    _LEDGER_SOURCE_SCOPES = {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_ledger_lock_registry_after_fork)
+
+
+def _ledger_lock_gate(fd: int) -> _FifoLedgerLockGate:
+    global _LEDGER_LOCK_REGISTRY_PID
+    pid = os.getpid()
+    if _LEDGER_LOCK_REGISTRY_PID != pid:
+        _reset_ledger_lock_registry_after_fork()
+    info = os.fstat(fd)
+    key = (info.st_dev, info.st_ino)
+    with _LEDGER_LOCK_REGISTRY_GUARD:
+        gate = _LEDGER_LOCK_GATES.get(key)
+        if gate is None:
+            gate = _FifoLedgerLockGate()
+            _LEDGER_LOCK_GATES[key] = gate
+        return gate
+
+
+def _register_ledger_lock_ticket(fd: int, gate: _FifoLedgerLockGate, ticket: int) -> None:
+    with _LEDGER_LOCK_REGISTRY_GUARD:
+        _LEDGER_LOCK_TICKETS[(os.getpid(), fd)] = (gate, ticket)
+
+
+def _register_ledger_source_scope(fd: int, token: Any) -> None:
+    key = (os.getpid(), threading.get_ident(), fd)
+    with _LEDGER_LOCK_REGISTRY_GUARD:
+        _LEDGER_SOURCE_SCOPES[key] = token
+
+
+def _release_ledger_lock(fd: int) -> None:
+    """Unlock and close a BudgetLedger fd before advancing its local FIFO gate."""
+    with _LEDGER_LOCK_REGISTRY_GUARD:
+        ticket = _LEDGER_LOCK_TICKETS.pop((os.getpid(), fd), None)
+        source_token = _LEDGER_SOURCE_SCOPES.pop((os.getpid(), threading.get_ident(), fd), None)
+    gate_error = None
+    source_scope_error = None
+    try:
+        if source_token is not None:
+            try:
+                _end_ledger_source_validation_scope(source_token)
+            except BaseException as exc:
+                source_scope_error = exc
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    finally:
+        if ticket is not None:
+            gate, number = ticket
+            try:
+                gate.release(number)
+            except BaseException as exc:
+                gate_error = exc
+    if gate_error is not None:
+        raise gate_error
+    if source_scope_error is not None:
+        raise source_scope_error
 
 
 def _hash(value: str, name: str) -> str:
@@ -71,13 +532,130 @@ _UNLAUNCHED_SOURCE_ARTIFACT_HASHES = {
     "306102d70d8e0cd0533e07e8d1ff4f06": ("b1464ed9ae2909e334bc41cd0af32ec3a4d6e4e68e0b843feb3ad1b24772c8d0", "ac19c357425e6ad85a0894d4baae953534438e5daf643a2d0f604b3578e34ceb"),
 }
 
+# Narrow O26 S1 closeout correction. These source hashes pin the published
+# original closeout and its three provider receipts; this does not authorize
+# any other O26 reservation or imply final provider billing.
+# The public source contains synthetic values in place of private evidence pins.
+# Historical evidence still has to satisfy the original digest and identity checks.
+_O26_S1_RESERVATION = "ef83dbb48e3a177e4ca6d633b390b37c"
+_O26_S1_CLOSEOUT_SHA256 = "01c5d23418ed857aaa2fc135fc6a78d386af2670e908b0075bd3e6813d5038be"
+_O26_S1_RECEIPTS = {
+    "aws": "b90d2f5582e54b9abb9b27ceefb39cba2a8fe6338eb97f1dce79a126a6720ab7",
+    "azure": "4b41d6ef8080f4b65da16c00a2b3064bd8a6d1e0e2039468e339c69eddb4f009",
+    "gcp": "dcc87499198261a06708e7d6cf14063088466ca1a67902cc8a542665948b426d",
+}
+
+# O29 remains outside the active legacy allowlist. These immutable identities
+# may only be admitted by a separately reviewed pair validator after a genuine
+# human accounting Source is supplied and pinned in code. No runtime field,
+# proof-file hash, or CLI flag can activate this branch.
+_O29_RESERVATION_IDS = (
+    "6d3f3c457207e55d0bab15a8bc7081cb",
+    "54954012f8ed029e34c2ee6d79440c50",
+)
+_O29_STAGE_ID = "acceptance-20261128T153451Z-8a8ba8d6"
+_O29_SOURCE_COMMIT = "c6fd3fc6c6de385b69b1fd0ec47a1f5e1f2ca3f8"
+_O29_SOURCE_TREE = "b93b31b00b539007921a152c69c835dd00462af0"
+_O29_LEDGER_SHA256 = "64416f91be028a074a1425c42291feab7b7ad6befa25eac8e477c4de915ccd3f"
+_O29_LEDGER_COUNTS = {"reservations": 151, "claims": 151, "campaign_claims": 151,
+    "events": 376, "source_history": 247}
+_O29_CLOSEOUT_SHA256 = "553cb9e40638acbf0c9b11be109e90fce20433e7cfadcc31164d4fbe64bff13b"
+_O29_TERMINAL_JOURNAL_SHA256 = "20297e4251e494389ab820067f1ac1562a78f3ca2bfbd994a03709bd33ed8bb9"
+_O29_RECOVERY_SHA256S = {
+    _O29_RESERVATION_IDS[0]: "eb73341ccc2677830d3e8302dec671a1cc18a9efd91cbfbe0e6fd886281adc78",
+    _O29_RESERVATION_IDS[1]: "905a35f59671c10995bbe75f7e758f92bf141356087f0ec585fed558bb599827",
+}
+_O29_MEMBER_IDENTITIES = {
+    _O29_RESERVATION_IDS[0]: {
+        "attempt_id": "20261128T153451Z-exp-903-66d35a0e",
+        "stage_id": _O29_STAGE_ID,
+        "entry_id": "V-S1",
+        "config_id": "exp-903-acceptance",
+        "cap_started_at": "2026-11-28T15:45:15.517395+00:00",
+        "cap_start_monotonic": 1491138.306796962,
+    },
+    _O29_RESERVATION_IDS[1]: {
+        "attempt_id": "20261128T153451Z-exp-003-667a49f1",
+        "stage_id": _O29_STAGE_ID,
+        "entry_id": "V-S3",
+        "config_id": "exp-003-acceptance",
+        "cap_started_at": "2026-11-28T15:45:17.840894+00:00",
+        "cap_start_monotonic": 1491140.630296985,
+    },
+}
+_O29_ACCOUNTING_AUTHORIZATION_PIN: Mapping[str, str] | None = {
+    "path": "/etc/cloud-network-benchmark/unbound-evidence/unbound-case/operator-case/reviewed-evidence/unbound-case/genuine-human-unused-accounting-correction-O29-01.json",
+    "sha256": "37f4dcdc58f455cbdedf7814adb356b313cacc1a29d4d1f3fc7ffa3876dba8d3",
+}
+_O29_PAIR_INTERNAL_CONTEXT_TOKEN = object()
+_O29_APPROVAL_CONVERSATION_ID = "c9aaaf7d-17b4-441a-b29a-7b3c954b77b3"
+_O29_APPROVAL_TURN_ID = 'questionItemId:["request_user_input_async","call_c35a7b3451e6600e4c8d1a9d565b986f",0]'
+_O29_APPROVAL_QUESTION_ITEM_ID = '["request_user_input_async","call_c35a7b3451e6600e4c8d1a9d565b986f",0]'
+_O29_APPROVAL_MESSAGE_SHA256 = "6decaad413ac6f389dca93ab09ec0b9c689bbe66ab4d064c2c9a37bfd8e137e2"
+_O29_APPROVAL_ANSWER = "Unbound private approval response"
+
+
+def _require_o29_accounting_pin(reservation_id: str) -> None:
+    if reservation_id not in _O29_RESERVATION_IDS:
+        return
+    if _O29_ACCOUNTING_AUTHORIZATION_PIN is None:
+        raise ValueError("O29 pair cancellation is inactive: genuine accounting Source pin is absent")
+    raise ValueError("O29 members require the exact pair preview/cancel entrypoint")
+
+
+def _o29_pair_accounting_incomplete(state: Mapping[str, Any]) -> bool:
+    """Block new reservations after a partial O29 cancellation transaction."""
+    reservations = state.get("reservations", {})
+    events = state.get("events", {})
+    present = [rid for rid in _O29_RESERVATION_IDS if rid in reservations]
+    event_started = any(f"cancel-unused:{rid}" in events for rid in _O29_RESERVATION_IDS)
+    if not present and not event_started:
+        return False
+    records = [reservations[rid] for rid in present]
+    started = event_started or any(record.get("financial_terminal_state") is not None
+        or record.get("financial_cancellation") is not None for record in records)
+    if not started:
+        return False
+    if set(present) != set(_O29_RESERVATION_IDS):
+        return True
+    for rid in _O29_RESERVATION_IDS:
+        record = reservations[rid]
+        cancellation = record.get("financial_cancellation", {})
+        event_id = f"cancel-unused:{rid}"
+        event = events.get(event_id, {}) if isinstance(events, Mapping) else {}
+        payload = event.get("payload", {}) if isinstance(event, Mapping) else {}
+        proof = cancellation.get("proof", {}) if isinstance(cancellation, Mapping) else {}
+        verified = proof.get("verified_evidence", {}) if isinstance(proof, Mapping) else {}
+        if not isinstance(verified, Mapping):
+            verified = {}
+        artifacts = verified.get("artifacts", []) if isinstance(verified, Mapping) else []
+        event_digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        source_artifact_ok = isinstance(artifacts, list) and any(
+            isinstance(artifact, Mapping)
+            and artifact.get("kind") == "user_accounting_authorization"
+            and artifact.get("path") == (_O29_ACCOUNTING_AUTHORIZATION_PIN or {}).get("path")
+            and artifact.get("sha256") == (_O29_ACCOUNTING_AUTHORIZATION_PIN or {}).get("sha256")
+            for artifact in artifacts)
+        if (record.get("financial_terminal_state") != "cancelled_unused"
+                or not isinstance(cancellation, Mapping)
+                or cancellation.get("status") != "cancelled_unused"
+                or cancellation.get("event_id") != event_id
+                or verified.get("accounting_source_sha256") != (_O29_ACCOUNTING_AUTHORIZATION_PIN or {}).get("sha256")
+                or not source_artifact_ok
+                or payload.get("event_type") != "cancelled_unused"
+                or payload.get("reservation_id") != rid
+                or payload.get("proof_sha256") != cancellation.get("proof_sha256")
+                or event.get("digest") != event_digest):
+            return True
+    return False
+
 # Read-only native Linux observations documenting three same-UID host services
 # whose cwd links are protected by the container. These are exact process
 # identities and ancestry chains, never PID/command-name allowlists. The
 # monotonic cap starts come from the original reservation-side host receipt.
 _PROTECTED_PROC_OBSERVATION_SHA256 = "e800dd0f3cce9e3f17de397cacd6b0feb6db4db6e4e60bd459f2e0ae0dbcd9ad"
 _PROTECTED_PROC_ANCESTRY_SHA256 = "1003f50bf869526a4556327f42e6ec6e03c8e8722b2e1c9c1c4fc1fae78d7d49"
-_PROTECTED_PROC_BOOT_ID = "3cbf27e6-d29f-452c-b29f-05ec3eb5f237"
+_PROTECTED_PROC_BOOT_ID = "3c6f618c-acdc-4bf7-86cb-1cec7d066e37"
 _PROTECTED_PROC_UID = 25357
 _PROTECTED_PROC_CLK_TCK = 100
 _PROTECTED_PROC_CAP_START_MONOTONIC = {
@@ -114,6 +692,34 @@ _PROTECTED_SSHD_LISTENER_CMDLINE_SHA256 = frozenset({
     "3bc4eb45b04e48e68e71fd8e2f9a9b03c375e334b52a767cd042a39721c05190",
 })
 
+# The public snapshot uses a synthetic readback identity for this
+# historical evidence scope.
+_O29_PROTECTED_PROC_OBSERVATION_PATH = "private-evidence/native-protected-cwd-observation-O29-01.json"
+_O29_PROTECTED_PROC_OBSERVATION_SHA256 = "4deeac0467b4dd2ded6a339f0362ffd473de72490e0c3ce2dfddaecde37df377"
+_O29_PROTECTED_PROC_ANCESTRY_PATH = "private-evidence/native-protected-cwd-ancestry-O29-01.json"
+_O29_PROTECTED_PROC_ANCESTRY_SHA256 = "6731e1110dd52d1bdfc5700923ec3ed02a0bc526a171efd2b0ffdd4c82bdafa3"
+_O29_PROTECTED_PROC_BOOT_ID = "3c6f618c-acdc-4bf7-86cb-1cec7d066e37"
+_O29_PROTECTED_PROC_UID = 65534
+_O29_PROTECTED_PROC_CLK_TCK = 100
+_O29_PROTECTED_PROC_CAP_START_MONOTONIC = {
+    _O29_RESERVATION_IDS[0]: 1000.000000001,
+    _O29_RESERVATION_IDS[1]: 1000.000000002,
+}
+_O29_PROTECTED_PROC_CAP_START_UTC = {
+    _O29_RESERVATION_IDS[0]: "2000-01-01T00:00:00.000000+00:00",
+    _O29_RESERVATION_IDS[1]: "2000-01-01T00:00:00.000000+00:00",
+}
+_O29_PROTECTED_PROC_CHAINS = {
+    3126005: _PROTECTED_PROC_CHAINS[3126005],
+    3126006: _PROTECTED_PROC_CHAINS[3126006],
+    2000001: (
+        (2000001, 65534, 2000002, 50003, "64f9f9dfb401d7753ae68f6e659375efefbfbf1e52721e571d07fc716a505744"),
+        (2000002, 0, 2000003, 50002, "985d46efd0fbfdaea00309de54db5c770ef8caae78c9fbaed6e18f9e3832c114"),
+        (2000003, 0, 1, 50001, "78f33eb567dbded8e0ed40803db83dc76ee5b132f1c0cb1c202865bbb7d34e26"),
+        (1, 0, 0, 221, "90ad10a68af6136035bdced327eba59509ab8f2e806699c3f6bd4fcd3ca7eac8"),
+    ),
+}
+
 
 @dataclass(frozen=True)
 class UnlaunchedCancellationEvidence:
@@ -136,6 +742,61 @@ class UnlaunchedCancellationEvidence:
     azure_anchor_sha256: str | None = None
     azure_settings_path: str | None = None
     azure_settings_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class CALUnusedAllocationReplacement:
+    """One dynamic Source-backed CAL unused-allocation restoration request."""
+    source_path: str
+    source_sha256: str
+
+
+def _cal_replacement_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+        default=str).encode()).hexdigest()
+
+
+def _cal_source_ref(value: Any, label: str) -> tuple[Source, bytes]:
+    if not isinstance(value, Mapping) or set(value) != {"path", "sha256"}:
+        raise ValueError(f"CAL replacement {label} source reference is malformed")
+    source = Source.model_validate(value)
+    return source, source.read()
+
+
+def _cal_json_ref(value: Any, label: str) -> tuple[Source, Mapping[str, Any]]:
+    source, raw = _cal_source_ref(value, label)
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, Mapping):
+        raise ValueError(f"CAL replacement {label} must contain a JSON object")
+    return source, parsed
+
+
+def _validate_cal_replacement_authorities(prior: Mapping[str, Any]) -> None:
+    """Require the two exact existing human Sources that authorize this continuation."""
+    original_source, original_raw = _cal_source_ref(prior["authority_source"], "original authority")
+    delegated_source, delegated_raw = _cal_source_ref(prior["delegated_user_source"],
+        "delegated user authority")
+    if (original_source.sha256 != _CAL_CURRENT_HISTORY_FUNDING_SOURCE_SHA256
+            or delegated_source.sha256 != _CAL_DELEGATED_CONTINUATION_SOURCE_SHA256
+            or b"prepare and start the calibration" not in original_raw.lower()
+            or b"authorize u to do that yourself" not in original_raw.lower()
+            or b"continue with calibration" not in delegated_raw.lower()
+            or b"please fix this" not in delegated_raw.lower()
+            or b"make a decision yourself" not in delegated_raw.lower()
+            or b"even if it is not perfect" not in delegated_raw.lower()):
+        raise ValueError("CAL replacement Source does not bind both human authorization records")
+
+
+@dataclass(frozen=True)
+class O29PairCancellationEvidence:
+    """Exact two-member request for the inactive O29 cancellation extension."""
+    expected_ledger_sha256: str
+    original_ledger_path: str
+    closeout_path: str
+    closeout_sha256: str
+    authority_source_path: str
+    authority_source_sha256: str
+    members: tuple[UnlaunchedCancellationEvidence, UnlaunchedCancellationEvidence]
 
 
 def _utc(value: datetime) -> datetime:
@@ -181,6 +842,20 @@ def rounded_provider_cost_total(rows: Mapping[str, Mapping[str, Any]]) -> Decima
         for component in row["components"].values()), Decimal("0")).quantize(
             Decimal("0.0001"), rounding=ROUND_CEILING)
         for row in rows.values()), Decimal("0"))
+
+
+def _provider_price_source_row(payload: Mapping[str, Any], provider: str, *,
+                              config_id: str, run_id: str) -> Mapping[str, Any] | None:
+    """Resolve a saved provider envelope with the same template precedence as admission."""
+    source_row = payload.get("provider_run_envelopes", {}).get(provider)
+    templates = payload.get("provider_run_envelope_templates", {})
+    if templates:
+        source_row = templates.get(config_id, {}).get(provider)
+        if isinstance(source_row, Mapping):
+            if "run_id" in source_row:
+                raise ValueError("cost_envelope_invalid: a run template cannot supply a child identity")
+            source_row = {**source_row, "run_id": run_id}
+    return source_row
 
 AZURE_EXP901_TIMING_PROFILE = "azure_exp901_sweden_acceptance_v1"
 AZURE_EXP901_ALLOWANCE = {
@@ -284,14 +959,9 @@ def _validate_cost_envelopes(plan: "AdmissionPlan", request: ReservationRequest)
         elif envelope["source_kind"] == "provider-price-input":
             if plan.execution_scope != "paid_request" or envelope["source_path"] != plan.costs.source_path or envelope["source_sha256"] != plan.costs.payload_sha256:
                 raise ValueError("cost_envelope_invalid: paid envelope must bind the refreshed cost input")
-            source_row = plan.costs.payload.get("provider_run_envelopes", {}).get(provider)
-            templates = plan.costs.payload.get("provider_run_envelope_templates", {})
-            if templates:
-                source_row = templates.get(plan.resolved_campaign.config_id, {}).get(provider)
-                if isinstance(source_row, Mapping):
-                    if "run_id" in source_row:
-                        raise ValueError("cost_envelope_invalid: a run template cannot supply a child identity")
-                    source_row = {**source_row, "run_id": plan.child_identities[provider]}
+            source_row = _provider_price_source_row(plan.costs.payload, provider,
+                config_id=plan.resolved_campaign.config_id,
+                run_id=plan.child_identities[provider])
         else:
             raise ValueError("cost_envelope_invalid: unknown source kind")
         if not isinstance(source_row, Mapping):
@@ -343,13 +1013,51 @@ def _validate_cost_envelopes(plan: "AdmissionPlan", request: ReservationRequest)
     return total, bucket_totals, support_totals
 
 
+def _week_additive_funding(prior_free: Mapping[str, Any], planned: Mapping[str, Any]) -> tuple[dict[str, Decimal], dict[str, Decimal], dict[str, Decimal]]:
+    """Top up only the exact shortfall while preserving every existing free bucket."""
+    buckets = {"primary", "replacements", "tax", "uncertainty", "optional"}
+    if set(prior_free) - buckets or set(planned) - buckets:
+        raise ValueError("financial_week_funding_invalid: unsupported funding bucket")
+    before = {key: _decimal(prior_free.get(key, "0"), key) for key in buckets}
+    required = {key: _decimal(planned.get(key, "0"), key) for key in buckets}
+    if any(value < 0 for value in (*before.values(), *required.values())):
+        raise ValueError("financial_week_funding_invalid: funding amounts must be nonnegative")
+    incremental = {key: max(required[key] - before[key], Decimal(0)) for key in buckets}
+    updated = {key: before[key] + incremental[key] for key in buckets}
+    remaining = {key: updated[key] - required[key] for key in buckets}
+    return updated, incremental, remaining
+
+
+def _week_funding_with_rounding(raw_buckets: Mapping[str, Any], rounded_provider_total: Any) -> dict[str, Decimal]:
+    """Derive the exact funding buckets from raw costs and F11's provider ceilings."""
+    buckets = {key: _decimal(value, f"WEEK {key} funding") for key, value in raw_buckets.items()}
+    allowed = {"primary", "replacements", "tax", "uncertainty", "optional"}
+    if set(buckets) - allowed or any(value < 0 for value in buckets.values()):
+        raise ValueError("financial_week_funding_invalid: invalid raw funding buckets")
+    rounded = _decimal(rounded_provider_total, "WEEK rounded provider total")
+    ceiling_unit = Decimal("0.0001")
+    primary = buckets.get("primary")
+    if primary is None:
+        raise ValueError("financial_week_funding_invalid: rounded provider costs require a primary bucket")
+    result = {key: value.quantize(ceiling_unit, rounding=ROUND_CEILING)
+        for key, value in buckets.items() if key != "primary"}
+    remainder = rounded - sum(result.values(), Decimal(0))
+    if remainder < 0:
+        raise ValueError("financial_week_funding_invalid: rounded non-primary buckets exceed provider total")
+    result["primary"] = max(primary.quantize(ceiling_unit, rounding=ROUND_CEILING),
+        remainder.quantize(ceiling_unit, rounding=ROUND_CEILING))
+    return result
+
+
 def _validate_paid_acceptance_evidence(evidence: Mapping[str, Any], campaign: Any) -> None:
     """Require a source-linked completed acceptance covering this campaign scope."""
     BudgetLedger._validate_gate_evidence(evidence)
     if "accepted_campaigns" in evidence:
         from .acceptance_review import validate_acceptance_scope
         try:
-            validate_acceptance_scope(evidence, campaign)
+            validate_acceptance_scope(evidence, campaign,
+                cal_quality_policy=evidence.get("cal_quality_policy"),
+                week_quality_policy=evidence.get("week_engineering_acceptance_policy"))
         except (OSError, KeyError, TypeError, StopIteration) as exc:
             raise ValueError("acceptance source evidence is incomplete or unreadable") from exc
         return
@@ -367,10 +1075,58 @@ def load_cost_inputs(path: Path) -> CostInputs:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid cost input JSON") from exc
     required = {"schema_version", "cost_input_id", "prices_checked_on", "source_scope", "source_sha256", "source_identity_kind", "currency", "funding"}
-    if not isinstance(data, dict) or set(data) - (required | {"acquired_on", "continuation_sha256", "normalization", "rows", "refresh_required_before_paid_execution", "live_quote", "provider_support", "provider_run_envelopes", "provider_run_envelope_templates", "workflow_profiles"}) or not required <= set(data):
+    if not isinstance(data, dict) or set(data) - (required | {"acquired_on", "continuation_sha256", "normalization", "rows", "refresh_required_before_paid_execution", "live_quote", "provider_support", "provider_run_envelopes", "provider_run_envelope_templates", "workflow_profiles", "calibration_financial_proposal", "day_financial_proposal", "workflow_lifetime_cap_seconds"}) or not required <= set(data):
         raise ValueError("invalid cost input fields")
+    day_proposal = data.get("day_financial_proposal")
+    if day_proposal is not None:
+        required_day = {"schema_version", "kind", "directive", "grant_identity_sha256",
+            "standing_policy_text_sha256", "o9_budget", "o16_ceiling", "o32_ceiling",
+            "shared_history", "scope_id", "profile_id", "case_limit_eur",
+            "reserve_release_eur", "funding_applied", "dispatch_authorized"}
+        profile_id = day_proposal.get("profile_id") if isinstance(day_proposal, Mapping) else None
+        if profile_id == DAY_27H_PROFILE:
+            required_day |= {"numeric_agreement", "agreed_expected_case_eur"}
+        expected_limit = "90" if profile_id == DAY_27H_PROFILE else "85"
+        if (not isinstance(day_proposal, Mapping) or set(day_proposal) != required_day
+                or day_proposal.get("schema_version") != 1
+                or day_proposal.get("kind") != "non-authorizing-day-financial-proposal"
+                or profile_id not in DAY_PROFILES
+                or day_proposal.get("case_limit_eur") != expected_limit
+                or day_proposal.get("reserve_release_eur") != "0"
+                or day_proposal.get("funding_applied") is not False
+                or day_proposal.get("dispatch_authorized") is not False
+                or not isinstance(day_proposal.get("directive"), Mapping)
+                or not isinstance(day_proposal.get("shared_history"), Mapping)):
+            raise ValueError("invalid non-authorizing DAY financial proposal")
+        if profile_id == DAY_27H_PROFILE:
+            from .financial_controls import Source, validate_day_numeric_agreement_source
+            try:
+                validate_day_numeric_agreement_source(Source.model_validate(day_proposal["numeric_agreement"]))
+            except (TypeError, ValueError, OSError) as exc:
+                raise ValueError("DAY numeric-agreement reference is missing or changed") from exc
+            if day_proposal.get("agreed_expected_case_eur") != "34.96":
+                raise ValueError("DAY proposal expected case differs from the bound numeric agreement")
+    cal_proposal = data.get('calibration_financial_proposal')
+    if cal_proposal is not None:
+        if (not isinstance(cal_proposal, Mapping)
+                or set(cal_proposal) != {'kind','cal_ceiling_amendment','cal_prior_budget_amendment',
+                    'scope_id','batch_id','stage_id','reserve_release_eur'}
+                or cal_proposal.get('kind') != 'non-authorizing-cal-s1-cost-proposal'
+                or cal_proposal.get('reserve_release_eur') != '0'
+                or not all(isinstance(cal_proposal.get(key),str) and cal_proposal[key].strip()
+                    for key in ('scope_id','batch_id','stage_id'))
+                or not isinstance(cal_proposal.get('cal_ceiling_amendment'),Mapping)
+                or not isinstance(cal_proposal.get('cal_prior_budget_amendment'),Mapping)):
+            raise ValueError('invalid non-authorizing CAL-S1 cost proposal')
     if data["schema_version"] != 1 or data["currency"] != "USD":
         raise ValueError("unsupported cost input scope")
+    if "workflow_lifetime_cap_seconds" in data:
+        cap = data["workflow_lifetime_cap_seconds"]
+        templates = data.get("provider_run_envelope_templates")
+        if (type(cap) is not int or not 1200 <= cap <= 21600
+                or not isinstance(templates, dict)
+                or set(templates) != {"exp-001-short", "exp-003-short"}):
+            raise ValueError("WEEK cost lifetime binding requires a bounded cap and the exact S1/S3 template scope")
     if not isinstance(data["cost_input_id"],str) or not data["cost_input_id"].strip() or not isinstance(data["source_scope"],list) or not data["source_scope"] or any(not isinstance(item,str) or not item.strip() for item in data["source_scope"]):
         raise ValueError("cost input identity and scope must be nonblank")
     try:
@@ -396,19 +1152,25 @@ def load_cost_inputs(path: Path) -> CostInputs:
     if not isinstance(data.get("live_quote",False),bool):
         raise ValueError("live quote status must be boolean")
     if "workflow_profiles" in data:
-        from .validation_profiles import PROFILE_SPECS
         bindings = data["workflow_profiles"]
         if not isinstance(bindings, list):
             raise ValueError("workflow_profiles must be a list of fixed profile bindings")
         seen = set()
         for row in bindings:
-            if not isinstance(row, Mapping) or set(row) != {"profile_id", "stage", "lifetime_cap_seconds", "allowance"}:
+            if not isinstance(row, Mapping):
                 raise ValueError("workflow profile cost binding has an invalid shape")
-            profile = row["profile_id"]
+            profile = row.get("profile_id")
             spec = PROFILE_SPECS.get(profile)
+            expected_keys = {"profile_id", "stage", "lifetime_cap_seconds", "allowance"}
+            if profile in DAY_PROFILES:
+                expected_keys |= {"coordination_reserve_seconds", "provider_registration_timeout_seconds"}
+            if set(row) != expected_keys:
+                raise ValueError("workflow profile cost binding has an invalid shape")
             if (spec is None or profile in seen or row["stage"] != spec["stage"]
                     or row["lifetime_cap_seconds"] != spec["cap_seconds"]
-                    or row["allowance"] != spec["allowance"]):
+                    or row["allowance"] != spec["allowance"]
+                    or (profile in DAY_PROFILES and (row["coordination_reserve_seconds"] != spec["barrier_seconds"]
+                        or row["provider_registration_timeout_seconds"] != spec["provider_registration_seconds"]))):
                 raise ValueError("workflow profile cost binding differs from the fixed registered profile")
             seen.add(profile)
     scope_identity_kind=data["source_identity_kind"]
@@ -618,14 +1380,25 @@ def _cancellation_json(path_text: str, expected_sha256: str, label: str) -> Mapp
     return value
 
 
+def _cancellation_spec(reservation_id: str) -> tuple[str, str, str, str] | None:
+    legacy = _UNLAUNCHED_RESERVATIONS.get(reservation_id)
+    if legacy is not None:
+        return legacy
+    identity = _O29_MEMBER_IDENTITIES.get(reservation_id)
+    if identity is None:
+        return None
+    return (identity["stage_id"], identity["entry_id"], identity["attempt_id"], identity["config_id"])
+
+
 def _cancellation_lock_paths(recovery: Mapping[str, Any], stage_id: str,
-                            expected_entry: str) -> tuple[Path, Path]:
+                            expected_entry: str, *, require_pinned_scope: bool = True) -> tuple[Path, Path]:
     """Derive the two locks held by campaign.py from the immutable provider journals."""
     rows = recovery.get("providers")
     if not isinstance(rows, list) or len(rows) != 3:
         raise ValueError("recovery artifact lacks lock-binding provider rows")
-    if not any(spec[0] == stage_id and spec[1] == expected_entry
-            for spec in _UNLAUNCHED_RESERVATIONS.values()):
+    if require_pinned_scope and not any(spec is not None and spec[0] == stage_id and spec[1] == expected_entry
+            for reservation_id in (*_UNLAUNCHED_RESERVATIONS, *_O29_RESERVATION_IDS)
+            if (spec := _cancellation_spec(reservation_id))):
         raise ValueError("stage is outside the pinned cancellation scope")
     roots: set[Path] = set()
     for row in rows:
@@ -651,6 +1424,376 @@ def _cancellation_lock_paths(recovery: Mapping[str, Any], stage_id: str,
     stage_root = roots.pop()
     state_root = stage_root.parent
     return state_root / ".campaign-driver.lock", stage_root / "campaign-journal.lock"
+
+
+def _load_o29_accounting_source(proof: O29PairCancellationEvidence) -> Mapping[str, Any]:
+    pin = _O29_ACCOUNTING_AUTHORIZATION_PIN
+    if pin is None:
+        raise ValueError("O29 pair cancellation is inactive: genuine accounting Source pin is absent")
+    if not isinstance(pin, Mapping) or set(pin) != {"path", "sha256"}:
+        raise ValueError("O29 accounting Source pin is malformed")
+    path, digest = pin.get("path"), pin.get("sha256")
+    if (not isinstance(path, str) or not isinstance(digest, str)
+            or proof.authority_source_path != path or proof.authority_source_sha256 != digest
+            or digest != _O29_ACCOUNTING_AUTHORIZATION_PIN.get("sha256")):
+        raise ValueError("O29 accounting Source differs from the reviewed code pin")
+    source = _cancellation_json(path, digest, "O29 accounting authorization Source")
+    expected_keys = {
+        "schema_version", "kind", "evidence_id", "approved_by", "approved_at_utc",
+        "decision", "source_message", "scope", "limits", "authorizes_new_run",
+        "authorizes_provider_calls", "authorizes_reserve_release", "claims_invoice_zero",
+    }
+    if set(source) != expected_keys:
+        raise ValueError("O29 accounting Source has unknown or missing fields")
+    source_message = source.get("source_message")
+    scope = source.get("scope")
+    limits = source.get("limits")
+    if (source.get("schema_version") != 1
+            or source.get("kind") != "genuine-human-o29-unused-accounting-cancellation"
+            or not isinstance(source.get("evidence_id"), str) or not source["evidence_id"].strip()
+            or not isinstance(source.get("approved_by"), str) or not source["approved_by"].strip()
+            or not isinstance(source.get("approved_at_utc"), str)
+            or source.get("decision") != "authorize_exact_o29_pair_cancellation_and_funding_reuse"
+            or not isinstance(source_message, Mapping)
+            or set(source_message) != {"verbatim_text", "raw_message_sha256", "conversation_id", "turn_id"}
+            or not isinstance(source_message.get("verbatim_text"), str)
+            or not isinstance(source_message.get("conversation_id"), str)
+            or source_message.get("conversation_id") != _O29_APPROVAL_CONVERSATION_ID
+            or source_message.get("turn_id") != _O29_APPROVAL_TURN_ID
+            or source.get("authorizes_new_run") is not False
+            or source.get("authorizes_provider_calls") is not False
+            or source.get("authorizes_reserve_release") is not False
+            or source.get("claims_invoice_zero") is not False):
+        raise ValueError("O29 accounting Source is not an exact cancellation-only human decision")
+    verbatim_text = source_message["verbatim_text"]
+    if hashlib.sha256(verbatim_text.encode("utf-8")).hexdigest() != _O29_APPROVAL_MESSAGE_SHA256:
+        raise ValueError("O29 direct human message hash mismatch")
+    try:
+        message_items = json.loads(verbatim_text)
+    except (TypeError, ValueError):
+        raise ValueError("O29 direct human message is not valid JSON text") from None
+    if not isinstance(message_items, list) or len(message_items) != 1:
+        raise ValueError("O29 direct human message must encode exactly one question and answer")
+    message_item = message_items[0]
+    if (not isinstance(message_item, Mapping)
+            or set(message_item) != {"questionItemId", "question", "answer"}
+            or message_item.get("questionItemId") != _O29_APPROVAL_QUESTION_ITEM_ID
+            or message_item.get("answer") != _O29_APPROVAL_ANSWER
+            or not isinstance(message_item.get("question"), str)
+            or not all(term in message_item["question"].lower()
+                for term in ("o29", "700", "16", "8", "15.14", "reuse"))):
+        raise ValueError("O29 accounting Source does not retain the exact pair-specific user answer")
+    if source_message.get("raw_message_sha256") != _O29_APPROVAL_MESSAGE_SHA256:
+        raise ValueError("O29 direct human message hash field mismatch")
+    if not source_message["conversation_id"] or not source_message["turn_id"]:
+        raise ValueError("O29 source message does not bind its exact conversation and turn")
+    try:
+        approved_at = datetime.fromisoformat(source["approved_at_utc"].replace("Z", "+00:00"))
+        _utc(approved_at)
+    except (TypeError, ValueError):
+        raise ValueError("O29 accounting Source approval time is invalid") from None
+    expected_scope = {
+        "reservation_ids": list(_O29_RESERVATION_IDS),
+        "stage_id": _O29_STAGE_ID,
+        "source_commit": _O29_SOURCE_COMMIT,
+        "source_tree": _O29_SOURCE_TREE,
+        "ledger_sha256": _O29_LEDGER_SHA256,
+        "closeout_sha256": _O29_CLOSEOUT_SHA256,
+        "terminal_journal_sha256": _O29_TERMINAL_JOURNAL_SHA256,
+        "recovery_sha256s": _O29_RECOVERY_SHA256S,
+    }
+    if scope != expected_scope:
+        raise ValueError("O29 accounting Source scope differs from the exact pinned pair")
+    if limits != {"project_eur": "700", "batch_eur": "16", "parent_eur": "8",
+                  "new_reserve_release_eur": "0"}:
+        raise ValueError("O29 accounting Source changes an existing financial bound")
+    return source
+
+
+def _load_o29_closeout(proof: O29PairCancellationEvidence) -> Mapping[str, Any]:
+    if (proof.closeout_sha256 != _O29_CLOSEOUT_SHA256
+            or proof.expected_ledger_sha256 != _O29_LEDGER_SHA256):
+        raise ValueError("O29 pair proof does not bind the immutable closed979 inputs")
+    closeout = _cancellation_json(proof.closeout_path, proof.closeout_sha256, "O29 closeout")
+    if (closeout.get("stage_id") != _O29_STAGE_ID
+            or closeout.get("source_revision") != _O29_SOURCE_COMMIT
+            or closeout.get("source_tree") != _O29_SOURCE_TREE):
+        raise ValueError("O29 closeout stage/source/tree identity mismatch")
+    rows = closeout.get("reservation_rows")
+    if not isinstance(rows, list) or len(rows) != 2:
+        raise ValueError("O29 closeout must contain exactly two reservation rows")
+    by_id = {row.get("reservation_id"): row for row in rows if isinstance(row, Mapping)}
+    if set(by_id) != set(_O29_RESERVATION_IDS):
+        raise ValueError("O29 closeout reservation pair mismatch")
+    for rid, row in by_id.items():
+        if (row.get("cleanup_open") is not False or row.get("lifecycle_terminal") is not True
+                or row.get("provider_cleanup") != {"aws": True, "azure": True, "gcp": True}):
+            raise ValueError("O29 closeout does not prove complete sourced cleanup")
+    return closeout
+
+
+def _verify_o29_owner(proof: UnlaunchedCancellationEvidence,
+                      recovery: Mapping[str, Any], *, stage_id: str,
+                      entry_id: str, attempt_id: str) -> tuple[Mapping[str, Any], Path, Path]:
+    owner = _cancellation_json(proof.controller_quiescence_path,
+        proof.controller_quiescence_sha256, "O29 controller quiescence")
+    driver_path, journal_path = _cancellation_lock_paths(recovery, stage_id, entry_id)
+    if (str(driver_path) != proof.campaign_driver_lock_path
+            or str(journal_path) != proof.campaign_lock_path):
+        raise ValueError("O29 campaign lock paths differ from recovery journals")
+    scan = owner.get("proc_scan", {})
+    rows = scan.get("processes") if isinstance(scan, Mapping) else None
+    locks = owner.get("locks", {})
+    try:
+        observed = datetime.fromisoformat(owner["observed_at"].replace("Z", "+00:00"))
+        fresh = abs((datetime.now(timezone.utc) - _utc(observed)).total_seconds()) <= 90
+    except (TypeError, ValueError, KeyError):
+        fresh = False
+    valid_rows = isinstance(rows, list) and all(
+        isinstance(row, Mapping) and type(row.get("pid")) is int and row["pid"] > 0
+        and type(row.get("uid")) is int and row["uid"] >= 0
+        and type(row.get("start_ticks")) is int and row["start_ticks"] > 0
+        and ((isinstance(row.get("cwd"), str) and bool(row["cwd"]))
+            or (row.get("cwd") is None
+                and _valid_o29_protected_exception_row(row, scan, proof.reservation_id)))
+        and isinstance(row.get("cmdline_sha256"), str) and len(row["cmdline_sha256"]) == 64
+        and isinstance(row.get("ancestry_pids"), list)
+        and all(type(pid) is int and pid > 0 for pid in row["ancestry_pids"])
+        and row.get("attempt_scope_match") is False for row in rows)
+    pids = [row["pid"] for row in rows] if valid_rows else []
+    expected_locks = (("driver", driver_path), ("journal", journal_path))
+    if (owner.get("attempt_id") != attempt_id
+            or owner.get("controller_session_id") != recovery.get("controller_session_id")
+            or owner.get("state") != "terminal" or owner.get("active_processes") != []
+            or not fresh or not valid_rows or len(set(pids)) != len(pids)
+            or scan.get("proc_root") != "/proc" or scan.get("complete") is not True
+            or scan.get("attempt_id") != attempt_id or not scan.get("boot_id")
+            or type(scan.get("uid")) is not int or scan.get("process_count") != len(rows)
+            or not isinstance(locks, Mapping)):
+        raise ValueError("O29 controller is not quiescent or its full /proc proof is incomplete")
+    for key, path in expected_locks:
+        item = locks.get(key)
+        if (not isinstance(item, Mapping) or item.get("path") != str(path)
+                or item.get("held_exclusive") is not True
+                or type(item.get("device")) is not int or type(item.get("inode")) is not int):
+            raise ValueError("O29 controller proof lacks both original exclusive lock identities")
+    return owner, driver_path, journal_path
+
+
+def _verify_o29_member_proof(proof: UnlaunchedCancellationEvidence,
+                             record: Mapping[str, Any], *,
+                             source: Mapping[str, Any],
+                             current_ledger_sha256: str) -> dict[str, Any]:
+    rid = proof.reservation_id
+    identity = _O29_MEMBER_IDENTITIES.get(rid)
+    if identity is None:
+        raise ValueError("reservation is outside the exact O29 pair")
+    stage_id, entry_id, attempt_id, config_id = (
+        identity["stage_id"], identity["entry_id"], identity["attempt_id"], identity["config_id"])
+    if (proof.expected_ledger_sha256 != current_ledger_sha256
+            or proof.source_commit != _O29_SOURCE_COMMIT or proof.source_tree != _O29_SOURCE_TREE
+            or proof.terminal_journal_sha256 != _O29_TERMINAL_JOURNAL_SHA256
+            or proof.recovery_sha256 != _O29_RECOVERY_SHA256S[rid]
+            or proof.authority_receipt_path != _O29_ACCOUNTING_AUTHORIZATION_PIN["path"]
+            or proof.authority_receipt_sha256 != _O29_ACCOUNTING_AUTHORIZATION_PIN["sha256"]):
+        raise ValueError("O29 member proof differs from its immutable pair/source pins")
+    terminal = _cancellation_json(proof.terminal_journal_path,
+        proof.terminal_journal_sha256, "O29 terminal journal")
+    recovery = _cancellation_json(proof.recovery_path,
+        proof.recovery_sha256, "O29 lifecycle recovery")
+    if (recovery.get("attempt_id") != attempt_id or recovery.get("reservation_id") != rid
+            or terminal.get("stage_id") != stage_id):
+        raise ValueError("O29 member stage, attempt, or reservation identity mismatch")
+
+    request = record.get("request", {})
+    evidence = record.get("evidence", {})
+    cap = evidence.get("cap_started_at", {})
+    try:
+        cap_started = _utc(datetime.fromisoformat(str(cap.get("value", "")).replace("Z", "+00:00")))
+    except (TypeError, ValueError):
+        cap_started = None
+    if (record.get("reservation_id") != rid
+            or request.get("campaign_id") != attempt_id or request.get("config_id") != config_id
+            or request.get("selected_providers") != ["aws", "azure", "gcp"]
+            or evidence.get("reservation_id", {}).get("value") != rid
+            or evidence.get("campaign_id") != attempt_id or evidence.get("state") != "reserved"
+            or cap_started is None
+            or cap_started.isoformat(timespec="microseconds") != identity["cap_started_at"]
+            or record.get("cap_start_monotonic") != identity["cap_start_monotonic"]):
+        raise ValueError("O29 original reservation identity or cap start differs from its exact pin")
+    financial = record.get("financial", {})
+    binding = financial.get("binding", {}) if isinstance(financial, Mapping) else {}
+    runtime = binding.get("runtime", {}) if isinstance(binding, Mapping) else {}
+    runtime_source = runtime.get("runtime_source", {}) if isinstance(runtime, Mapping) else {}
+    input_digests = terminal.get("input_digests", {}).get(entry_id, {})
+    if (financial.get("stage_id") != stage_id or binding.get("campaign_id") != attempt_id
+            or binding.get("config_id") != config_id
+            or binding.get("config_sha256") != input_digests.get("config_path")
+            or binding.get("cost_sha256") != request.get("source_sha256")
+            or binding.get("run_ids") != record.get("child_identities")
+            or runtime.get("implementation_revision") != _O29_SOURCE_COMMIT
+            or runtime.get("initialized_revisions") != [_O29_SOURCE_COMMIT]
+            or runtime_source.get("sha256") != input_digests.get("runtime_config_path")):
+        raise ValueError("O29 original financial/runtime binding mismatch")
+
+    entry = terminal.get("entries", {}).get(entry_id)
+    result = entry.get("result") if isinstance(entry, Mapping) else None
+    provider_results = result.get("provider_results") if isinstance(result, Mapping) else None
+    if (not isinstance(entry, Mapping) or entry.get("state") != "failed"
+            or not isinstance(result, Mapping) or result.get("cleanup_open") is not False
+            or not isinstance(provider_results, Mapping)
+            or set(provider_results) != {"aws", "azure", "gcp"}):
+        raise ValueError("O29 terminal journal does not prove all-provider failed protection")
+    for provider, outcome in provider_results.items():
+        failure = outcome.get("primary_failure") if isinstance(outcome, Mapping) else None
+        if (not isinstance(failure, str) or f"{provider} protect failed" not in failure
+                or "operator inspection required before saved-plan apply" not in failure
+                or "deadline expired" not in failure
+                or any(marker in failure.lower() for marker in (
+                    "accepted review", "accepted-review", "apply succeeded", "creation_may_have_started"))):
+            raise ValueError("O29 terminal provider outcome is not the pinned pre-apply protection failure")
+        if provider == "azure" and "expiry_registration" not in failure:
+            raise ValueError("O29 Azure failure lacks its original expiry-registration prefix")
+
+    providers = recovery.get("providers")
+    children = record.get("child_identities", {})
+    if (not isinstance(providers, list) or len(providers) != 3
+            or {row.get("provider") for row in providers if isinstance(row, Mapping)}
+                != {"aws", "azure", "gcp"}):
+        raise ValueError("O29 recovery does not contain all three providers")
+    for row in providers:
+        provider = row["provider"]
+        if (row.get("deployment_id") != f"{children.get(provider)}-deployment"
+                or row.get("expiry_registered") is not False
+                or row.get("creation_may_have_started") is not False
+                or row.get("cleanup_open") is not False):
+            raise ValueError("O29 recovery reports expiry, creation, or cleanup liability")
+    owner, driver, journal = _verify_o29_owner(proof, recovery,
+        stage_id=stage_id, entry_id=entry_id, attempt_id=attempt_id)
+    return {
+        "proof_type": "pinned_o29_proven_unused_member_v1", "reservation_id": rid,
+        "attempt_id": attempt_id, "stage_id": stage_id, "entry_id": entry_id,
+        "source_commit": _O29_SOURCE_COMMIT, "source_tree": _O29_SOURCE_TREE,
+        "accounting_source_sha256": _O29_ACCOUNTING_AUTHORIZATION_PIN["sha256"],
+        "controller_owner_binding": {"attempt_id": attempt_id,
+            "controller_session_id": recovery.get("controller_session_id"),
+            "state": "terminal", "driver_lock": dict(owner["locks"]["driver"]),
+            "journal_lock": dict(owner["locks"]["journal"])},
+        "artifacts": [
+            {"kind": "terminal_journal", "path": proof.terminal_journal_path,
+             "sha256": proof.terminal_journal_sha256},
+            {"kind": "lifecycle_recovery", "path": proof.recovery_path,
+             "sha256": proof.recovery_sha256},
+            {"kind": "controller_quiescence", "path": proof.controller_quiescence_path,
+             "sha256": proof.controller_quiescence_sha256},
+            {"kind": "user_accounting_authorization", "path": proof.authority_receipt_path,
+             "sha256": proof.authority_receipt_sha256},
+        ],
+    }
+
+
+def _load_o29_pair_context(proof: O29PairCancellationEvidence) -> dict[str, Any]:
+    if not isinstance(proof, O29PairCancellationEvidence):
+        raise ValueError("typed O29 pair cancellation evidence is required")
+    source = _load_o29_accounting_source(proof)
+    closeout = _load_o29_closeout(proof)
+    original = _cancellation_json(proof.original_ledger_path,
+        _O29_LEDGER_SHA256, "O29 original ledger snapshot")
+    if (not isinstance(proof.members, tuple) or len(proof.members) != 2
+            or tuple(member.reservation_id for member in proof.members) != _O29_RESERVATION_IDS):
+        raise ValueError("O29 request must contain the exact ordered two-member proof pair")
+    if (len(original.get("reservations", {})) != _O29_LEDGER_COUNTS["reservations"]
+            or len(original.get("claims", {})) != _O29_LEDGER_COUNTS["claims"]
+            or len(original.get("campaign_claims", {})) != _O29_LEDGER_COUNTS["campaign_claims"]
+            or len(original.get("events", {})) != _O29_LEDGER_COUNTS["events"]
+            or len(original.get("source_history", [])) != _O29_LEDGER_COUNTS["source_history"]
+            or original.get("cleanup_open") != [] or original.get("cleanup_blocked") != []):
+        raise ValueError("O29 original ledger snapshot counts or cleanup status differ from closed979")
+    for member in proof.members:
+        if (member.expected_ledger_sha256 != _O29_LEDGER_SHA256
+                or member.source_commit != _O29_SOURCE_COMMIT or member.source_tree != _O29_SOURCE_TREE
+                or member.terminal_journal_sha256 != _O29_TERMINAL_JOURNAL_SHA256
+                or member.recovery_sha256 != _O29_RECOVERY_SHA256S[member.reservation_id]
+                or member.authority_receipt_path != proof.authority_source_path
+                or member.authority_receipt_sha256 != proof.authority_source_sha256):
+            raise ValueError("O29 member proofs do not share the exact source and evidence pins")
+    return {"source": source, "closeout": closeout, "original": original,
+        "original_ledger_sha256": _O29_LEDGER_SHA256, "proof": proof}
+
+
+def _validate_o29_pair_ledger_state(original: Mapping[str, Any],
+                                    current: Mapping[str, Any]) -> tuple[str, ...]:
+    """Accept only the original ledger or its exact one/two member cancellation evolution."""
+    reservations0 = original.get("reservations", {})
+    reservations = current.get("reservations", {})
+    if not isinstance(reservations0, Mapping) or not isinstance(reservations, Mapping):
+        raise ValueError("O29 ledger reservation map is malformed")
+    if set(reservations0) != set(reservations):
+        raise ValueError("O29 cancellation recovery cannot add or remove reservation rows")
+    changed_members: list[str] = []
+    for rid in _O29_RESERVATION_IDS:
+        record = reservations.get(rid)
+        if not isinstance(record, Mapping):
+            raise ValueError("O29 pair reservation row is missing")
+        if record.get("financial_terminal_state") == "cancelled_unused":
+            changed_members.append(rid)
+    if len(changed_members) not in {0, 1, 2}:
+        raise ValueError("O29 partial cancellation state is invalid")
+    for rid in reservations0:
+        if rid not in _O29_RESERVATION_IDS and reservations[rid] != reservations0[rid]:
+            raise ValueError("O29 recovery found unrelated ledger reservation changes")
+    allowed_top = {"revision", "reservations", "events", "funding_remaining"}
+    if any(current.get(key) != value for key, value in original.items() if key not in allowed_top):
+        raise ValueError("O29 recovery found unrelated ledger source/history/claim changes")
+    events0 = original.get("events", {})
+    events = current.get("events", {})
+    if not isinstance(events0, Mapping) or not isinstance(events, Mapping):
+        raise ValueError("O29 event history is malformed")
+    if any(events.get(key) != value for key, value in events0.items()):
+        raise ValueError("O29 recovery changed historical ledger events")
+    expected_event_ids = {f"cancel-unused:{rid}" for rid in changed_members}
+    if set(events) - set(events0) != expected_event_ids:
+        raise ValueError("O29 recovery found non-pair ledger events")
+    if current.get("revision") != original.get("revision") + len(changed_members):
+        raise ValueError("O29 cancellation ledger revision is not the exact member sequence")
+    for rid in _O29_RESERVATION_IDS:
+        current_record = reservations[rid]
+        original_record = reservations0[rid]
+        if rid in changed_members:
+            cancellation = current_record.get("financial_cancellation", {})
+            if cancellation.get("reservation_snapshot") != original_record:
+                raise ValueError("O29 cancellation changed its original reservation snapshot")
+            event_id = f"cancel-unused:{rid}"
+            event_payload = events[event_id].get("payload", {})
+            restoration = {key: _decimal(value) for key, value in
+                cancellation.get("restored_funding_by_bucket", {}).items()}
+            original_moves = {key: _decimal(value) for key, value in
+                original_record.get("funding_moves", {}).items()}
+            event_digest = hashlib.sha256(json.dumps(event_payload, sort_keys=True).encode()).hexdigest()
+            if (cancellation.get("status") != "cancelled_unused"
+                    or cancellation.get("event_id") != event_id
+                    or restoration != original_moves
+                    or cancellation.get("proof_sha256") != event_payload.get("proof_sha256")
+                    or events[event_id].get("digest") != event_digest
+                    or cancellation.get("prior_released_usd") != str(_decimal(original_record.get("released_usd", "0")))
+                    or cancellation.get("prior_released_by_bucket") != dict(original_record.get("released_by_bucket", {}))):
+                raise ValueError("O29 cancellation event, proof, or original funding delta is inconsistent")
+        elif current_record != original_record:
+            raise ValueError("O29 pending member differs from its original reservation row")
+    remaining0 = original.get("funding_remaining", {})
+    remaining = current.get("funding_remaining", {})
+    if not isinstance(remaining0, Mapping) or not isinstance(remaining, Mapping):
+        raise ValueError("O29 funding balances are malformed")
+    expected_remaining = {key: _decimal(value) for key, value in remaining0.items()}
+    for rid in changed_members:
+        for bucket, amount in reservations0[rid].get("funding_moves", {}).items():
+            expected_remaining[bucket] = expected_remaining.get(bucket, Decimal(0)) + _decimal(amount)
+    if ({key: _decimal(value) for key, value in remaining.items()} != expected_remaining):
+        raise ValueError("O29 cancellation funding does not equal exact original restoration")
+    incomplete = _o29_pair_accounting_incomplete(current)
+    if incomplete != (len(changed_members) == 1):
+        raise ValueError("O29 pair accounting terminal state disagrees with member events")
+    return tuple(changed_members)
 
 
 def _proc_identity(proc: Path, pid: int) -> dict[str, Any]:
@@ -700,9 +1843,96 @@ def _matches_protected_chain_identity(observed: Mapping[str, Any],
     return observed.get("cmdline_sha256") == cmd_sha
 
 
+def _o29_protected_proc_exception(proc: Path, pid: int, reservation_id: str,
+                                  boot_id: str) -> list[dict[str, Any]] | None:
+    """Re-read only the exact O29-observed cwd-denied identity and ancestry."""
+    chain = _O29_PROTECTED_PROC_CHAINS.get(pid)
+    cap_start = _O29_PROTECTED_PROC_CAP_START_MONOTONIC.get(reservation_id)
+    if (reservation_id not in _O29_RESERVATION_IDS or chain is None or cap_start is None
+            or boot_id != _O29_PROTECTED_PROC_BOOT_ID
+            or os.getuid() != _O29_PROTECTED_PROC_UID
+            or os.sysconf("SC_CLK_TCK") != _O29_PROTECTED_PROC_CLK_TCK
+            or len(_O29_PROTECTED_PROC_OBSERVATION_SHA256) != 64
+            or len(_O29_PROTECTED_PROC_ANCESTRY_SHA256) != 64):
+        return None
+    if any(start_ticks / _O29_PROTECTED_PROC_CLK_TCK >= cap_start
+            for _, _, _, start_ticks, _ in chain):
+        return None
+    live: list[dict[str, Any]] = []
+    try:
+        for expected in chain:
+            observed = _proc_identity(proc, expected[0])
+            if not _matches_protected_chain_identity(observed, expected):
+                return None
+            live.append(observed)
+    except (OSError, ValueError, StopIteration, IndexError):
+        return None
+    return live
+
+
+def _cal_pinned_host_proc_exception(proc: Path, pid: int, boot_id: str,
+                                    cap_start_monotonic: float) -> list[dict[str, Any]] | None:
+    """Reuse the exact O29-pinned ancestry for a CAL cap, never its old cap."""
+    chain = _O29_PROTECTED_PROC_CHAINS.get(pid)
+    if (chain is None or boot_id != _O29_PROTECTED_PROC_BOOT_ID
+            or os.getuid() != _O29_PROTECTED_PROC_UID
+            or os.sysconf("SC_CLK_TCK") != _O29_PROTECTED_PROC_CLK_TCK
+            or not math.isfinite(cap_start_monotonic)
+            or any(start_ticks / _O29_PROTECTED_PROC_CLK_TCK >= cap_start_monotonic
+                   for _, _, _, start_ticks, _ in chain)):
+        return None
+    live: list[dict[str, Any]] = []
+    try:
+        for expected in chain:
+            observed = _proc_identity(proc, expected[0])
+            if not _matches_protected_chain_identity(observed, expected):
+                return None
+            live.append(observed)
+    except (OSError, ValueError, StopIteration, IndexError):
+        return None
+    return live
+
+
+def _valid_cal_pinned_host_proc_row(row: Mapping[str, Any], scan: Mapping[str, Any],
+                                    cap_start_monotonic: float,
+                                    cap_started_at: str) -> bool:
+    chain = _O29_PROTECTED_PROC_CHAINS.get(row.get("pid"))
+    ancestry = row.get("infrastructure_ancestry")
+    expected_evidence = {
+        "observation_path": _O29_PROTECTED_PROC_OBSERVATION_PATH,
+        "observation_sha256": _O29_PROTECTED_PROC_OBSERVATION_SHA256,
+        "ancestry_path": _O29_PROTECTED_PROC_ANCESTRY_PATH,
+        "ancestry_sha256": _O29_PROTECTED_PROC_ANCESTRY_SHA256,
+        "boot_id": _O29_PROTECTED_PROC_BOOT_ID,
+        "uid": _O29_PROTECTED_PROC_UID,
+        "clock_ticks": _O29_PROTECTED_PROC_CLK_TCK,
+        "cap_started_at": cap_started_at,
+        "cap_start_monotonic": cap_start_monotonic,
+    }
+    if (chain is None or scan.get("boot_id") != _O29_PROTECTED_PROC_BOOT_ID
+            or scan.get("uid") != _O29_PROTECTED_PROC_UID
+            or row.get("cwd") is not None
+            or row.get("cwd_observation") != "permission_denied_preexisting_infrastructure"
+            or row.get("infrastructure_evidence") != expected_evidence
+            or not isinstance(ancestry, list) or len(ancestry) != len(chain)
+            or any(start / _O29_PROTECTED_PROC_CLK_TCK >= cap_start_monotonic
+                   for _, _, _, start, _ in chain)):
+        return False
+    return (all(isinstance(observed, Mapping)
+                and _matches_protected_chain_identity(observed, expected)
+                for observed, expected in zip(ancestry, chain))
+        and (row.get("uid"), row.get("start_ticks"), row.get("cmdline_sha256"))
+            == (chain[0][1], chain[0][3], chain[0][4]))
+
+
 def _protected_proc_exception(proc: Path, pid: int, reservation_id: str,
-                              boot_id: str) -> list[dict[str, Any]] | None:
+                              boot_id: str, *, cal_cap_start_monotonic: float | None = None
+                              ) -> list[dict[str, Any]] | None:
     """Return exact live ancestry only for the pinned preexisting host services."""
+    if reservation_id in _O29_RESERVATION_IDS:
+        return _o29_protected_proc_exception(proc, pid, reservation_id, boot_id)
+    if cal_cap_start_monotonic is not None:
+        return _cal_pinned_host_proc_exception(proc, pid, boot_id, cal_cap_start_monotonic)
     chain = _PROTECTED_PROC_CHAINS.get(pid)
     cap_start = _PROTECTED_PROC_CAP_START_MONOTONIC.get(reservation_id)
     if (chain is None or cap_start is None or boot_id != _PROTECTED_PROC_BOOT_ID
@@ -726,6 +1956,8 @@ def _protected_proc_exception(proc: Path, pid: int, reservation_id: str,
 
 def _valid_protected_exception_row(row: Mapping[str, Any], scan: Mapping[str, Any],
                                    reservation_id: str) -> bool:
+    if reservation_id in _O29_RESERVATION_IDS:
+        return _valid_o29_protected_exception_row(row, scan, reservation_id)
     chain = _PROTECTED_PROC_CHAINS.get(row.get("pid"))
     cap_start = _PROTECTED_PROC_CAP_START_MONOTONIC.get(reservation_id)
     ancestry = row.get("infrastructure_ancestry")
@@ -751,9 +1983,45 @@ def _valid_protected_exception_row(row: Mapping[str, Any], scan: Mapping[str, An
         chain[0][1], chain[0][3], chain[0][4])
 
 
+def _valid_o29_protected_exception_row(row: Mapping[str, Any], scan: Mapping[str, Any],
+                                       reservation_id: str) -> bool:
+    chain = _O29_PROTECTED_PROC_CHAINS.get(row.get("pid"))
+    cap_start = _O29_PROTECTED_PROC_CAP_START_MONOTONIC.get(reservation_id)
+    cap_utc = _O29_PROTECTED_PROC_CAP_START_UTC.get(reservation_id)
+    ancestry = row.get("infrastructure_ancestry")
+    expected_evidence = {
+        "observation_path": _O29_PROTECTED_PROC_OBSERVATION_PATH,
+        "observation_sha256": _O29_PROTECTED_PROC_OBSERVATION_SHA256,
+        "ancestry_path": _O29_PROTECTED_PROC_ANCESTRY_PATH,
+        "ancestry_sha256": _O29_PROTECTED_PROC_ANCESTRY_SHA256,
+        "boot_id": _O29_PROTECTED_PROC_BOOT_ID,
+        "uid": _O29_PROTECTED_PROC_UID,
+        "clock_ticks": _O29_PROTECTED_PROC_CLK_TCK,
+        "cap_started_at": cap_utc,
+        "cap_start_monotonic": cap_start,
+    }
+    if (reservation_id not in _O29_RESERVATION_IDS or chain is None or cap_start is None
+            or cap_utc is None or scan.get("boot_id") != _O29_PROTECTED_PROC_BOOT_ID
+            or scan.get("uid") != _O29_PROTECTED_PROC_UID
+            or row.get("cwd") is not None
+            or row.get("cwd_observation") != "permission_denied_preexisting_infrastructure"
+            or row.get("infrastructure_evidence") != expected_evidence
+            or not isinstance(ancestry, list) or len(ancestry) != len(chain)
+            or any(start_ticks / _O29_PROTECTED_PROC_CLK_TCK >= cap_start
+                   for _, _, _, start_ticks, _ in chain)):
+        return False
+    for observed, expected in zip(ancestry, chain):
+        if not isinstance(observed, Mapping) or not _matches_protected_chain_identity(observed, expected):
+            return False
+    return (row.get("uid"), row.get("start_ticks"), row.get("cmdline_sha256")) == (
+        chain[0][1], chain[0][3], chain[0][4])
+
+
 def _live_proc_quiescence(stage_id: str, attempt_id: str,
                           reservation_id: str,
-                          proc_root: Path = Path("/proc")) -> Mapping[str, Any]:
+                          proc_root: Path = Path("/proc"), *,
+                          cal_cap_start_monotonic: float | None = None,
+                          cal_cap_started_at: str | None = None) -> Mapping[str, Any]:
     """Fail-closed Linux /proc inventory used while both original campaign locks are held."""
     proc = Path(proc_root)
     if not proc.is_dir() or not (proc / "sys/kernel/random/boot_id").is_file():
@@ -761,6 +2029,7 @@ def _live_proc_quiescence(stage_id: str, attempt_id: str,
     uid = os.getuid()
     boot_id = (proc / "sys/kernel/random/boot_id").read_text().strip()
     rows: list[dict[str, Any]] = []
+    disappeared: list[dict[str, Any]] = []
     pids: dict[int, tuple[int, int, str | None, str, list[dict[str, Any]] | None]] = {}
     complete = True
     # Read every same-UID process and its ancestry inputs. An unreadable row
@@ -788,13 +2057,30 @@ def _live_proc_quiescence(stage_id: str, attempt_id: str,
                 cwd = os.readlink(entry / "cwd")
                 exemption = None
             except PermissionError:
-                exemption = _protected_proc_exception(proc, pid, reservation_id, boot_id)
+                exemption = _protected_proc_exception(proc, pid, reservation_id, boot_id,
+                    cal_cap_start_monotonic=cal_cap_start_monotonic)
                 if exemption is None:
                     complete = False
                     continue
                 cwd = None
             pids[pid] = (ppid, start_ticks, cwd, cmd_sha, exemption)
-        except (OSError, ValueError, StopIteration, IndexError):
+        except (OSError, ValueError, StopIteration, IndexError) as exc:
+            # Only the source-bound CAL route tolerates a PID that exited
+            # during the UID/identity read, and only after a fresh lstat proves
+            # its proc directory is gone. Permission errors and an extant or
+            # reused proc directory remain inconclusive.
+            if (cal_cap_start_monotonic is not None
+                    and isinstance(exc, FileNotFoundError)):
+                try:
+                    entry.lstat()
+                except FileNotFoundError:
+                    disappeared.append({"pid": pid,
+                        "kind": "proc_entry_disappeared_during_scan",
+                        "failed_observation": "FileNotFoundError",
+                        "proc_entry_recheck": "absent"})
+                    continue
+                except OSError:
+                    pass
             # Processes can disappear during a walk; repeatability is part of
             # the proof, so even a race makes this pass inconclusive.
             complete = False
@@ -814,26 +2100,55 @@ def _live_proc_quiescence(stage_id: str, attempt_id: str,
         if exemption is not None:
             row["cwd_observation"] = "permission_denied_preexisting_infrastructure"
             row["infrastructure_ancestry"] = exemption
-            row["infrastructure_evidence"] = {
-                "observation_sha256": _PROTECTED_PROC_OBSERVATION_SHA256,
-                "ancestry_sha256": _PROTECTED_PROC_ANCESTRY_SHA256,
-                "boot_id": _PROTECTED_PROC_BOOT_ID,
-                "uid": _PROTECTED_PROC_UID,
-                "clock_ticks": _PROTECTED_PROC_CLK_TCK,
-                "cap_started_at": _PROTECTED_PROC_CAP_START_UTC[reservation_id],
-                "cap_start_monotonic": _PROTECTED_PROC_CAP_START_MONOTONIC[reservation_id]}
+            if reservation_id in _O29_RESERVATION_IDS:
+                row["infrastructure_evidence"] = {
+                    "observation_path": _O29_PROTECTED_PROC_OBSERVATION_PATH,
+                    "observation_sha256": _O29_PROTECTED_PROC_OBSERVATION_SHA256,
+                    "ancestry_path": _O29_PROTECTED_PROC_ANCESTRY_PATH,
+                    "ancestry_sha256": _O29_PROTECTED_PROC_ANCESTRY_SHA256,
+                    "boot_id": _O29_PROTECTED_PROC_BOOT_ID,
+                    "uid": _O29_PROTECTED_PROC_UID,
+                    "clock_ticks": _O29_PROTECTED_PROC_CLK_TCK,
+                    "cap_started_at": _O29_PROTECTED_PROC_CAP_START_UTC[reservation_id],
+                    "cap_start_monotonic": _O29_PROTECTED_PROC_CAP_START_MONOTONIC[reservation_id]}
+            elif cal_cap_start_monotonic is not None:
+                row["infrastructure_evidence"] = {
+                    "observation_path": _O29_PROTECTED_PROC_OBSERVATION_PATH,
+                    "observation_sha256": _O29_PROTECTED_PROC_OBSERVATION_SHA256,
+                    "ancestry_path": _O29_PROTECTED_PROC_ANCESTRY_PATH,
+                    "ancestry_sha256": _O29_PROTECTED_PROC_ANCESTRY_SHA256,
+                    "boot_id": _O29_PROTECTED_PROC_BOOT_ID,
+                    "uid": _O29_PROTECTED_PROC_UID,
+                    "clock_ticks": _O29_PROTECTED_PROC_CLK_TCK,
+                    "cap_started_at": cal_cap_started_at,
+                    "cap_start_monotonic": cal_cap_start_monotonic}
+            else:
+                row["infrastructure_evidence"] = {
+                    "observation_sha256": _PROTECTED_PROC_OBSERVATION_SHA256,
+                    "ancestry_sha256": _PROTECTED_PROC_ANCESTRY_SHA256,
+                    "boot_id": _PROTECTED_PROC_BOOT_ID,
+                    "uid": _PROTECTED_PROC_UID,
+                    "clock_ticks": _PROTECTED_PROC_CLK_TCK,
+                    "cap_started_at": _PROTECTED_PROC_CAP_START_UTC[reservation_id],
+                    "cap_start_monotonic": _PROTECTED_PROC_CAP_START_MONOTONIC[reservation_id]}
         rows.append(row)
     if not complete or any(row["attempt_scope_match"] for row in rows):
         raise ValueError("live /proc scan is incomplete or finds an active campaign process")
-    return {"proc_root": "/proc", "complete": True, "uid": uid, "boot_id": boot_id,
-        "attempt_id": attempt_id,
-        "process_count": len(rows), "processes": rows,
-        "scan_sha256": hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()}
+    scan_payload: Any = rows
+    result = {"proc_root": "/proc", "complete": True, "uid": uid, "boot_id": boot_id,
+        "attempt_id": attempt_id, "process_count": len(rows), "processes": rows}
+    if cal_cap_start_monotonic is not None:
+        result["disappeared_processes"] = disappeared
+        scan_payload = {"processes": rows, "disappeared_processes": disappeared}
+    result["scan_sha256"] = hashlib.sha256(
+        json.dumps(scan_payload, sort_keys=True).encode()).hexdigest()
+    return result
 
 
 def _verify_unlaunched_cancellation_proof(proof: UnlaunchedCancellationEvidence,
                                           record: Mapping[str, Any]) -> dict[str, Any]:
     reservation_id = proof.reservation_id
+    _require_o29_accounting_pin(reservation_id)
     spec = _UNLAUNCHED_RESERVATIONS.get(reservation_id)
     if spec is None:
         raise ValueError("reservation is outside the reviewed unlaunched cancellation scope")
@@ -1020,7 +2335,7 @@ class BudgetLedger:
     """Serialized JSON ledger shared by cooperating processes on one local disk."""
     def __init__(self, path: Path, *, scope_id: str, utc_now: Callable[[], datetime],
                  monotonic_now: Callable[[], float], controller_session_id: str,
-                 lock_timeout_seconds: float = 5.0):
+                 lock_timeout_seconds: float = 30.0):
         self.path = Path(path)
         self.lock_path = self.path.with_name(self.path.name + ".lock")
         self.scope_id = scope_id
@@ -1032,36 +2347,80 @@ class BudgetLedger:
             raise ValueError("ledger scope, session, and positive lock timeout are required")
 
     def _lock(self, *, initialize: bool = False):
-        if initialize:
-            if os.path.lexists(self.path) or os.path.lexists(self.lock_path):
-                raise ValueError("ledger initialization is exclusive")
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        else:
-            for path in (self.path, self.lock_path):
-                if path.is_symlink() or not path.exists() or not stat.S_ISREG(path.stat().st_mode):
-                    raise ValueError("ledger_unavailable")
-            fd = os.open(self.lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-        os.fchmod(fd, 0o600)
         deadline = time.monotonic() + self.lock_timeout_seconds
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    os.close(fd)
+        fd = None
+        gate = None
+        ticket = None
+        entered = False
+        locked = False
+        registered = False
+        source_scope_token = None
+        source_scope_registered = False
+        try:
+            if initialize:
+                if os.path.lexists(self.path) or os.path.lexists(self.lock_path):
+                    raise ValueError("ledger initialization is exclusive")
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            else:
+                for path in (self.path, self.lock_path):
+                    if path.is_symlink() or not path.exists() or not stat.S_ISREG(path.stat().st_mode):
+                        raise ValueError("ledger_unavailable")
+                fd = os.open(self.lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+            os.fchmod(fd, 0o600)
+            gate = _ledger_lock_gate(fd)
+            ticket = gate.enter(deadline)
+            entered = True
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise TimeoutError("ledger_unavailable: lock timeout")
-                time.sleep(min(.01, max(0, deadline-time.monotonic())))
-        if not initialize:
-            try:
-                marker = json.loads(os.pread(fd, 4096, 0).decode("utf-8"))
-                if marker != {"schema_version": 1, "scope_id": self.scope_id}:
-                    raise ValueError("ledger_unavailable")
-            except Exception as exc:
-                fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
-                raise ValueError("ledger_unavailable") from exc
-        return fd
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("ledger_unavailable: lock timeout")
+                    time.sleep(min(.01, remaining))
+            _register_ledger_lock_ticket(fd, gate, ticket)
+            registered = True
+            if not initialize:
+                try:
+                    marker = json.loads(os.pread(fd, 4096, 0).decode("utf-8"))
+                    if marker != {"schema_version": 1, "scope_id": self.scope_id}:
+                        raise ValueError("ledger_unavailable")
+                except Exception as marker_error:
+                    raise ValueError("ledger_unavailable") from marker_error
+            source_scope_token = _begin_ledger_source_validation_scope()
+            _register_ledger_source_scope(fd, source_scope_token)
+            source_scope_registered = True
+            return fd
+        except BaseException as exc:
+            if source_scope_token is not None and not source_scope_registered:
+                _end_ledger_source_validation_scope(source_scope_token)
+            if fd is not None:
+                try:
+                    if registered:
+                        _release_ledger_lock(fd)
+                    else:
+                        try:
+                            if locked:
+                                fcntl.flock(fd, fcntl.LOCK_UN)
+                        finally:
+                            os.close(fd)
+                            if entered and gate is not None and ticket is not None:
+                                gate.release(ticket)
+                except BaseException:
+                    # Preserve the acquisition/validation error while still
+                    # attempting to hand the gate to its next waiter.
+                    if entered and gate is not None and ticket is not None and not registered:
+                        try:
+                            gate.cancel(ticket)
+                        except Exception:
+                            pass
+            raise
 
     def _read(self, *, initializing: bool = False) -> dict[str, Any]:
         if initializing:
@@ -1216,7 +2575,7 @@ class BudgetLedger:
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(state, stream, sort_keys=True, separators=(",", ":"))
+                stream.write(json.dumps(state, sort_keys=True, separators=(",", ":")))
                 stream.flush(); os.fsync(stream.fileno())
             os.replace(name, self.path)
             directory = os.open(self.path.parent, os.O_RDONLY)
@@ -1239,17 +2598,253 @@ class BudgetLedger:
             self._write(state)
             return state
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+            _release_ledger_lock(fd)
 
     def inspect(self) -> Mapping[str, Any]:
         fd = self._lock()
         try: return self._read()
-        finally: fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+        finally: _release_ledger_lock(fd)
+
+    def apply_partial_liability_revaluation(self, *, reservation_id: str,
+            approval_reference: Mapping[str, Any], expected_ledger_sha256: str) -> Mapping[str, Any]:
+        """Apply one explicitly approved residual to a cleanup-closed, no-VM row.
+
+        This records a conservative unresolved-bill liability. It is not invoice
+        settlement, cancellation, or an automatic release. The approval source
+        must bind the exact pre-transaction ledger bytes and row identity.
+        """
+        expected_ledger_sha256 = _hash(expected_ledger_sha256, "expected ledger sha256")
+        fd = self._lock()
+        try:
+            state = self._read()
+            rec = state["reservations"].get(reservation_id)
+            if rec is None:
+                raise ValueError("reservation is absent")
+            try:
+                approval = Source.model_validate(approval_reference).json()
+            except Exception:
+                raise ValueError("partial revaluation approval source is invalid") from None
+            idem = approval.get("idempotency_key")
+            event_id = "partial-liability-revaluation:" + reservation_id + ":" + hashlib.sha256(
+                str(idem).encode()).hexdigest()[:16]
+            existing = state["events"].get(event_id)
+            if existing is not None:
+                payload = existing.get("payload", {})
+                if (payload.get("event_type") == "partial_liability_revalued"
+                        and payload.get("approval_source") == dict(approval_reference)):
+                    return payload
+                raise ValueError("partial revaluation idempotency conflict")
+            actual_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+            if actual_sha != expected_ledger_sha256:
+                raise ValueError("ledger snapshot changed; refresh approval against current ledger")
+            providers = set(rec.get("plan", {}).get("providers", ()))
+            billing = rec.get("provider_billing", {})
+            if (providers != {"aws", "azure", "gcp"}
+                    or rec.get("financial_terminal_state") or rec.get("financial_cancellation")
+                    or rec.get("partial_liability_revaluation")
+                    or rec.get("cleanup_open") is not False or rec.get("lifecycle_terminal") is not True
+                    or rec.get("provider_cleanup") != {provider: True for provider in providers}
+                    or reservation_id in state.get("cleanup_open", ())
+                    or reservation_id in state.get("cleanup_blocked", ())
+                    or reservation_id in state.get("budget_blocked", ())
+                    or rec.get("creation_claims") or rec.get("expiry_fingerprint")
+                    or rec.get("expiry_registered")
+                    or set(billing) != providers or any(row.get("final") for row in billing.values())):
+                raise ValueError("partial revaluation requires closed cleanup, no creation/expiry, and unresolved billing")
+            if not isinstance(rec.get("financial"), Mapping):
+                raise ValueError("partial revaluation requires a stored financial commitment")
+            validated = validate_partial_revaluation_sources(rec, scope_id=self.scope_id,
+                approval_reference=approval_reference, expected_ledger_sha256=expected_ledger_sha256)
+            approved_now = self.utc_now()
+            if (approved_now.tzinfo is None or approved_now.utcoffset() is None
+                    or approved_now.astimezone(timezone.utc) < validated["valid_from_utc"]
+                    or approved_now.astimezone(timezone.utc) > validated["valid_until_utc"]):
+                raise ValueError("partial revaluation approval is outside its validity window")
+            removed = validated["removed_by_bucket"]
+            if not removed or sum(removed.values(), Decimal(0)) <= 0:
+                raise ValueError("partial revaluation has no positive funded reduction")
+            for bucket, value in removed.items():
+                allocated = _decimal(rec.get("funding_moves", {}).get(bucket, "0"))
+                prior = _decimal(rec.get("released_by_bucket", {}).get(bucket, "0"))
+                if value > allocated - prior:
+                    raise ValueError("partial revaluation exceeds available bucket allocation")
+                if bucket not in state["funding_remaining"]:
+                    raise ValueError("partial revaluation funding bucket is absent")
+            total = sum(removed.values(), Decimal(0))
+            if validated["funding_disposition"] == "return_to_remaining":
+                for bucket, value in removed.items():
+                    state["funding_remaining"][bucket] = str(_decimal(
+                        state["funding_remaining"][bucket]) + value)
+            released_by_bucket = {bucket: str(value) for bucket, value in
+                rec.get("released_by_bucket", {}).items()}
+            for bucket, value in removed.items():
+                released_by_bucket[bucket] = str(_decimal(released_by_bucket.get(bucket, "0")) + value)
+            rec["released_by_bucket"] = released_by_bucket
+            rec["released_usd"] = str(_decimal(rec.get("released_usd", "0")) + total)
+            payload = {
+                "event_type": "partial_liability_revalued",
+                "reservation_id": reservation_id,
+                "expected_ledger_sha256": expected_ledger_sha256,
+                "reservation_identity_sha256": partial_revaluation_identity_sha256(rec),
+                "approval_source": validated["approval_source"],
+                "evidence_source": validated["evidence_source"],
+                "removed_by_bucket": {key: str(value) for key, value in sorted(removed.items())},
+                "residual_providers_eur": {key: str(value) for key, value in sorted(
+                    validated["residual_providers_eur"].items())},
+                "residual_reserved_cost_usd": str(validated["residual_reserved_cost_usd"]),
+                "residual_gross_eur": str(validated["residual_gross_eur"]),
+                "funding_disposition": validated["funding_disposition"],
+                "prior_released_usd": format(validated["prior_released_usd"].normalize(), "f"),
+                "prior_released_by_bucket": {key: format(value.normalize(), "f") for key, value in sorted(
+                    validated["prior_released_by_bucket"].items())},
+                "incurred_usd_at_application": str(validated["incurred_usd_at_application"]),
+                "preexisting_event_ids": sorted(event_id for event_id, event in state["events"].items()
+                    if event.get("payload", {}).get("reservation_id") == reservation_id),
+                "net_funding_remaining_delta_usd": str(total if validated["funding_disposition"]
+                    == "return_to_remaining" else Decimal(0)),
+            }
+            digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            state["events"][event_id] = {"digest": digest, "payload": payload}
+            rec["partial_liability_revaluation"] = {"event_id": event_id, "payload": payload}
+            self._write(state)
+            return payload
+        finally:
+            _release_ledger_lock(fd)
+
+    def apply_partial_liability_revaluations(self, *, approval_reference: Mapping[str, Any],
+            expected_ledger_sha256: str) -> Mapping[str, Mapping[str, Any]]:
+        """Atomically apply one independently pinned decision across its rows.
+
+        Every row is checked against the same pre-transaction ledger hash and
+        its own immutable identity. Either all residuals and bucket movements
+        are written together or none are. This avoids fabricating a chain of
+        approvals for intermediate ledger revisions.
+        """
+        expected_ledger_sha256 = _hash(expected_ledger_sha256, "expected ledger sha256")
+        fd = self._lock()
+        try:
+            state = self._read()
+            try:
+                source = Source.model_validate(approval_reference)
+                document = source.json()
+            except Exception:
+                raise ValueError("partial revaluation batch authority source is invalid") from None
+            entries = document.get("entries")
+            if (document.get("kind") != "explicit-human-partial-liability-revaluation-batch"
+                    or document.get("scope_id") != self.scope_id or not isinstance(entries, Mapping)
+                    or not entries or any(not isinstance(rid, str) for rid in entries)):
+                raise ValueError("partial revaluation requires a nonempty exact batch authority")
+            if document.get("expected_ledger_sha256") != expected_ledger_sha256:
+                raise ValueError("batch authority does not bind the expected ledger snapshot")
+            event_ids = {rid: "partial-liability-revaluation:" + rid + ":" + hashlib.sha256(
+                (str(document.get("idempotency_key", "")) + ":" + rid).encode()).hexdigest()[:16]
+                for rid in entries}
+            existing = {rid: state["events"].get(event_id) for rid, event_id in event_ids.items()}
+            if all(existing.values()):
+                result = {}
+                for rid, event in existing.items():
+                    payload = event.get("payload", {})
+                    if (payload.get("event_type") != "partial_liability_revalued"
+                            or payload.get("approval_source") != dict(approval_reference)):
+                        raise ValueError("partial revaluation batch idempotency conflict")
+                    result[rid] = payload
+                return result
+            if any(existing.values()):
+                raise ValueError("partial revaluation batch is incomplete; operator reconciliation required")
+            actual_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+            if actual_sha != expected_ledger_sha256:
+                raise ValueError("ledger snapshot changed; refresh the single batch decision")
+            validated_rows = {}
+            for rid in entries:
+                rec = state["reservations"].get(rid)
+                if rec is None:
+                    raise ValueError("batch row is absent from the pinned ledger")
+                providers = set(rec.get("plan", {}).get("providers", ()))
+                billing = rec.get("provider_billing", {})
+                if (providers != {"aws", "azure", "gcp"}
+                        or rec.get("financial_terminal_state") or rec.get("financial_cancellation")
+                        or rec.get("partial_liability_revaluation")
+                        or rec.get("cleanup_open") is not False or rec.get("lifecycle_terminal") is not True
+                        or rec.get("provider_cleanup") != {provider: True for provider in providers}
+                        or rid in state.get("cleanup_open", ()) or rid in state.get("cleanup_blocked", ())
+                        or rid in state.get("budget_blocked", ()) or rec.get("creation_claims")
+                        or rec.get("expiry_fingerprint") or rec.get("expiry_registered")
+                        or set(billing) != providers or any(row.get("final") for row in billing.values())
+                        or not isinstance(rec.get("financial"), Mapping)):
+                    raise ValueError("batch rows require closed cleanup, no creation/expiry, and unresolved billing")
+                validated = validate_partial_revaluation_sources(rec, scope_id=self.scope_id,
+                    approval_reference=approval_reference,
+                    expected_ledger_sha256=expected_ledger_sha256, allow_batch=True)
+                now = self.utc_now()
+                if (now.tzinfo is None or now.utcoffset() is None
+                        or now.astimezone(timezone.utc) < validated["valid_from_utc"]
+                        or now.astimezone(timezone.utc) > validated["valid_until_utc"]):
+                    raise ValueError("partial revaluation batch decision is outside its validity window")
+                for bucket, value in validated["removed_by_bucket"].items():
+                    allocated = _decimal(rec.get("funding_moves", {}).get(bucket, "0"))
+                    prior = _decimal(rec.get("released_by_bucket", {}).get(bucket, "0"))
+                    if value > allocated - prior or bucket not in state["funding_remaining"]:
+                        raise ValueError("batch partial revaluation exceeds funded bucket allocation")
+                validated_rows[rid] = (rec, validated)
+
+            if (validated_rows and next(iter(validated_rows.values()))[1][
+                    "direct_human_authority_source"] is not None
+                    and len({row[1]["funding_disposition"] for row in validated_rows.values()}) != 1):
+                raise ValueError("direct-authority batch requires one shared funding disposition")
+
+            result = {}
+            for rid, (rec, validated) in validated_rows.items():
+                removed = validated["removed_by_bucket"]
+                total = sum(removed.values(), Decimal(0))
+                if validated["funding_disposition"] == "return_to_remaining":
+                    for bucket, value in removed.items():
+                        state["funding_remaining"][bucket] = str(_decimal(
+                            state["funding_remaining"][bucket]) + value)
+                released_by_bucket = {bucket: str(value) for bucket, value in
+                    rec.get("released_by_bucket", {}).items()}
+                for bucket, value in removed.items():
+                    released_by_bucket[bucket] = str(_decimal(released_by_bucket.get(bucket, "0")) + value)
+                rec["released_by_bucket"] = released_by_bucket
+                rec["released_usd"] = str(_decimal(rec.get("released_usd", "0")) + total)
+                payload = {
+                    "event_type": "partial_liability_revalued", "reservation_id": rid,
+                    "expected_ledger_sha256": expected_ledger_sha256,
+                    "reservation_identity_sha256": partial_revaluation_identity_sha256(rec),
+                    "approval_source": validated["approval_source"],
+                    "human_authority_source": validated["direct_human_authority_source"],
+                    "evidence_source": validated["evidence_source"],
+                    "removed_by_bucket": {key: str(value) for key, value in sorted(removed.items())},
+                    "residual_providers_eur": {key: str(value) for key, value in sorted(
+                        validated["residual_providers_eur"].items())},
+                    "residual_reserved_cost_usd": str(validated["residual_reserved_cost_usd"]),
+                    "residual_gross_eur": str(validated["residual_gross_eur"]),
+                    "funding_disposition": validated["funding_disposition"],
+                    "prior_released_usd": format(validated["prior_released_usd"].normalize(), "f"),
+                    "prior_released_by_bucket": {key: format(value.normalize(), "f") for key, value in sorted(
+                        validated["prior_released_by_bucket"].items())},
+                    "incurred_usd_at_application": str(validated["incurred_usd_at_application"]),
+                    "preexisting_event_ids": sorted(event_id for event_id, event in state["events"].items()
+                        if event.get("payload", {}).get("reservation_id") == rid),
+                    "net_funding_remaining_delta_usd": str(total if validated["funding_disposition"]
+                        == "return_to_remaining" else Decimal(0)),
+                    "batch_idempotency_key": str(document["idempotency_key"]),
+                }
+                event_id = event_ids[rid]
+                digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+                state["events"][event_id] = {"digest": digest, "payload": payload}
+                rec["partial_liability_revaluation"] = {"event_id": event_id, "payload": payload}
+                result[rid] = payload
+            self._write(state)
+            return result
+        finally:
+            _release_ledger_lock(fd)
 
     def _acquire_campaign_locks(self, proof: UnlaunchedCancellationEvidence,
                                 recovery: Mapping[str, Any], owner: Mapping[str, Any]) -> list[int]:
-        stage_id = _UNLAUNCHED_RESERVATIONS[proof.reservation_id][0]
-        entry_id = _UNLAUNCHED_RESERVATIONS[proof.reservation_id][1]
+        spec = _cancellation_spec(proof.reservation_id)
+        if spec is None:
+            raise ValueError("reservation is outside the reviewed unlaunched cancellation scope")
+        stage_id, entry_id = spec[0], spec[1]
         driver, journal = _cancellation_lock_paths(recovery, stage_id, entry_id)
         if str(driver) != proof.campaign_driver_lock_path or str(journal) != proof.campaign_lock_path:
             raise ValueError("campaign lock paths do not match original recovery journal locations")
@@ -1293,12 +2888,891 @@ class BudgetLedger:
         """Read-only eligibility report; never changes the ledger."""
         return self._cancel_proven_unlaunched(proof, preview=True)
 
-    def cancel_proven_unlaunched(self, proof: UnlaunchedCancellationEvidence) -> Mapping[str, Any]:
+    def cancel_proven_unlaunched(self, proof: UnlaunchedCancellationEvidence | CALUnusedAllocationReplacement) -> Mapping[str, Any]:
         """Apply one reviewed source-bound terminal cancellation transaction."""
+        if isinstance(proof, CALUnusedAllocationReplacement):
+            return self._cancel_cal_unused_allocation(proof)
         return self._cancel_proven_unlaunched(proof, preview=False)
 
+    def _cancel_cal_unused_allocation(self,
+            proof: CALUnusedAllocationReplacement) -> Mapping[str, Any]:
+        """Restore one fully proven-unused frozen CAL allocation for its exact next candidate."""
+        source = Source(path=proof.source_path, sha256=proof.source_sha256)
+        payload = source.json()
+        kind = payload.get("kind") if isinstance(payload, Mapping) else None
+        extension = kind == "cal-unused-zero-effects-extension-v1"
+        expected_top = {"schema_version", "kind", "prior", "closure", "replacement"}
+        if extension:
+            expected_top |= {"authority_disposition_source", "consumer_admission_source"}
+            pin = _CAL_ZERO_EFFECTS_DISPOSITION_PIN
+            ref = payload.get("authority_disposition_source")
+            pre_prior = payload.get("prior")
+            if not isinstance(pre_prior, Mapping):
+                pre_prior = {}
+            if (pin is None or not isinstance(ref, Mapping)
+                    or ref.get("path") != pin[0] or ref.get("sha256") != pin[1]):
+                raise ValueError("CAL zero-effects extension disposition is not explicitly pinned")
+            disposition_source, disposition = _cal_json_ref(ref, "root authority disposition")
+            if (disposition_source.sha256 != pin[1]
+                    or disposition.get("kind") != "cal-zero-effects-authority-disposition-v1"
+                    or disposition.get("status") != "reviewed_zero_effects_continuation"
+                    or disposition.get("paid_cal_retry_authorized") is not False
+                    or disposition.get("new_funding_authorized") is not False
+                    or disposition.get("reserve_release_authorized") is not False
+                    or disposition.get("extra_measurement_authorized") is not False
+                    or disposition.get("cap_reset_authorized") is not False
+                    or disposition.get("reviewed_closed_proof_sha256") != _cal_replacement_digest({
+                        key: payload.get(key) for key in ("prior", "closure")})
+                    or disposition.get("authority_sources") != {
+                        key: pre_prior.get(key) for key in (
+                            "authority_source", "delegated_user_source", "paid_card")}):
+                raise ValueError("CAL zero-effects extension disposition is invalid")
+        if (set(payload) != expected_top
+                or payload.get("schema_version") != 1
+                or kind not in {"cal-unused-allocation-replacement-v1",
+                    "cal-unused-zero-effects-extension-v1"}):
+            raise ValueError("CAL replacement Source schema is unsupported")
+        prior, closure, replacement = payload["prior"], payload["closure"], payload["replacement"]
+        prior_keys = {"reservation_id", "authority_source", "delegated_user_source", "paid_card",
+            "draft", "config", "runtime", "parent_manifest", "recovery", "terminal_journal",
+            "lifecycle_result"}
+        closure_keys = {"ledger_path", "scope_id", "controller_session_id", "expected_revision",
+            "expected_ledger_sha256", "reconcile_events", "absence_receipts", "controller_quiescence",
+            "campaign_driver_lock", "campaign_journal_lock", "external_calls", "creation_claims",
+            "expiry_registration_count", "incurred_usd", "released_usd", "provider_billing",
+            "restored_funding_by_bucket"}
+        if extension:
+            closure_keys |= {"creation_boundary_proof", "ancestry_reservation_ids"}
+        replacement_keys = {"replaces_reservation_id", "candidate_binding_sha256", "draft",
+            "config", "runtime", "parent_manifest", "cost_input",
+            "stage_id", "entry_id", "workflow_profile", "cap_seconds", "run_ids", "namespaces",
+            "funding_by_bucket"}
+        if (not isinstance(prior, Mapping) or set(prior) != prior_keys
+                or not isinstance(closure, Mapping) or set(closure) != closure_keys
+                or not isinstance(replacement, Mapping) or set(replacement) != replacement_keys
+                or not isinstance(prior.get("reservation_id"), str)
+                or replacement.get("replaces_reservation_id") != prior.get("reservation_id")
+                or replacement.get("entry_id") != "CAL-S1"
+                or replacement.get("workflow_profile") != "all_cloud_calibration_v1"
+                or replacement.get("cap_seconds") != 5100
+                or set(replacement.get("run_ids", {})) != {"aws", "azure", "gcp"}
+                or set(replacement.get("namespaces", {})) != {"aws", "azure", "gcp"}
+                or set(closure.get("reconcile_events", {})) != {"aws", "azure", "gcp"}
+                or set(closure.get("absence_receipts", {})) != {"aws", "azure", "gcp"}
+                or set(closure.get("provider_billing", {})) != {"aws", "azure", "gcp"}
+                or (type(closure.get("external_calls")) is not int
+                    or (closure.get("external_calls") != 0 if not extension
+                        else closure.get("external_calls") <= 0))
+                or closure.get("creation_claims") != []
+                or closure.get("expiry_registration_count") != 0
+                or _decimal(closure.get("incurred_usd")) != 0
+                or _decimal(closure.get("released_usd")) != 0
+                or not isinstance(replacement.get("candidate_binding_sha256"), str)):
+            raise ValueError("CAL replacement Source scope or terminal proof is malformed")
+        for ref in (prior["authority_source"], prior["delegated_user_source"], prior["paid_card"],
+                    prior["draft"], prior["config"], prior["runtime"], prior["parent_manifest"],
+                    prior["recovery"], prior["terminal_journal"], prior["lifecycle_result"],
+                    closure["controller_quiescence"]):
+            _cal_source_ref(ref, "artifact")
+        _hash(proof.source_sha256, "CAL replacement source sha256")
+        _hash(closure.get("expected_ledger_sha256", ""), "closed ledger sha256")
+        _hash(replacement["candidate_binding_sha256"], "candidate binding sha256")
+        reservation_id = prior["reservation_id"]
+        _validate_cal_replacement_authorities(prior)
+        boundary = None
+        source_manifest = None
+        if extension:
+            _, boundary = _cal_json_ref(closure["creation_boundary_proof"],
+                "creation boundary proof")
+            if (boundary.get("kind") != "cal-controller-only-creation-boundary-v1"
+                    or boundary.get("external_calls") != closure.get("external_calls")
+                    or boundary.get("command_inventory_complete") is not False
+                    or boundary.get("initial_owned_resource_state")
+                        != "absent_or_verified_fresh_create_scope"
+                    or boundary.get("provider_state_basis") != {
+                        "aws": "retained_request_state_sha256_none",
+                        "gcp": "retained_request_state_sha256_none",
+                        "azure": "verified_fresh_create_scope_before_review;request_bytes_unavailable"}
+                    or not isinstance(boundary.get("retained_apply_requests"), Mapping)
+                    or set(boundary["retained_apply_requests"]) != {"aws", "gcp"}
+                    or not isinstance(boundary.get("azure_fresh_create_scope"), Mapping)
+                    or boundary.get("accepted_reviews") != []
+                    or boundary.get("apply_results") != []
+                    or boundary.get("creation_claims") != []
+                    or boundary.get("expiry_registrations") != []
+                    or boundary.get("missing_azure_request_bytes") is not True
+                    or not isinstance(boundary.get("retained_provider_artifacts"), Mapping)
+                    or not isinstance(boundary.get("provider_primary_failures"), Mapping)
+                    or set(boundary["provider_primary_failures"]) != {"aws", "azure", "gcp"}
+                    or boundary.get("provider_creator_paths") != {
+                        "aws": "accepted-review-before-apply;expiry-before-provision",
+                        "azure": "accepted-review-before-apply;expiry-before-provision",
+                        "gcp": "accepted-review-before-apply;expiry-before-provision"}
+                    or not isinstance(boundary.get("source_controlflow"), Mapping)
+                    or set(boundary["source_controlflow"]) != {"original_admission",
+                        "aws", "azure", "gcp", "terraform_plan", "source_manifest"}):
+                raise ValueError("CAL zero-effects creation boundary proof is incomplete")
+            code_sources = boundary["source_controlflow"]
+            _, source_manifest = _cal_json_ref(code_sources["source_manifest"],
+                "original executed-source manifest")
+            if (source_manifest.get("kind") != "cal-zero-effects-source-manifest-v1"
+                    or not isinstance(source_manifest.get("repository_root"), str)
+                    or not re.fullmatch(r"[0-9a-f]{40,64}", str(source_manifest.get("commit", "")))
+                    or not isinstance(source_manifest.get("initialized_revisions"), list)
+                    or set(source_manifest.get("source_files", {})) != {
+                        "original_admission", "aws", "azure", "gcp", "terraform_plan"}):
+                raise ValueError("CAL zero-effects original source manifest is malformed")
+            consumer_admission, _ = _cal_source_ref(payload["consumer_admission_source"],
+                "current consumer admission source")
+            consumer_path = Path(__file__).resolve()
+            if (consumer_admission.path != str(consumer_path)
+                    or consumer_admission.sha256 != hashlib.sha256(consumer_path.read_bytes()).hexdigest()):
+                raise ValueError("CAL zero-effects consumer admission source identity changed")
+            for label, ref in source_manifest["source_files"].items():
+                source, _ = _cal_source_ref(ref, f"original {label} source controlflow")
+                if code_sources[label]["path"] != source.path or code_sources[label]["sha256"] != source.sha256:
+                    raise ValueError("CAL zero-effects source manifest differs from original executed source")
+            for provider, ref in boundary["retained_apply_requests"].items():
+                _, request_evidence = _cal_json_ref(ref, f"retained {provider} original apply request")
+                if request_evidence.get("state_sha256", "not-present") is not None:
+                    raise ValueError(f"CAL zero-effects {provider} original request does not prove absent saved state")
+            azure_scope_ref = boundary["azure_fresh_create_scope"].get("source")
+            _, azure_scope_evidence = _cal_json_ref(azure_scope_ref,
+                "Azure pre-review fresh-create scope evidence")
+            if (azure_scope_evidence.get("kind") != "azure-preapply-fresh-create-scope-v1"
+                    or azure_scope_evidence.get("provider") != "azure"
+                    or azure_scope_evidence.get("scope_status") != "validated_create_only"
+                    or azure_scope_evidence.get("validated_before_review") is not True
+                    or azure_scope_evidence.get("request_bytes_available") is not False
+                    or azure_scope_evidence.get("terraform_plan_source_sha256")
+                        != source_manifest["source_files"]["terraform_plan"]["sha256"]):
+                raise ValueError("CAL zero-effects Azure fresh-create scope proof is incomplete")
+        # A completed exact replay must not depend on today's candidate draft
+        # status or the age of the original quiescence observation. Check the
+        # immutable event and its stored receipt under the ledger lock first.
+        replay_fd = self._lock()
+        try:
+            replay_state = self._read()
+            replay_event_id = f"cancel-unused:{reservation_id}"
+            replay_event = replay_state.get("events", {}).get(replay_event_id)
+            if replay_event is not None:
+                replay_payload = replay_event.get("payload", {})
+                replay_marker = replay_payload.get("cal_unused_replacement", {})
+                replay_record = replay_state.get("reservations", {}).get(reservation_id)
+                replay_receipt = (replay_record.get("financial_cancellation")
+                    if isinstance(replay_record, Mapping) else None)
+                if (replay_marker.get("source_sha256") == proof.source_sha256
+                        and replay_marker.get("candidate_binding_sha256")
+                            == replacement["candidate_binding_sha256"]
+                        and isinstance(replay_receipt, Mapping)
+                        and replay_receipt.get("source_sha256") == proof.source_sha256
+                        and replay_receipt.get("candidate_binding_sha256")
+                            == replacement["candidate_binding_sha256"]
+                        and replay_receipt.get("event_id") == replay_event_id):
+                    return dict(replay_receipt)
+                raise ValueError("CAL unused-allocation replacement conflicts with prior cancellation")
+        finally:
+            _release_ledger_lock(replay_fd)
+        # Historical Sources remain readable after expiry. The new card is validated
+        # for current validity by the ordinary paid-plan admission path.
+        artifact_values = {}
+        for label in ("draft", "config", "runtime", "parent_manifest", "recovery", "terminal_journal",
+                      "lifecycle_result"):
+            ref, raw = _cal_source_ref(prior[label], f"original {label}")
+            artifact_values[label] = (ref, raw)
+        draft = json.loads(artifact_values["draft"][1].decode("utf-8"))
+        terminal = json.loads(artifact_values["terminal_journal"][1].decode("utf-8"))
+        recovery = json.loads(artifact_values["recovery"][1].decode("utf-8"))
+        runtime = json.loads(artifact_values["runtime"][1].decode("utf-8"))
+        owner_source, owner = _cal_json_ref(closure["controller_quiescence"], "controller quiescence")
+        if not isinstance(draft, Mapping) or not isinstance(terminal, Mapping) or not isinstance(recovery, Mapping):
+            raise ValueError("CAL replacement original source artifacts are malformed")
+        stage_id = None
+        record = None
+        # The serialized ledger must still be the exact closed baseline named by the Source.
+        lock_fds = []
+        ledger_fd = None
+        try:
+            stage_entries = []
+            for stage in draft.get("stages", []):
+                for entry in stage.get("entries", []):
+                    if entry.get("entry_id") == "CAL-S1":
+                        stage_entries.append((stage, entry))
+            if len(stage_entries) != 1 or stage_entries[0][0].get("stage") != "calibration":
+                raise ValueError("CAL replacement original draft is not the unique frozen CAL-S1 stage")
+            original_stage, original_entry = stage_entries[0]
+            stage_id = original_stage.get("stage_id")
+            terminal_entry = (terminal.get("entries", {}).get("CAL-S1")
+                if isinstance(terminal.get("entries"), Mapping) else None)
+            terminal_result = terminal_entry.get("result") if isinstance(terminal_entry, Mapping) else None
+            expected_cleanup_open = False if extension else True
+            if (not isinstance(stage_id, str) or not isinstance(terminal_entry, Mapping)
+                    or terminal_entry.get("state") != "failed"
+                    or not isinstance(terminal_result, Mapping)
+                    or terminal_result.get("cleanup_open") is not expected_cleanup_open
+                    or (not extension and (not isinstance(recovery.get("initialization_failure"), str)
+                        or not recovery["initialization_failure"].strip()))
+                    or (extension and (recovery.get("initialization_failure") is not None
+                        or any(row.get("creation_may_have_started") is not False
+                            or row.get("expiry_registered") is not False
+                            or row.get("cleanup_open") is not False
+                            for row in recovery.get("providers", []))))):
+                raise ValueError("CAL replacement terminal journal is not the original failed CAL-S1")
+            for label, path_key in (("config", "config_path"), ("runtime", "runtime_config_path")):
+                ref = artifact_values[label][0]
+                if Path(original_entry.get(path_key, "")).absolute() != Path(ref.path).absolute():
+                    raise ValueError(f"CAL replacement original {label} path differs from the frozen draft")
+            entry_hashes = {"config": original_entry.get("config_sha256"),
+                "runtime": original_entry.get("runtime_config_sha256")}
+            for label, expected in entry_hashes.items():
+                if artifact_values[label][0].sha256 != expected:
+                    raise ValueError(f"CAL replacement original {label} hash differs from the frozen draft")
+            azure_ref = original_stage.get("azure_auxiliary_cleanup_scope")
+            if not isinstance(azure_ref, Mapping):
+                raise ValueError("CAL replacement draft omits the immutable Azure cohort parent snapshot")
+            # Prepared-stage records carry an auxiliary card path alongside
+            # the actual source identity. Bind the exact path/hash pair here.
+            azure_source, azure_scope = _cal_json_ref({
+                "path": azure_ref.get("path"), "sha256": azure_ref.get("sha256")},
+                "Azure cohort scope")
+            azure_member = next((item for item in azure_scope.get("members", [])
+                if item.get("entry_id") == "CAL-S1"), None)
+            original_parent_source = artifact_values["parent_manifest"][0]
+            original_parent = json.loads(artifact_values["parent_manifest"][1].decode("utf-8"))
+            if (azure_member is None
+                    or azure_member.get("parent_manifest_path") != original_parent_source.path
+                    or azure_member.get("parent_manifest_sha256") != original_parent_source.sha256
+                    or azure_member.get("runtime_path") != artifact_values["runtime"][0].path
+                    or azure_member.get("runtime_sha256") != artifact_values["runtime"][0].sha256
+                    or azure_member.get("config_path") != artifact_values["config"][0].path
+                    or azure_member.get("config_sha256") != artifact_values["config"][0].sha256
+                    or original_parent.get("campaign_id") != recovery.get("attempt_id")
+                    or {ref.get("run_id") for ref in original_parent.get("child_runs", [])}
+                        != set(original_entry.get("run_ids", {}).values())):
+                raise ValueError("CAL replacement parent/runtime/config differs from immutable cohort member")
+            original_result = json.loads(artifact_values["lifecycle_result"][1].decode("utf-8"))
+            original_result_reservation = (original_result.get("reservation_id")
+                or original_result.get("reservation_evidence", {}).get("reservation_id", {}).get("value"))
+            original_result_campaign = original_result.get("campaign_id")
+            original_result_runs = original_result.get("run_ids")
+            if (not isinstance(original_result, Mapping)
+                    or (original_result.get("external_calls") != 0 if not extension
+                        else original_result.get("external_calls") != closure.get("external_calls"))
+                    or original_result_campaign != recovery.get("attempt_id")
+                    or original_result_reservation != reservation_id
+                    or original_result_runs != original_entry.get("run_ids")):
+                raise ValueError("CAL replacement original lifecycle result does not prove its exact call count and identity")
+            if extension:
+                failure_text = json.dumps(terminal_result, sort_keys=True).lower()
+                failures = boundary.get("provider_primary_failures", {})
+                if (not all(isinstance(value, str) and all(phrase in value.lower() for phrase in
+                        ("protect failed", "registered expiry evidence", "deadline expired",
+                         "operator inspection", "before saved-plan apply")) and value.lower() in failure_text
+                        for value in failures.values())
+                        or boundary.get("terminal_primary_failure") != terminal_result.get("primary_failure")
+                        or boundary.get("external_calls") != original_result.get("external_calls")):
+                    raise ValueError("CAL zero-effects proof lacks the genuine pre-apply terminal failure")
+            owner_scan = owner.get("proc_scan", {})
+            baseline_state = self.inspect()
+            baseline_record = baseline_state.get("reservations", {}).get(reservation_id)
+            baseline_evidence = (baseline_record.get("evidence", {})
+                if isinstance(baseline_record, Mapping) else {})
+            baseline_cap_start = (baseline_record.get("cap_start_monotonic")
+                if isinstance(baseline_record, Mapping) else None)
+            baseline_cap_utc = (baseline_evidence.get("cap_started_at", {}).get("value")
+                if isinstance(baseline_evidence, Mapping)
+                and isinstance(baseline_evidence.get("cap_started_at"), Mapping) else None)
+            owner_disappearances = owner_scan.get("disappeared_processes", [])
+            owner_disappearance_ids = [row.get("pid") for row in owner_disappearances
+                if isinstance(row, Mapping)] if isinstance(owner_disappearances, list) else []
+            owner_disappearances_valid = (isinstance(owner_disappearances, list)
+                and len(owner_disappearance_ids) == len(owner_disappearances)
+                and len(owner_disappearance_ids) == len(set(owner_disappearance_ids))
+                and all(set(row) == {"pid", "kind", "failed_observation", "proc_entry_recheck"}
+                    and isinstance(row.get("pid"), int) and row["pid"] > 0
+                    and row.get("kind") == "proc_entry_disappeared_during_scan"
+                    and row.get("failed_observation") == "FileNotFoundError"
+                    and row.get("proc_entry_recheck") == "absent"
+                    for row in owner_disappearances))
+            if (owner.get("attempt_id") != recovery.get("attempt_id")
+                    or owner.get("controller_session_id") != recovery.get("controller_session_id")
+                    or owner.get("state") != "terminal" or owner.get("active_processes") != []
+                    or owner_scan.get("proc_root") != "/proc"
+                    or owner_scan.get("complete") is not True
+                    or owner_scan.get("attempt_id") != recovery.get("attempt_id")
+                    or not isinstance(baseline_cap_start, (int, float))
+                    or not isinstance(baseline_cap_utc, str)
+                    or not owner_disappearances_valid
+                    or any(row.get("attempt_scope_match") for row in owner_scan.get("processes", []))
+                    or any(row.get("cwd") is None and not _valid_cal_pinned_host_proc_row(
+                        row, owner_scan, float(baseline_cap_start), baseline_cap_utc)
+                        for row in owner_scan.get("processes", []))):
+                raise ValueError("CAL replacement lacks fresh terminal controller quiescence")
+            candidate_sources = {}
+            for label in ("draft", "config", "runtime", "parent_manifest", "cost_input"):
+                candidate_sources[label] = _cal_source_ref(replacement[label],
+                    f"replacement {label}")
+            from .campaign_draft import load_and_verify_draft
+            replacement_draft_path = Path(candidate_sources["draft"][0].path)
+            replacement_draft = load_and_verify_draft(replacement_draft_path)
+            replacement_stages = [row for row in replacement_draft.get("stages", [])
+                if row.get("stage_id") == replacement.get("stage_id") and row.get("stage") == "calibration"]
+            if len(replacement_stages) != 1 or replacement_stages[0].get("status") not in {
+                    "DRAFT_UNAPPROVED", "DRAFT_READY", "READY_FOR_ADMISSION"}:
+                raise ValueError("CAL replacement candidate draft is missing or already activated")
+            candidate_entries = [row for row in replacement_stages[0].get("entries", [])
+                if row.get("entry_id") == "CAL-S1"]
+            if len(candidate_entries) != 1:
+                raise ValueError("CAL replacement candidate draft must contain exactly one CAL-S1")
+            candidate_entry = candidate_entries[0]
+            candidate_path_hashes = {
+                "config": ("config_path", "config_sha256"),
+                "runtime": ("runtime_config_path", "runtime_config_sha256"),
+                "cost_input": ("cost_inputs_path", None)}
+            for label, (path_key, hash_key) in candidate_path_hashes.items():
+                source_ref = candidate_sources[label][0]
+                if (Path(candidate_entry.get(path_key, "")).absolute() != Path(source_ref.path).absolute()
+                        or (hash_key is not None and candidate_entry.get(hash_key) != source_ref.sha256)):
+                    raise ValueError(f"CAL replacement candidate {label} differs from its frozen draft")
+            candidate_artifact_hash = replacement_draft.get("artifacts", {}).get(
+                str(Path(candidate_sources["cost_input"][0].path).absolute()))
+            if candidate_artifact_hash != candidate_sources["cost_input"][0].sha256:
+                raise ValueError("CAL replacement candidate cost Source differs from frozen draft")
+            # Rebuild the exact typed candidate binding from its normal
+            # generated artifacts. This keeps a caller from restoring funds
+            # against a guessed digest or a different successor card/runtime.
+            from .config import resolve_campaign
+            from .lifecycle_runtime import (build_admission_request,
+                load_initialized_campaign, load_runtime_config)
+            candidate_runtime_path = Path(candidate_sources["runtime"][0].path)
+            candidate_runtime = load_runtime_config(candidate_runtime_path,
+                allow_missing_approval_evidence=True)
+            candidate_parent, candidate_children = load_initialized_campaign(
+                Path(candidate_sources["parent_manifest"][0].path),
+                repository_root=Path(candidate_entry.get("repository_root")
+                    or replacement_stages[0].get("repository_root") or Path(__file__).resolve().parents[2]),
+                config_path=Path(candidate_sources["config"][0].path),
+                schedule_path=(Path(candidate_entry["schedule_path"])
+                    if candidate_entry.get("schedule_path") else None))
+            candidate_schedule = None
+            if candidate_entry.get("schedule_path"):
+                from .scheduling import load_schedule
+                base_campaign, _ = resolve_campaign(Path(candidate_sources["config"][0].path),
+                    Path(candidate_entry.get("repository_root")
+                        or replacement_stages[0].get("repository_root") or Path(__file__).resolve().parents[2]))
+                candidate_schedule = load_schedule(Path(candidate_entry["schedule_path"]),
+                    config_paths={base_campaign.config_id: Path(candidate_sources["config"][0].path)},
+                    repository_root=Path(candidate_entry.get("repository_root")
+                        or replacement_stages[0].get("repository_root") or Path(__file__).resolve().parents[2]))[0]
+            candidate_campaign, _ = resolve_campaign(
+                Path(candidate_sources["config"][0].path),
+                Path(candidate_entry.get("repository_root")
+                    or replacement_stages[0].get("repository_root") or Path(__file__).resolve().parents[2]),
+                schedule_entry=candidate_schedule)
+            candidate_costs = load_cost_inputs(Path(candidate_sources["cost_input"][0].path))
+            candidate_request, candidate_plan = build_admission_request(
+                campaign=candidate_campaign, parent=candidate_parent,
+                children=candidate_children, costs=candidate_costs,
+                runtime=candidate_runtime,
+                controller_session_id=replacement_stages[0].get("controller_session_id"))
+            from .financial_controls import financial_binding as _financial_binding
+            candidate_financial_binding = _financial_binding(candidate_plan, candidate_request)
+            if _cal_replacement_digest(candidate_financial_binding) != replacement["candidate_binding_sha256"]:
+                raise ValueError("CAL replacement candidate binding differs from generated typed Sources")
+            candidate_azure_ref = replacement_stages[0].get("azure_auxiliary_cleanup_scope")
+            if not isinstance(candidate_azure_ref, Mapping):
+                raise ValueError("CAL replacement candidate omits its frozen Azure parent scope")
+            _candidate_azure_source, candidate_azure = _cal_json_ref({
+                "path": candidate_azure_ref.get("path"), "sha256": candidate_azure_ref.get("sha256")},
+                "replacement Azure cohort scope")
+            candidate_member = next((item for item in candidate_azure.get("members", [])
+                if item.get("entry_id") == "CAL-S1"), None)
+            if (candidate_member is None
+                    or candidate_member.get("parent_manifest_path") != candidate_sources["parent_manifest"][0].path
+                    or candidate_member.get("parent_manifest_sha256") != candidate_sources["parent_manifest"][0].sha256
+                    or candidate_member.get("config_path") != candidate_sources["config"][0].path
+                    or candidate_member.get("runtime_path") != candidate_sources["runtime"][0].path
+                    or candidate_member.get("config_sha256") != candidate_sources["config"][0].sha256
+                    or candidate_member.get("runtime_sha256") != candidate_sources["runtime"][0].sha256
+                    or candidate_entry.get("run_ids") != replacement.get("run_ids")):
+                raise ValueError("CAL replacement candidate differs from its immutable Azure parent member")
+            if (runtime.get("ledger", {}).get("scope_id") != closure.get("scope_id")
+                    or Path(runtime.get("ledger", {}).get("path", "")).absolute()
+                        != Path(closure.get("ledger_path", "")).absolute()):
+                raise ValueError("CAL replacement ledger lineage differs from the original runtime")
+            if (recovery.get("reservation_id") != reservation_id
+                    or recovery.get("controller_session_id") != closure.get("controller_session_id")
+                    or len(recovery.get("providers", [])) != 3
+                    or {row.get("provider") for row in recovery["providers"]} != {"aws", "azure", "gcp"}
+                    or any(row.get("expiry_registered") is not False
+                        or row.get("creation_may_have_started") is not False for row in recovery["providers"])):
+                raise ValueError("CAL replacement recovery does not prove zero claims and expiry registration")
+            retained_artifacts = []
+            for row in recovery["providers"]:
+                for reference_key in ("journal_reference", "cleanup_settings_reference"):
+                    reference = row.get(reference_key)
+                    if not reference:
+                        continue
+                    reference_path = Path(reference)
+                    if reference_path.exists() or reference_path.is_symlink():
+                        if not extension:
+                            raise ValueError("CAL replacement original failure created provider/cleanup files")
+                        expected_hash = boundary["retained_provider_artifacts"].get(str(reference_path))
+                        if (reference_path.is_symlink() or not reference_path.is_file()
+                                or not isinstance(expected_hash, str)
+                                or hashlib.sha256(reference_path.read_bytes()).hexdigest() != expected_hash):
+                            raise ValueError("CAL zero-effects retained provider artifact changed or is unbound")
+                        retained_artifacts.append({"kind": f"{row['provider']}_{reference_key}",
+                            "path": str(reference_path), "sha256": expected_hash})
+                    elif (extension and not (row.get("provider") == "azure"
+                            and boundary.get("unavailable_azure_artifact_paths", {}).get(
+                                str(reference_path)) == "removed_by_normal_cleanup")):
+                        raise ValueError("CAL zero-effects provider recovery artifact is missing")
+            if (extension and set(boundary["retained_provider_artifacts"])
+                    != {item["path"] for item in retained_artifacts}):
+                raise ValueError("CAL zero-effects retained provider inventory differs from recovery")
+            lock_paths = _cancellation_lock_paths(recovery, stage_id, "CAL-S1",
+                require_pinned_scope=False)
+            locks = owner.get("locks", {})
+            supplied_locks = (closure["campaign_driver_lock"], closure["campaign_journal_lock"])
+            if not isinstance(locks, Mapping):
+                raise ValueError("CAL replacement controller quiescence lacks lock identities")
+            for key, path, supplied in zip(("driver", "journal"), lock_paths, supplied_locks):
+                observed = locks.get(key, {})
+                if (not isinstance(supplied, Mapping) or set(supplied) != {"path", "device", "inode"}
+                        or supplied.get("path") != str(path)
+                        or observed.get("path") != str(path) or observed.get("held_exclusive") is not True
+                        or observed.get("device") != supplied.get("device")
+                        or observed.get("inode") != supplied.get("inode")
+                        or path.is_symlink() or not path.is_file()):
+                    raise ValueError("CAL replacement campaign lock identity is not source-bound")
+                fd = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+                info = os.fstat(fd)
+                if info.st_dev != supplied["device"] or info.st_ino != supplied["inode"]:
+                    os.close(fd)
+                    raise ValueError("CAL replacement campaign lock changed")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_fds.append(fd)
+            live_scan = _live_proc_quiescence(stage_id, recovery.get("attempt_id", ""), reservation_id,
+                cal_cap_start_monotonic=float(baseline_cap_start),
+                cal_cap_started_at=baseline_cap_utc)
+            if not live_scan.get("complete"):
+                raise ValueError("CAL replacement live controller quiescence is incomplete")
+            ledger_path = Path(closure["ledger_path"])
+            if ledger_path.resolve() != self.path.resolve() or closure.get("scope_id") != self.scope_id:
+                # A byte-identical isolated qualification copy is allowed; runtime
+                # lineage remains bound by the source while the exact current bytes are checked below.
+                if closure.get("scope_id") != self.scope_id:
+                    raise ValueError("CAL replacement ledger scope differs")
+            ledger_fd = self._lock()
+            state = self._read()
+            current_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+            event_id = f"cancel-unused:{reservation_id}"
+            record = state.get("reservations", {}).get(reservation_id)
+            prior_event = state["events"].get(event_id)
+            if prior_event is not None:
+                payload0 = prior_event.get("payload", {})
+                if (payload0.get("cal_unused_replacement", {}).get("source_sha256") == proof.source_sha256
+                        and payload0.get("cal_unused_replacement", {}).get("candidate_binding_sha256")
+                            == replacement["candidate_binding_sha256"]):
+                    if not isinstance(record, Mapping):
+                        raise ValueError("CAL replacement replay reservation is missing")
+                    return record.get("financial_cancellation", {})
+                raise ValueError("CAL unused-allocation replacement conflicts with prior cancellation")
+            if (state.get("revision") != closure.get("expected_revision")
+                    or current_sha != closure.get("expected_ledger_sha256")):
+                raise ValueError("CAL replacement closed ledger is stale")
+            if (state.get("cleanup_open") or state.get("cleanup_blocked") or state.get("budget_blocked")):
+                raise ValueError("CAL replacement requires a fully closed ledger")
+            rows = state.get("reservations", {})
+            record = rows.get(reservation_id)
+            if not isinstance(record, dict):
+                raise ValueError("CAL replacement original reservation is absent")
+            if extension:
+                original_financial_binding = record.get("financial", {}).get("binding", {}).get("runtime", {})
+                source_tree = draft.get("repository_sources")
+                original_source_files = (source_tree.get(source_manifest["repository_root"])
+                    if isinstance(source_tree, Mapping) else None)
+                if (source_manifest.get("commit") != original_financial_binding.get("implementation_revision")
+                        or source_manifest.get("initialized_revisions")
+                            != original_financial_binding.get("initialized_revisions")
+                        or source_manifest.get("repository_sources_sha256")
+                            != _cal_replacement_digest(source_tree)
+                        or not isinstance(original_source_files, Mapping)):
+                    raise ValueError("CAL zero-effects manifest differs from original runtime and draft provenance")
+                for label, ref in source_manifest["source_files"].items():
+                    source, _ = _cal_source_ref(ref, f"original {label} source controlflow")
+                    try:
+                        relative = str(Path(source.path).relative_to(source_manifest["repository_root"]))
+                    except ValueError as exc:
+                        raise ValueError("CAL zero-effects source lies outside the original repository") from exc
+                    if original_source_files.get(relative) != source.sha256:
+                        raise ValueError("CAL zero-effects source hash differs from original frozen draft")
+            original_cost_path = Path(record.get("request", {}).get("source_path", ""))
+            original_cost_sha = record.get("request", {}).get("source_sha256")
+            candidate_cost_source = candidate_sources["cost_input"][0]
+            if (not original_cost_path.is_absolute() or original_cost_path.is_symlink()
+                    or not original_cost_path.is_file()
+                    or hashlib.sha256(original_cost_path.read_bytes()).hexdigest() != original_cost_sha):
+                raise ValueError("CAL replacement original cost Source bytes are unavailable or changed")
+            original_costs = load_cost_inputs(original_cost_path)
+            candidate_costs = load_cost_inputs(Path(candidate_cost_source.path))
+            original_payload = copy.deepcopy(dict(original_costs.payload))
+            candidate_payload = copy.deepcopy(dict(candidate_costs.payload))
+            original_proposal = original_payload.get("calibration_financial_proposal")
+            candidate_proposal = candidate_payload.get("calibration_financial_proposal")
+            if (not isinstance(original_proposal, dict) or not isinstance(candidate_proposal, dict)
+                    or original_proposal.get("stage_id") != stage_id
+                    or candidate_proposal.get("stage_id") != replacement.get("stage_id")):
+                raise ValueError("CAL replacement cost proposals do not bind their original and candidate stages")
+            candidate_proposal["stage_id"] = original_proposal["stage_id"]
+            if (original_costs.cost_input_id != candidate_costs.cost_input_id
+                    or original_payload != candidate_payload):
+                raise ValueError("CAL replacement changed normalized cost authority")
+            cal_rows = [rid for rid, row in rows.items()
+                if row.get("financial", {}).get("cal_approval") is not None]
+            if not extension:
+                if cal_rows != [reservation_id]:
+                    raise ValueError("CAL replacement requires the sole historical CAL reservation")
+            else:
+                ancestry = closure.get("ancestry_reservation_ids")
+                if (not isinstance(ancestry, list) or not ancestry
+                        or len(set(ancestry)) != len(ancestry)
+                        or reservation_id in ancestry
+                        or set(cal_rows) != set(ancestry) | {reservation_id}):
+                    raise ValueError("CAL zero-effects ancestry does not enumerate every CAL reservation")
+                for index, ancestor_id in enumerate(ancestry):
+                    ancestor = rows.get(ancestor_id)
+                    successor_id = ancestry[index + 1] if index + 1 < len(ancestry) else reservation_id
+                    ancestor_event = state.get("events", {}).get(f"cancel-unused:{ancestor_id}", {})
+                    ancestor_marker = ancestor_event.get("payload", {}).get("cal_unused_replacement", {})
+                    try:
+                        ancestor_source = Source(path=ancestor_marker["source_path"],
+                            sha256=ancestor_marker["source_sha256"])
+                        ancestor_payload = ancestor_source.json()
+                    except Exception as exc:
+                        raise ValueError("CAL zero-effects ancestry source is unavailable") from exc
+                    if (not isinstance(ancestor, Mapping)
+                            or ancestor.get("financial_terminal_state") != "cancelled_unused"
+                            or ancestor_marker.get("consumed_by") != successor_id
+                            or ancestor_payload.get("replacement", {}).get("replaces_reservation_id") != ancestor_id
+                            or ancestor_marker.get("candidate_binding_sha256")
+                                != ancestor_payload.get("replacement", {}).get("candidate_binding_sha256")
+                            or ancestor_marker.get("restored_funding_by_bucket")
+                                != ancestor_payload.get("replacement", {}).get("funding_by_bucket")
+                            or successor_id not in rows):
+                        raise ValueError("CAL zero-effects ancestry has an orphan, branch, or changed consumed marker")
+            financial = record.get("financial", {})
+            auth = Source.model_validate(prior["paid_card"])
+            original_approval = Source.model_validate(prior["authority_source"])
+            old_card = FinancialAuthorization.model_validate(auth.json())
+            card_cal_approval = old_card.cal_approval
+            history_authorities = [row.get("cal_current_history_funding", {}).get("source")
+                for row in state.get("source_history", [])
+                if isinstance(row, Mapping) and isinstance(row.get("cal_current_history_funding"), Mapping)]
+            if (financial.get("authority") != auth.model_dump()
+                    or card_cal_approval is None
+                    or financial.get("cal_approval") != card_cal_approval.model_dump()
+                    or original_approval.model_dump() not in history_authorities
+                    or record.get("reservation_id") != reservation_id
+                    or record.get("session") != closure.get("controller_session_id")
+                    or record.get("request", {}).get("campaign_id") != recovery.get("attempt_id")
+                    or financial.get("binding", {}).get("campaign_id") != recovery.get("attempt_id")
+                    or financial.get("scope_id") != closure.get("scope_id")
+                    or record.get("request", {}).get("mode") != "calibration"
+                    or record.get("request", {}).get("selected_providers") != ["aws", "azure", "gcp"]
+                    or set(record.get("plan", {}).get("providers", ())) != {"aws", "azure", "gcp"}
+                    or record.get("child_identities") != original_entry.get("run_ids")
+                    or record.get("plan", {}).get("namespaces") != financial.get("binding", {}).get("namespaces")
+                    or financial.get("binding", {}).get("config_sha256") != artifact_values["config"][0].sha256
+                    or record.get("request", {}).get("source_sha256") != financial.get("binding", {}).get("cost_sha256")
+                    or record.get("request", {}).get("source_path") != record.get("evidence", {}).get("source_path")
+                    or record.get("financial_terminal_state") or record.get("financial_cancellation")
+                    or record.get("cleanup_open") is not False or record.get("lifecycle_terminal") is not True
+                    or record.get("provider_cleanup") != {name: True for name in ("aws", "azure", "gcp")}
+                    or record.get("creation_claims") not in (None, []) or record.get("expiry_fingerprint")
+                    or record.get("expiry_registered") or reservation_id in state.get("cleanup_open", ())
+                    or reservation_id in (state.get("cleanup_blocked") or ())
+                    or reservation_id in (state.get("budget_blocked") or ())
+                    or _decimal(record.get("incurred_usd", "0")) != 0
+                    or _decimal(record.get("released_usd", "0")) != 0):
+                raise ValueError("CAL replacement original reservation is not terminal and unused")
+            expected_billing = {name: {"actual_usd": None, "estimate_usd": None,
+                "final": False, "event_id": None} for name in ("aws", "azure", "gcp")}
+            if (record.get("provider_billing") != expected_billing
+                    or closure.get("provider_billing") != expected_billing):
+                raise ValueError("CAL replacement cannot infer or fabricate provider billing")
+            transfers = record.get("result_transfer", {})
+            if any(item.get("debited_bytes", 0) or item.get("attempts") for item in transfers.values()):
+                raise ValueError("CAL replacement has result-transfer activity")
+            funding = record.get("funding_moves", {})
+            if (not funding or closure.get("restored_funding_by_bucket") != funding
+                    or replacement.get("funding_by_bucket") != funding):
+                raise ValueError("CAL replacement funding differs from the exact unused allocation")
+            if extension:
+                for ancestor_id in closure["ancestry_reservation_ids"]:
+                    ancestor_event = state["events"].get(f"cancel-unused:{ancestor_id}", {})
+                    ancestor_marker = ancestor_event.get("payload", {}).get("cal_unused_replacement", {})
+                    if (ancestor_marker.get("restored_funding_by_bucket") != funding
+                            or rows[ancestor_id].get("funding_moves") != funding):
+                        raise ValueError("CAL zero-effects ancestry changed the original bucket allocation")
+            for provider in ("aws", "azure", "gcp"):
+                receipt_source, receipt = _cal_json_ref(closure["absence_receipts"][provider],
+                    f"{provider} absence receipt")
+                event_id0 = closure["reconcile_events"][provider]
+                event = state["events"].get(event_id0, {}).get("payload", {})
+                receipt_absent_ids = receipt.get("absent_resource_ids")
+                if extension:
+                    try:
+                        from .orchestration import SavedLifecycleRecovery
+                        from .lifecycle_cleanup import (load_cleanup_settings, _validate_request,
+                            _result_is_absent, _gcp_precreation_selector, _expected_journal,
+                            _known_resource_ids, _nested_resource_ids, _journal_ids)
+                        recovery_model = SavedLifecycleRecovery.validate_unique(recovery)
+                        provider_record = next(item for item in recovery_model.providers
+                            if item.provider == provider)
+                        saved = load_cleanup_settings(Path(provider_record.cleanup_settings_reference or ""))
+                        receipt_raw = receipt_source.read()
+                        receipt_digest = hashlib.sha256(receipt_raw).hexdigest()
+                        expected_receipt_path = Path(provider_record.cleanup_settings_reference).with_name(
+                            f"{reservation_id}-{provider}-cleanup-{receipt_digest[:16]}.json")
+                        if (receipt.get("schema_version") != 1
+                                or receipt.get("provider") != provider
+                                or receipt.get("reservation_id") != reservation_id
+                                or receipt.get("deployment_id") != provider_record.deployment_id
+                                or saved.provider != Provider(provider)
+                                or saved.deployment.deployment_id != provider_record.deployment_id
+                                or saved.deployment.run_id != original_entry.get("run_ids", {}).get(provider)
+                                or saved.reservation.reservation_id.value != reservation_id
+                                or saved.reservation.model_dump(mode="json") != ReservationEvidence.model_validate(
+                                    record["evidence"]).model_dump(mode="json")
+                                or Path(receipt_source.path).resolve() != expected_receipt_path.resolve()
+                                or stat.S_IMODE(Path(receipt_source.path).stat().st_mode) & 0o077
+                                or event_id0 != f"cleanup-{reservation_id}-{provider}-{receipt_digest[:16]}"
+                                or receipt.get("absence_proved") is not True
+                                or not isinstance(receipt_absent_ids, list) or not receipt_absent_ids
+                                or receipt_absent_ids != sorted(set(receipt_absent_ids))):
+                            raise ValueError("F09 receipt differs from original saved cleanup identity")
+                        _validate_request(saved)
+                        journal_path = Path(provider_record.journal_reference)
+                        if provider != "azure":
+                            expected_journal = _expected_journal(saved)
+                            if (journal_path.is_symlink() or not journal_path.is_file()
+                                    or journal_path.resolve() != expected_journal.resolve()):
+                                raise ValueError("F09 journal differs from saved provider deployment")
+                            journal_state = json.loads(journal_path.read_text(encoding="utf-8"))
+                        if provider == "aws":
+                            from .providers.aws import AwsCleanupResult
+                            result = AwsCleanupResult.model_validate(receipt["cleanup_result"])
+                            expected_ids = (_known_resource_ids(journal_path)
+                                + _nested_resource_ids(journal_state.get("safety", {}))
+                                + _nested_resource_ids(journal_state.get("cleanup_safety_targets", {})))
+                            if set(expected_ids) != set(receipt_absent_ids):
+                                raise ValueError("AWS F09 absence IDs differ from original cleanup journal")
+                            selector = None
+                        elif provider == "gcp":
+                            from .providers.gcp import GcpCleanupResult
+                            result = GcpCleanupResult.model_validate(receipt["cleanup_result"])
+                            expected_ids = (_journal_ids(journal_path, "observed_resources")
+                                + _journal_ids(journal_path, "observed_disks")
+                                + _nested_resource_ids(journal_state.get("templates", {}))
+                                + _nested_resource_ids(journal_state.get("observed_resources", {}))
+                                + _nested_resource_ids(journal_state.get("observed_disks", [])))
+                            selector = _gcp_precreation_selector(provider_record, saved,
+                                recovery_model, result, journal_state)
+                            if selector:
+                                expected_ids = [selector]
+                            if (not selector or set(expected_ids) != set(receipt_absent_ids)
+                                    or receipt.get("absence_identity_kind") != "source_bound_selector"):
+                                raise ValueError("GCP F09 receipt does not bind its exact precreation selector")
+                        else:
+                            from .azure_provider import AzureCleanupResult
+                            result = AzureCleanupResult.model_validate(receipt["cleanup_result"])
+                            selector = None
+                            if (result.identity.run_id != saved.deployment.run_id
+                                    or result.identity.deployment_id != saved.deployment.deployment_id
+                                    or result.identity.provider != provider
+                                    or not set(saved.expiry_request.target_selector.split(";"))
+                                        <= set(receipt_absent_ids)):
+                                raise ValueError("Azure F09 result differs from saved cleanup identity")
+                        if (provider != "gcp" and receipt.get("absence_identity_kind") != "provider_resource_ids"
+                                or not _result_is_absent(Provider(provider), result, receipt_absent_ids,
+                                    gcp_precreation_selector=(selector if provider == "gcp" else None))):
+                            raise ValueError("typed F09 cleanup result does not prove provider absence")
+                    except Exception as exc:
+                        raise ValueError(f"CAL zero-effects lacks positive {provider} F09 absence reconciliation") from exc
+                else:
+                    absence_proof = receipt.get("absence_proof", {})
+                    if (receipt.get("kind") != "precreation_source_bound_absence"
+                            or receipt.get("provider") != provider or receipt.get("reservation_id") != reservation_id
+                            or receipt.get("absence_proved") is not True
+                            or not isinstance(absence_proof, Mapping)
+                            or absence_proof.get("provider") != provider
+                            or absence_proof.get("verified") is not True
+                            or not isinstance(receipt_absent_ids, list) or not receipt_absent_ids):
+                        raise ValueError(f"CAL replacement lacks positive {provider} absence reconciliation")
+                if (event.get("reservation_id") != reservation_id
+                        or event.get("provider") != provider
+                        or event.get("cleanup_verified_absent") is not True
+                        or event.get("billable_resources_present") is not False
+                        or event.get("absent_resource_ids") != receipt_absent_ids
+                        or event.get("source_sha256") != receipt_source.sha256
+                        or event.get("source_path") != receipt_source.path):
+                    raise ValueError(f"CAL replacement lacks positive {provider} absence reconciliation")
+            replacement_binding = replacement["candidate_binding_sha256"]
+            if replacement_binding != _hash(replacement_binding, "candidate binding sha256"):
+                raise ValueError("CAL replacement candidate binding digest is malformed")
+            total = sum((_decimal(value) for value in funding.values()), Decimal("0"))
+            rounded_hold = _decimal(record.get("reserved_cost_usd", "0"))
+            if total <= 0 or total > rounded_hold:
+                raise ValueError("CAL replacement allocation exceeds the original rounded reservation")
+            restored = {bucket: str(_decimal(value)) for bucket, value in funding.items()}
+            original_record = json.loads(json.dumps(record, sort_keys=True))
+            original_record_sha = hashlib.sha256(json.dumps(original_record, sort_keys=True,
+                separators=(",", ":")).encode()).hexdigest()
+            verified_artifacts = []
+            for name, reference in (("human_cal_authority", prior["authority_source"]),
+                    ("delegated_user_authority", prior["delegated_user_source"]),
+                    ("paid_card", prior["paid_card"]), ("draft", prior["draft"]),
+                    ("config", prior["config"]), ("runtime", prior["runtime"]),
+                    ("parent_manifest", prior["parent_manifest"]), ("recovery", prior["recovery"]),
+                    ("terminal_journal", prior["terminal_journal"]),
+                    ("lifecycle_result", prior["lifecycle_result"])):
+                verified_artifacts.append({"kind": name, "path": reference["path"],
+                    "sha256": reference["sha256"]})
+            for provider, reference in closure["absence_receipts"].items():
+                verified_artifacts.append({"kind": f"{provider}_absence_receipt",
+                    "path": reference["path"], "sha256": reference["sha256"]})
+            verified_artifacts.append({"kind": "controller_quiescence",
+                "path": closure["controller_quiescence"]["path"],
+                "sha256": closure["controller_quiescence"]["sha256"]})
+            if extension:
+                verified_artifacts.extend(retained_artifacts)
+                for name, reference in (("creation_boundary_proof", closure["creation_boundary_proof"]),
+                        ("authority_disposition_source", payload["authority_disposition_source"]),
+                        ("consumer_admission_source", payload["consumer_admission_source"])):
+                    verified_artifacts.append({"kind": name, "path": reference["path"],
+                        "sha256": reference["sha256"]})
+            cancellation_proof = {"proof_type": ("cal_unused_zero_effects_extension_v1"
+                    if extension else "cal_unused_allocation_replacement_v1"),
+                "source_path": proof.source_path, "source_sha256": proof.source_sha256,
+                "verified_evidence": {"artifacts": verified_artifacts,
+                    "live_proc_quiescence": live_scan,
+                    "reconcile_events": dict(closure["reconcile_events"]),
+                    "external_calls": closure["external_calls"],
+                    "ancestry_reservation_ids": closure.get("ancestry_reservation_ids", [])}}
+            cancellation_proof_sha = hashlib.sha256(json.dumps(cancellation_proof,
+                sort_keys=True).encode()).hexdigest()
+            restored_total = sum((_decimal(value) for value in restored.values()), Decimal("0"))
+            for bucket, value in restored.items():
+                state["funding_remaining"][bucket] = str(_decimal(state["funding_remaining"].get(bucket, "0"))
+                    + _decimal(value))
+                released_by_bucket = record.setdefault("released_by_bucket", {})
+                released_by_bucket[bucket] = str(_decimal(released_by_bucket.get(bucket, "0"))
+                    + _decimal(value))
+            cancellation = {"status": "cancelled_unused", "event_id": event_id,
+                "source_path": proof.source_path, "source_sha256": proof.source_sha256,
+                "reservation_id": reservation_id, "restored_funding_by_bucket": restored,
+                "restored_funding_usd": str(restored_total),
+                "proof": cancellation_proof, "proof_sha256": cancellation_proof_sha,
+                "reservation_snapshot": original_record,
+                "reservation_snapshot_sha256": original_record_sha,
+                "candidate_binding_sha256": replacement_binding,
+                "reconciled_absence_events": dict(closure["reconcile_events"]),
+                "provider_billing": expected_billing}
+            record["released_usd"] = str(rounded_hold)
+            record["financial_terminal_state"] = "cancelled_unused"
+            record["financial_cancellation"] = cancellation
+            event_payload = {"event_type": "cancelled_unused", "reservation_id": reservation_id,
+                "proof_sha256": cancellation_proof_sha,
+                "reservation_snapshot_sha256": original_record_sha,
+                "restored_funding_by_bucket": restored,
+                "cal_unused_replacement": {"source_path": proof.source_path,
+                    "source_sha256": proof.source_sha256,
+                    "candidate_binding_sha256": replacement_binding,
+                    "restored_funding_by_bucket": restored, "consumed_by": None}}
+            event_digest = hashlib.sha256(json.dumps(event_payload, sort_keys=True).encode()).hexdigest()
+            state["events"][event_id] = {"digest": event_digest, "payload": event_payload}
+            self._write(state)
+            return cancellation
+        finally:
+            if ledger_fd is not None:
+                _release_ledger_lock(ledger_fd)
+            for fd in reversed(lock_fds):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+    def preview_proven_unlaunched_pair(self,
+                                       proof: O29PairCancellationEvidence) -> Mapping[str, Any]:
+        """Read-only exact-pair preview; O29 authority and source pins are mandatory."""
+        context = _load_o29_pair_context(proof)
+        current = self.inspect()
+        completed = _validate_o29_pair_ledger_state(context["original"], current)
+        current_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        results = []
+        for member in proof.members:
+            member_proof = member.__class__(**{**member.__dict__,
+                "expected_ledger_sha256": current_sha})
+            if member.reservation_id in completed:
+                # The existing per-member terminal event is checked by the
+                # established stable-identity/idempotence path.
+                results.append(self._cancel_proven_unlaunched(member_proof, preview=True,
+                    _o29_pair_context=context, _o29_pair_token=_O29_PAIR_INTERNAL_CONTEXT_TOKEN))
+            else:
+                results.append(self._cancel_proven_unlaunched(member_proof, preview=True,
+                    _o29_pair_context=context, _o29_pair_token=_O29_PAIR_INTERNAL_CONTEXT_TOKEN))
+        return {"status": "pair_partial_recovery_preview" if completed else "pair_eligible_proven_unused",
+            "reservation_ids": list(_O29_RESERVATION_IDS), "members": results,
+            "completed_member_ids": list(completed), "ledger_sha256": current_sha,
+            "new_reservations_blocked_until_both_terminal": bool(completed)}
+
+    def cancel_proven_unlaunched_pair(self,
+                                     proof: O29PairCancellationEvidence) -> Mapping[str, Any]:
+        """Cancel the exact O29 pair through two durable, idempotent member transactions.
+
+        The admission gate blocks all new reservations after the first durable
+        member event and until both member events are terminal and consistent.
+        Repeating this exact pair request resumes a partial second member safely.
+        """
+        context = _load_o29_pair_context(proof)
+        state = self.inspect()
+        completed = list(_validate_o29_pair_ledger_state(context["original"], state))
+        member_results: dict[str, Mapping[str, Any]] = {}
+        try:
+            for member in proof.members:
+                current = self.inspect()
+                _validate_o29_pair_ledger_state(context["original"], current)
+                current_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+                member_proof = member.__class__(**{**member.__dict__,
+                    "expected_ledger_sha256": current_sha})
+                member_results[member.reservation_id] = self._cancel_proven_unlaunched(
+                    member_proof, preview=False, _o29_pair_context=context,
+                    _o29_pair_token=_O29_PAIR_INTERNAL_CONTEXT_TOKEN)
+        except Exception as exc:
+            current = self.inspect()
+            completed = list(_validate_o29_pair_ledger_state(context["original"], current))
+            if completed and len(completed) < len(_O29_RESERVATION_IDS):
+                return {"status": "pair_cancellation_incomplete",
+                    "completed_member_ids": completed,
+                    "pending_member_ids": [rid for rid in _O29_RESERVATION_IDS if rid not in completed],
+                    "reason": str(exc), "new_reservations_blocked_until_both_terminal": True,
+                    "recovery": "rerun the same exact pair proof after resolving the reported evidence gate"}
+            if len(completed) == len(_O29_RESERVATION_IDS):
+                return {"status": "pair_cancelled_unused", "reservation_ids": list(_O29_RESERVATION_IDS),
+                    "idempotent_after_commit": True,
+                    "new_reservations_blocked_until_both_terminal": False}
+            raise
+        final_state = self.inspect()
+        final_completed = _validate_o29_pair_ledger_state(context["original"], final_state)
+        if set(final_completed) != set(_O29_RESERVATION_IDS):
+            raise ValueError("O29 pair transaction did not reach both terminal accounting events")
+        return {"status": "pair_cancelled_unused", "reservation_ids": list(_O29_RESERVATION_IDS),
+            "members": member_results, "new_reservations_blocked_until_both_terminal": False}
+
     def _cancel_proven_unlaunched(self, proof: UnlaunchedCancellationEvidence, *, preview: bool,
-                                  _prevalidated_evidence: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+                                  _prevalidated_evidence: Mapping[str, Any] | None = None,
+                                  _o29_pair_context: Mapping[str, Any] | None = None,
+                                  _o29_pair_token: object | None = None) -> Mapping[str, Any]:
         """Restore one exact reviewed allocation after verifying terminal no-launch evidence.
 
         This is a separate terminal accounting event. It neither writes billing
@@ -1306,6 +3780,27 @@ class BudgetLedger:
         """
         if not isinstance(proof, UnlaunchedCancellationEvidence):
             raise ValueError("typed unlaunched cancellation evidence is required")
+        if proof.reservation_id in _O29_RESERVATION_IDS:
+            if (_o29_pair_token is not _O29_PAIR_INTERNAL_CONTEXT_TOKEN
+                    or _prevalidated_evidence is not None or not isinstance(_o29_pair_context, Mapping)
+                    or not isinstance(_o29_pair_context.get("proof"), O29PairCancellationEvidence)):
+                _require_o29_accounting_pin(proof.reservation_id)
+                raise ValueError("O29 member cancellation requires the validated pair entrypoint")
+            _o29_pair_context = _load_o29_pair_context(_o29_pair_context["proof"])
+            pair_member = next((item for item in _o29_pair_context["proof"].members
+                if item.reservation_id == proof.reservation_id), None)
+            if pair_member is None:
+                raise ValueError("O29 member proof is outside the validated pair request")
+            expected_member = dict(pair_member.__dict__)
+            supplied_member = dict(proof.__dict__)
+            expected_member.pop("expected_ledger_sha256", None)
+            supplied_member.pop("expected_ledger_sha256", None)
+            if expected_member != supplied_member:
+                raise ValueError("O29 member proof differs from the validated pair proof")
+        else:
+            if _o29_pair_context is not None or _o29_pair_token is not None:
+                raise ValueError("pair cancellation context is only valid for the exact O29 pair")
+            _require_o29_accounting_pin(proof.reservation_id)
         proof_base = {"reservation_id": proof.reservation_id,
             "expected_ledger_sha256": _hash(proof.expected_ledger_sha256, "expected ledger sha256"),
             "source_commit": proof.source_commit, "source_tree": proof.source_tree,
@@ -1328,8 +3823,16 @@ class BudgetLedger:
             rec = state["reservations"].get(proof.reservation_id)
             if rec is None:
                 raise ValueError("reservation identity mismatch")
-            verified = (_verify_unlaunched_cancellation_proof(proof, rec)
-                if _prevalidated_evidence is None else dict(_prevalidated_evidence))
+            if proof.reservation_id in _O29_RESERVATION_IDS:
+                _validate_o29_pair_ledger_state(_o29_pair_context["original"], state)
+            if _prevalidated_evidence is not None:
+                verified = dict(_prevalidated_evidence)
+            elif proof.reservation_id in _O29_RESERVATION_IDS:
+                verified = _verify_o29_member_proof(proof, rec,
+                    source=_o29_pair_context["source"],
+                    current_ledger_sha256=hashlib.sha256(self.path.read_bytes()).hexdigest())
+            else:
+                verified = _verify_unlaunched_cancellation_proof(proof, rec)
             # Controller inventory files and their fresh live scans can differ
             # between an idempotent retry. Bind stable terminal/recovery/source/
             # authority facts and the exact lock owner identity separately.
@@ -1347,9 +3850,11 @@ class BudgetLedger:
                 if prior_event.get("payload", {}).get("stable_identity_sha256") != stable_digest:
                     raise ValueError("cancellation evidence conflicts with the existing terminal event")
                 return rec["financial_cancellation"]
+            cancellation_spec = _cancellation_spec(proof.reservation_id)
+            if cancellation_spec is None:
+                raise ValueError("reservation is outside the reviewed unlaunched cancellation scope")
             verified["live_proc_quiescence"] = _live_proc_quiescence(
-                _UNLAUNCHED_RESERVATIONS[proof.reservation_id][0],
-                _UNLAUNCHED_RESERVATIONS[proof.reservation_id][2], proof.reservation_id)
+                cancellation_spec[0], cancellation_spec[2], proof.reservation_id)
             proof_payload = {**proof_base, "verified_evidence": verified}
             proof_digest = hashlib.sha256(json.dumps(proof_payload, sort_keys=True).encode()).hexdigest()
             actual_ledger_sha256 = hashlib.sha256(self.path.read_bytes()).hexdigest()
@@ -1421,24 +3926,369 @@ class BudgetLedger:
             return cancellation
         finally:
             if fd is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+                _release_ledger_lock(fd)
             for campaign_fd in reversed(campaign_fds):
                 fcntl.flock(campaign_fd, fcntl.LOCK_UN); os.close(campaign_fd)
 
-    def reconcile_cost_source(self, inputs: CostInputs, review_evidence: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Switch dated cost inputs only with a durable, source-linked human review record."""
+    def retire_o26_s1_and_withdraw(self, *, expected_ledger_sha256: str,
+            closeout_path: str, closeout_sha256: str,
+            receipt_paths: Mapping[str, str]) -> Mapping[str, Any]:
+        """Atomically retire the source-proven-unused O26 S1 hold and withdraw its exact allocation.
+
+        The operation is deliberately one-row and source-pinned. It appends one
+        history event, records the gross retirement, and debits exactly the
+        same funding buckets in the same locked ledger write, so the released
+        allocation never becomes spendable headroom.
+        """
+        expected_ledger_sha256 = _hash(expected_ledger_sha256, "expected ledger sha256")
+        closeout_sha256 = _hash(closeout_sha256, "closeout sha256")
+        if closeout_sha256 != _O26_S1_CLOSEOUT_SHA256 or set(receipt_paths) != set(_O26_S1_RECEIPTS):
+            raise ValueError("O26 S1 source set is outside the pinned reconciliation")
+        closeout = _cancellation_json(closeout_path, closeout_sha256, "O26 closeout")
+        if (closeout.get("kind") != "failed-acceptance-attempt-physical-cleanup-and-liability-closeout"
+                or closeout.get("real_vms_deployed") != 0
+                or closeout.get("budget_holds_released_or_reset") is not False
+                or closeout.get("stage_id") != "acceptance-20261128T130953Z-5b9f1be2"
+                or _O26_S1_RESERVATION not in {row.get("reservation_id") for row in closeout.get("reservation_rows", [])}):
+            raise ValueError("O26 closeout does not prove the pinned no-VM terminal state")
+        receipts: dict[str, Mapping[str, Any]] = {}
+        for provider, digest in _O26_S1_RECEIPTS.items():
+            receipt = _cancellation_json(receipt_paths[provider], digest, f"O26 S1 {provider} receipt")
+            if (receipt.get("provider") != provider
+                    or receipt.get("reservation_id") != _O26_S1_RESERVATION
+                    or receipt.get("absence_proved") is not True
+                    or receipt.get("cleanup_result", {}).get("cleanup_state") != "succeeded"):
+                raise ValueError(f"O26 S1 {provider} receipt does not prove cleanup absence")
+            receipts[provider] = receipt
+
+        event_id = f"cancel-unused:{_O26_S1_RESERVATION}"
+        idempotency_key = "o26-s1-retire-withdraw-v1"
+        fd = self._lock()
+        try:
+            raw_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+            state = self._read()
+            if state.get("scope_id") != self.scope_id or state.get("scope_id") != "thesis-primary":
+                raise ValueError("ledger scope changed")
+            prior = state["events"].get(event_id)
+            if prior is not None:
+                p = prior.get("payload", {})
+                rec = state["reservations"].get(_O26_S1_RESERVATION, {})
+                cancellation = rec.get("financial_cancellation", {})
+                if raw_sha != expected_ledger_sha256:
+                    raise ValueError("ledger snapshot changed; refresh against the current ledger")
+                if (p.get("reservation_id") != _O26_S1_RESERVATION
+                        or p.get("source_sha256s") != _O26_S1_RECEIPTS
+                        or p.get("event_type") != "cancelled_unused"
+                        or p.get("idempotency_key") != idempotency_key
+                        or p.get("withdrawn_by_bucket") != cancellation.get("restored_funding_by_bucket")
+                        or cancellation.get("event_id") != event_id
+                        or cancellation.get("status") != "cancelled_unused"
+                        or prior.get("digest") != hashlib.sha256(
+                            json.dumps(p, sort_keys=True).encode()).hexdigest()):
+                    raise ValueError("idempotency key conflicts with existing history")
+                return p
+            if raw_sha != expected_ledger_sha256:
+                raise ValueError("ledger snapshot changed; refresh against the current ledger")
+            rec = state["reservations"].get(_O26_S1_RESERVATION)
+            if rec is None or rec.get("financial_terminal_state") or rec.get("financial_cancellation"):
+                raise ValueError("O26 S1 is absent or already financially terminal")
+            providers = {"aws", "azure", "gcp"}
+            if (set(rec.get("plan", {}).get("providers", ())) != providers
+                    or rec.get("request", {}).get("campaign_id") != "20261128T130953Z-exp-903-671c59e9"
+                    or rec.get("lifecycle_terminal") is not True or rec.get("cleanup_open") is not False
+                    or rec.get("provider_cleanup") != {p: True for p in providers}
+                    or rec.get("creation_claims")
+                    or any(isinstance(claim, Mapping) and claim.get("reservation_id") == _O26_S1_RESERVATION
+                           for claim in state.get("claims", {}).values())
+                    or rec.get("expiry_fingerprint") or rec.get("expiry_registered")):
+                raise ValueError("O26 S1 has creation, lifecycle, or cleanup liabilities")
+            for provider, receipt in receipts.items():
+                eid = f"cleanup-{_O26_S1_RESERVATION}-{provider}-{_O26_S1_RECEIPTS[provider][:16]}"
+                event = state["events"].get(eid, {}).get("payload", {})
+                if (event.get("reservation_id") != _O26_S1_RESERVATION
+                        or event.get("provider") != provider
+                        or event.get("source_sha256") != _O26_S1_RECEIPTS[provider]
+                        or event.get("absence_evidence_id") is None
+                        or event.get("cleanup_verified_absent") is not True
+                        or event.get("billable_resources_present") is not False
+                        or receipt.get("absence_proved") is not True):
+                    raise ValueError(f"current ledger lacks the original {provider} absence event")
+            billing = rec.get("provider_billing", {})
+            if (set(billing) != providers or any(row.get("final")
+                    or _decimal(row.get("actual_usd") or "0") > 0
+                    or _decimal(row.get("estimate_usd") or "0") > 0 for row in billing.values())
+                    or _decimal(rec.get("incurred_usd", "0")) != 0
+                    or _decimal(rec.get("released_usd", "0")) != 0):
+                raise ValueError("O26 S1 has billing or prior release; final billing reconciliation is required")
+            original = {b: _decimal(v) for b, v in rec.get("funding_moves", {}).items()}
+            total = sum(original.values(), Decimal("0"))
+            if (not original or any(amount < 0 for amount in original.values())
+                    or total <= 0 or total > _decimal(rec["reserved_cost_usd"])):
+                raise ValueError("O26 S1 funding allocation is invalid")
+            restored = {bucket: str(amount) for bucket, amount in sorted(original.items())}
+            snapshot_sha = hashlib.sha256(json.dumps(rec, sort_keys=True,
+                separators=(",", ":")).encode()).hexdigest()
+            verified = {"proof_type": "o26_s1_zero_creation_and_cleanup_v1",
+                "closeout_sha256": _O26_S1_CLOSEOUT_SHA256,
+                "source_sha256s": dict(_O26_S1_RECEIPTS),
+                "artifacts": [{"kind": "o26_closeout", "path": closeout_path,
+                    "sha256": _O26_S1_CLOSEOUT_SHA256}] + [
+                    {"kind": f"{provider}_absence_receipt", "path": str(Path(receipt_paths[provider])),
+                     "sha256": digest} for provider, digest in sorted(_O26_S1_RECEIPTS.items())]}
+            proof_payload = {"reservation_id": _O26_S1_RESERVATION,
+                "expected_ledger_sha256": expected_ledger_sha256,
+                "idempotency_key": idempotency_key,
+                "verified_evidence": verified}
+            proof_digest = hashlib.sha256(json.dumps(proof_payload, sort_keys=True).encode()).hexdigest()
+            stable_payload = {"reservation_id": _O26_S1_RESERVATION,
+                "idempotency_key": idempotency_key,
+                "closeout_sha256": _O26_S1_CLOSEOUT_SHA256,
+                "source_sha256s": dict(_O26_S1_RECEIPTS)}
+            stable_digest = hashlib.sha256(json.dumps(stable_payload, sort_keys=True).encode()).hexdigest()
+            event_payload = {"event_type": "cancelled_unused",
+                "reservation_id": _O26_S1_RESERVATION, "idempotency_key": idempotency_key,
+                "proof_sha256": proof_digest, "reservation_snapshot_sha256": snapshot_sha,
+                "stable_identity_sha256": stable_digest,
+                "restored_funding_by_bucket": restored,
+                "source_sha256s": dict(_O26_S1_RECEIPTS),
+                "expected_ledger_sha256": expected_ledger_sha256,
+                "closeout_sha256": _O26_S1_CLOSEOUT_SHA256,
+                "retired_reserved_cost_usd": str(_decimal(rec["reserved_cost_usd"])),
+                "withdrawn_by_bucket": restored,
+                "withdrawn_usd": str(total), "net_funding_remaining_delta_usd": "0"}
+            for bucket, amount in original.items():
+                if amount == 0 and bucket not in state["funding_remaining"]:
+                    continue
+                if amount > 0 and bucket not in state["funding_remaining"]:
+                    raise ValueError("original funding bucket is missing")
+                available = _decimal(state["funding_remaining"].get(bucket, "0"))
+                if available < 0:
+                    raise ValueError("current funding bucket is negative")
+            # Preserve the original funding history while preventing this release
+            # from becoming newly spendable: restore and withdraw under one lock.
+            prior_released_usd = str(_decimal(rec.get("released_usd", "0")))
+            prior_released_by_bucket = dict(rec.get("released_by_bucket", {}))
+            prior_released_by_bucket_present = "released_by_bucket" in rec
+            rec["released_by_bucket"] = {b: str(_decimal(rec.get("released_by_bucket", {}).get(b, "0")) + v)
+                for b, v in original.items()}
+            rec["released_usd"] = str(_decimal(rec.get("released_usd", "0")) + _decimal(rec["reserved_cost_usd"]))
+            rec["financial_terminal_state"] = "cancelled_unused"
+            for bucket, amount in original.items():
+                if amount == 0 and bucket not in state["funding_remaining"]:
+                    continue
+                available = _decimal(state["funding_remaining"].get(bucket, "0"))
+                restored_balance = available + amount
+                withdrawn_balance = restored_balance - amount
+                if (restored_balance < amount or withdrawn_balance != available
+                        or withdrawn_balance < 0):
+                    raise ValueError("exact restored funding cannot be withdrawn safely")
+                state["funding_remaining"][bucket] = str(withdrawn_balance)
+            rec["financial_cancellation"] = {"status": "cancelled_unused",
+                "event_id": event_id, "proof_sha256": proof_digest,
+                "proof": proof_payload, "reservation_snapshot_sha256": snapshot_sha,
+                "prior_released_usd": prior_released_usd,
+                "prior_released_by_bucket": prior_released_by_bucket,
+                "prior_released_by_bucket_present": prior_released_by_bucket_present,
+                "restored_funding_by_bucket": restored,
+                "restored_funding_usd": str(total),
+                "withdrawn_by_bucket": restored,
+                "closeout_sha256": _O26_S1_CLOSEOUT_SHA256}
+            # Snapshot the untouched source row, before terminal fields and
+            # release counters, as the existing cancellation invariant expects.
+            rec["financial_cancellation"]["reservation_snapshot"] = {
+                key: value for key, value in rec.items()
+                if key not in {"financial_terminal_state", "financial_cancellation", "released_usd", "released_by_bucket"}}
+            digest = hashlib.sha256(json.dumps(event_payload, sort_keys=True).encode()).hexdigest()
+            state["events"][event_id] = {"digest": digest, "payload": event_payload}
+            self._write(state)
+            return event_payload
+        finally:
+            _release_ledger_lock(fd)
+
+    def reconcile_cost_source(self, inputs: CostInputs, review_evidence: Mapping[str, Any], *,
+                              o32_financial_amendment: Mapping[str, Any] | None = None,
+                              continuation_working_allocation_amendment: Mapping[str, Any] | None = None,
+                              cal_financial_amendment: Mapping[str, Any] | None = None,
+                              cal_replacement_financial_decision: Mapping[str, Any] | None = None,
+                              day_financial_amendment: Mapping[str, Any] | None = None,
+                              financial_plans: Sequence[tuple[Any, Any]] | None = None) -> Mapping[str, Any]:
+        """Switch dated cost inputs only with a durable, source-linked human review record.
+
+        O32 may bound only the positive incremental funding delta derived while
+        this ledger is locked. The source's full declared funding totals include
+        preserved historical allocations and are never treated as new money.
+        CAL first use and the one paid replacement are separate source-bound routes.
+        """
         inputs = _validated_cost_inputs(inputs)
         self._validate_gate_evidence(review_evidence)
         if (review_evidence.get("reviewed_payload_sha256") != inputs.payload_sha256
             or review_evidence.get("scope_id") != self.scope_id
             or review_evidence.get("status") != "reviewed"):
             raise ValueError("source_mismatch: cost source review does not cover this payload and scope")
+        working_source = working_card = working_pair_snapshot = None
+        cal_context = day_context = None
+        cal_replacement_context = None
+        if day_financial_amendment is not None:
+            if (cal_replacement_financial_decision is not None
+                    or any(value is not None for value in (o32_financial_amendment,
+                        continuation_working_allocation_amendment, cal_financial_amendment))):
+                raise ValueError("financial_amendment_invalid: DAY, CAL replacement, CAL, O32 and S1/S3 allocation are separate paths")
+            day_context = _validated_day_current_history_funding(
+                day_financial_amendment, financial_plans, inputs, self.scope_id, self.utc_now())
+        if cal_replacement_financial_decision is not None:
+            if (day_financial_amendment is not None or o32_financial_amendment is not None
+                    or continuation_working_allocation_amendment is not None
+                    or cal_financial_amendment is not None):
+                raise ValueError("financial_amendment_invalid: CAL replacement is a separate exact funding path")
+            cal_replacement_context = _validated_cal_replacement_funding(
+                cal_replacement_financial_decision, financial_plans, inputs,
+                self.scope_id, self.utc_now())
+        if cal_financial_amendment is not None:
+            if (o32_financial_amendment is not None
+                    or continuation_working_allocation_amendment is not None):
+                raise ValueError("financial_amendment_invalid: CAL, O32 and standing allocation are separate paths")
+            cal_context = _validated_cal_current_history_funding(
+                cal_financial_amendment, financial_plans, inputs, self.scope_id, self.utc_now())
+        if continuation_working_allocation_amendment is not None:
+            if o32_financial_amendment is not None:
+                raise ValueError("financial_amendment_invalid: O32 consumed Source and standing allocation Source are distinct paths")
+            working_source, working_card, working_pair_snapshot = _validated_continuation_working_allocation(
+                financial_plans, inputs, self.scope_id, self.utc_now())
+            if continuation_working_allocation_amendment != working_source.model_dump():
+                raise ValueError("financial_amendment_invalid: standalone Source differs from generated DRAFT card")
         fd = self._lock()
         try:
+            o32_source = None
+            o32_source_refs = None
+            if o32_financial_amendment is not None:
+                try:
+                    o32_source, o32_source_refs = _validated_o32_amendment_sources(
+                        o32_financial_amendment)
+                except Exception as exc:
+                    raise ValueError("financial_amendment_invalid: exact O32 source bundle required") from exc
             state = self._read()
             current = state.get("active_cost_source")
+            raw_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+            cal_source = cal_authority = cal_snapshot = cal_plan = cal_request = None
+            cal_card = cal_baseline = None
+            replacement_source = replacement_baseline = replacement_decision = None
+            replacement_authority = replacement_card = replacement_snapshot = None
+            replacement_plan = replacement_request = None
+            cal_replacement_record = None
+            day_source = day_authority = day_snapshot = day_plan = day_request = day_card = day_baseline = None
+            if day_financial_amendment is not None:
+                day_context = _validated_day_current_history_funding(
+                    day_financial_amendment, financial_plans, inputs, self.scope_id, self.utc_now())
+                (day_source, day_baseline, day_authority, day_card,
+                 day_snapshot, day_plan, day_request) = day_context
+                grant_id = day_snapshot.get("day_grant_identity_sha256")
+                intent = {"grant_identity_sha256": grant_id,
+                    "operator_scope_sha256": day_source.sha256,
+                    "financial_authorization_sha256": day_authority.sha256,
+                    "normalized_cost_sha256": inputs.payload_sha256}
+                prior_day = [row.get("day_current_history_funding")
+                    for row in state.get("source_history", []) if isinstance(row, Mapping)
+                    and isinstance(row.get("day_current_history_funding"), Mapping)]
+                if prior_day:
+                    if (len(prior_day) == 1 and prior_day[0].get("intent") == intent
+                            and current and current.get("sha256") == inputs.payload_sha256
+                            and current.get("day_current_history_funding") == prior_day[0]):
+                        return state
+                    raise ValueError("financial_day_grant_consumed")
+                if (state.get("scope_id") != self.scope_id
+                        or state.get("revision") != day_baseline["revision"]
+                        or raw_sha != day_baseline["sha256"]):
+                    raise ValueError("ledger snapshot changed; refresh DAY funding reconciliation")
+                if state.get("cleanup_open") or state.get("cleanup_blocked") or state.get("budget_blocked"):
+                    raise ValueError("DAY funding requires a fully closed ledger")
+            if cal_financial_amendment is not None:
+                cal_context = _validated_cal_current_history_funding(
+                    cal_financial_amendment, financial_plans, inputs, self.scope_id, self.utc_now())
+                (cal_source, cal_baseline, cal_authority, cal_card,
+                 cal_snapshot, cal_plan, cal_request) = cal_context
+                intent = {"source_sha256": cal_source.sha256,
+                    "financial_authorization_sha256": cal_authority.sha256,
+                    "normalized_cost_sha256": inputs.payload_sha256}
+                prior_cal = [row.get("cal_current_history_funding")
+                    for row in state.get("source_history", []) if isinstance(row, Mapping)
+                    and isinstance(row.get("cal_current_history_funding"), Mapping)]
+                if prior_cal:
+                    if (len(prior_cal) == 1 and prior_cal[0].get("intent") == intent
+                            and current and current.get("sha256") == inputs.payload_sha256
+                            and current.get("cal_current_history_funding") == prior_cal[0]):
+                        return state
+                    raise ValueError("financial_amendment_invalid: CAL funding source is already consumed")
+                if (state.get("scope_id") != "thesis-primary"
+                        or state.get("revision") != cal_baseline["revision"]
+                        or raw_sha != cal_baseline["sha256"]):
+                    raise ValueError("ledger snapshot changed; refresh CAL funding reconciliation")
+            replacement_history_prepared = False
+            if cal_replacement_financial_decision is not None:
+                cal_replacement_context = _validated_cal_replacement_funding(
+                    cal_replacement_financial_decision, financial_plans, inputs,
+                    self.scope_id, self.utc_now())
+                (replacement_source, replacement_baseline, replacement_decision,
+                 replacement_authority, replacement_card, replacement_snapshot,
+                 replacement_plan, replacement_request) = cal_replacement_context
+                intent = {"authority_sha256": replacement_authority.sha256,
+                    "predecessor_reservation_id": replacement_decision.predecessor_reservation_id,
+                    "closed_ledger_revision": replacement_baseline["revision"],
+                    "closed_ledger_sha256": replacement_baseline["sha256"]}
+                replacement_rows = [row.get("cal_replacement_funding")
+                    for row in state.get("source_history", []) if isinstance(row, Mapping)
+                    and isinstance(row.get("cal_replacement_funding"), Mapping)]
+                if replacement_rows:
+                    record = replacement_rows[0]
+                    if (len(replacement_rows) == 1 and record.get("intent") == intent
+                            and record.get("source") == replacement_source.model_dump(mode="json")
+                            and record.get("normalized_cost_sha256") == inputs.payload_sha256
+                            and record.get("financial_authorization_sha256") == replacement_authority.sha256
+                            and current and current.get("sha256") == inputs.payload_sha256
+                            and current.get("cal_replacement_funding") == record):
+                        return state
+                    raise ValueError("financial_amendment_invalid: CAL replacement funding intent is already consumed")
+                if (state.get("scope_id") != "thesis-primary"
+                        or state.get("revision") != replacement_baseline["revision"]
+                        or raw_sha != replacement_baseline["sha256"]):
+                    raise ValueError("ledger snapshot changed; refresh the CAL replacement decision")
+                predecessor_id = replacement_decision.predecessor_reservation_id
+            if working_source is not None:
+                working_source, working_card, working_pair_snapshot = _validated_continuation_working_allocation(
+                    financial_plans, inputs, self.scope_id, self.utc_now())
             if current and current.get("sha256") == inputs.payload_sha256:
-                return state
+                if working_source is not None:
+                    authority_sha = working_pair_snapshot.get("authority", {}).get("sha256")
+                    stage_id = working_pair_snapshot.get("stage_id")
+                    matching_intent = [row for row in state.get("source_history", [])
+                        if isinstance(row, Mapping)
+                        and isinstance(row.get("continuation_working_allocation"), Mapping)
+                        and row["continuation_working_allocation"].get("source_sha256") == working_source.sha256
+                        and row["continuation_working_allocation"].get("intent", {}).get("authority_sha256")
+                            == authority_sha
+                        and row["continuation_working_allocation"].get("intent", {}).get("stage_id")
+                            == stage_id
+                        and row.get("sha256") == inputs.payload_sha256]
+                    if matching_intent:
+                        return state
+                elif cal_context is None and cal_replacement_context is None and day_context is None:
+                    return state
+            if working_source is not None:
+                # A same-source, same-intent replay is recognized above using
+                # the persisted standing record. Every first application or
+                # mismatched intent still requires the exact original baseline.
+                from .financial_controls import validate_continuation_working_allocation_baseline
+                try:
+                    validate_continuation_working_allocation_baseline(working_source,
+                        state=state, raw_sha256=raw_sha, scope_id=self.scope_id)
+                except FinancialError:
+                    raise ValueError("ledger snapshot changed or correction receipt is invalid; refresh the standing-allocation Source") from None
+            if o32_source is not None:
+                o32_payload = o32_source.json()
+                expected_ledger = o32_payload.get("current_closed_ledger", {})
+                if (state.get("revision") != expected_ledger.get("revision")
+                        or raw_sha != expected_ledger.get("sha256")
+                        or state.get("scope_id") != "thesis-primary"):
+                    raise ValueError("ledger snapshot changed; refresh O32 funding reconciliation")
             new_funding = inputs.payload.get("funding", {})
             consumed: dict[str, Decimal] = {}
             for rec in state["reservations"].values():
@@ -1446,19 +4296,402 @@ class BudgetLedger:
                     released = _decimal(rec.get("released_by_bucket", {}).get(bucket, "0"))
                     consumed[bucket] = consumed.get(bucket, Decimal("0")) + max(_decimal(amount)-released, Decimal("0"))
             updated = {}
+            incremental_funding: dict[str, Decimal] = {}
             for bucket in {"primary", "replacements", "tax", "uncertainty", "optional"}:
-                remaining = _decimal(new_funding.get(bucket, "0")) - consumed.get(bucket, Decimal("0"))
+                target = _decimal(new_funding.get(bucket, "0"))
+                old_total = consumed.get(bucket, Decimal("0")) + _decimal(
+                    state.get("funding_remaining", {}).get(bucket, "0"))
+                incremental_funding[bucket] = max(target - old_total, Decimal("0"))
+                remaining = target - consumed.get(bucket, Decimal("0"))
                 if remaining < 0:
                     raise ValueError("budget_exhausted: revised source is below preserved commitments")
                 if remaining > 0 or bucket in new_funding:
                     updated[bucket] = str(remaining)
+            if day_financial_amendment is not None:
+                planned_by_bucket: dict[str, Decimal] = {}
+                _total, exact_buckets, _support = _validate_cost_envelopes(day_plan, day_request)
+                planned_by_bucket.update(exact_buckets)
+                prior_free = {bucket: _decimal(state.get('funding_remaining', {}).get(bucket, '0'))
+                    for bucket in ('primary', 'replacements', 'tax', 'uncertainty', 'optional')}
+                incremental_funding = {bucket: max(
+                    planned_by_bucket.get(bucket, Decimal('0')) - prior_free[bucket], Decimal('0'))
+                    for bucket in prior_free}
+                updated = {bucket: str(prior_free[bucket] + incremental_funding[bucket])
+                    for bucket in prior_free if prior_free[bucket] + incremental_funding[bucket] > 0
+                    or bucket in state.get('funding_remaining', {})}
+                remaining_by_bucket = _funding_remaining_after_pair(updated, planned_by_bucket)
+                check_shared_finances(state, day_snapshot,
+                    remaining_usd=sum(remaining_by_bucket.values(), Decimal('0')))
+            if cal_financial_amendment is not None:
+                # A CAL top-up may add only its reviewed increment. It cannot
+                # withdraw, reset, or omit any previously free bucket balance.
+                for bucket in ("primary", "replacements", "tax", "uncertainty", "optional"):
+                    prior_free = _decimal(state.get("funding_remaining", {}).get(bucket, "0"))
+                    if bucket not in new_funding:
+                        if prior_free:
+                            updated[bucket] = str(prior_free)
+                    elif _decimal(updated.get(bucket, "0")) < prior_free:
+                        raise ValueError("financial_amendment_invalid: CAL cannot withdraw existing free funding")
+            if cal_replacement_financial_decision is not None:
+                # Preserve every old free bucket and add only the exact USD
+                # shortfall required by the new three-provider cost envelope.
+                planned_by_bucket: dict[str, Decimal] = {}
+                for plan, request in financial_plans:
+                    _rounded_total, exact_buckets, _support = _validate_cost_envelopes(plan, request)
+                    for bucket, value in exact_buckets.items():
+                        planned_by_bucket[bucket] = planned_by_bucket.get(bucket, Decimal("0")) + value
+                current_free = {bucket: _decimal(state.get("funding_remaining", {}).get(bucket, "0"))
+                    for bucket in ("primary", "replacements", "tax", "uncertainty", "optional")}
+                expected_shortfall = {bucket: max(planned_by_bucket.get(bucket, Decimal("0"))
+                    - current_free[bucket], Decimal("0")) for bucket in current_free}
+                if incremental_funding != expected_shortfall:
+                    raise ValueError("financial_amendment_invalid: CAL replacement may fund only the actual cost shortfall")
+                for bucket in current_free:
+                    if bucket not in new_funding:
+                        if current_free[bucket]:
+                            updated[bucket] = str(current_free[bucket])
+                    elif _decimal(updated.get(bucket, "0")) < current_free[bucket]:
+                        raise ValueError("financial_amendment_invalid: CAL replacement cannot withdraw existing free funding")
+                remaining_after_replacement = _funding_remaining_after_pair(updated, planned_by_bucket)
+                decision_intent = {"authority_sha256": replacement_authority.sha256,
+                    "predecessor_reservation_id": replacement_decision.predecessor_reservation_id,
+                    "closed_ledger_revision": replacement_baseline["revision"],
+                    "closed_ledger_sha256": replacement_baseline["sha256"]}
+                cal_replacement_record = {"source": replacement_source.model_dump(mode="json"),
+                    "intent": decision_intent,
+                    "financial_authorization_sha256": replacement_authority.sha256,
+                    "normalized_cost_sha256": inputs.payload_sha256,
+                    "incremental_funding_usd": {key: str(value)
+                        for key, value in incremental_funding.items()},
+                    "required_cost_usd": {key: str(planned_by_bucket.get(key, Decimal("0")))
+                        for key in current_free},
+                    "no_reserve_release_or_hold_reset": True}
+                # Check the new typed decision with the normal high-water finance
+                # calculation. The old CAL09 exposure remains in this state.
+                probe_source = {"path": inputs.source_path, "sha256": inputs.payload_sha256,
+                    "source_sha256": inputs.source_sha256,
+                    "cal_replacement_funding": cal_replacement_record}
+                probe_history = {**probe_source, "review_evidence_id": review_evidence["evidence_id"]}
+                probe_state = {**state, "funding_remaining": {key: str(value)
+                    for key, value in updated.items()},
+                    "active_cost_source": probe_source,
+                    "source_history": [*state.get("source_history", []), probe_history]}
+                check_shared_finances(probe_state, replacement_snapshot,
+                    remaining_usd=sum(remaining_after_replacement.values(), Decimal("0")))
+            if working_source is not None:
+                from .financial_controls import validate_continuation_working_allocation_funding
+                try:
+                    validate_continuation_working_allocation_funding(incremental_funding)
+                except FinancialError as exc:
+                    raise ValueError("financial_funding_limit_exceeded: standing allocation " + exc.reason) from None
+                authority_sha = working_pair_snapshot.get("authority", {}).get("sha256")
+                stage_id = working_pair_snapshot.get("stage_id")
+                if not isinstance(authority_sha, str) or not isinstance(stage_id, str):
+                    raise ValueError("financial_amendment_invalid: DRAFT intent identity missing")
+                working_history = [row.get("continuation_working_allocation")
+                    for row in state.get("source_history", []) if isinstance(row, Mapping)
+                    and isinstance(row.get("continuation_working_allocation"), Mapping)
+                    and row["continuation_working_allocation"].get("source_sha256") == working_source.sha256]
+                intent = {"authority_sha256": authority_sha, "stage_id": stage_id}
+                if any(row.get("intent") == intent for row in working_history):
+                    raise ValueError("financial_amendment_invalid: funding intent already reconciled")
+                if any(row.get("cost_source_sha256") == inputs.payload_sha256
+                        for row in working_history):
+                    raise ValueError("financial_amendment_invalid: cost Source already used by another funding intent")
+                if not working_history:
+                    # The exact baseline and any prior correction events were
+                    # verified above while the production ledger lock is held.
+                    pass
+                else:
+                    raise ValueError("financial_amendment_invalid: only the first standing allocation is qualified")
+                # The production shared-finance calculation is the locked EUR1000
+                # high-water check before this funding mutation, using the actual
+                # generated DRAFT snapshot and retained historical maxima.
+                planned_by_bucket: dict[str, Decimal] = {}
+                for plan, request in financial_plans:
+                    _rounded_total, exact_buckets, _support = _validate_cost_envelopes(plan, request)
+                    for bucket, value in exact_buckets.items():
+                        planned_by_bucket[bucket] = planned_by_bucket.get(bucket, Decimal("0")) + value
+                remaining_by_bucket = _funding_remaining_after_pair(updated, planned_by_bucket)
+                after_pair_free_usd = sum(remaining_by_bucket.values(), Decimal("0"))
+                check_shared_finances(state, working_pair_snapshot,
+                    remaining_usd=after_pair_free_usd)
+            if day_financial_amendment is not None:
+                pass
+            elif o32_source is not None:
+                from .financial_controls import validate_o32_incremental_funding
+                try:
+                    validate_o32_incremental_funding(incremental_funding)
+                except FinancialError as exc:
+                    raise ValueError("financial_funding_limit_exceeded: O32 " + exc.reason) from None
+            elif cal_source is not None:
+                if (any(incremental_funding[bucket] > _CAL_CURRENT_HISTORY_FUNDING_USD[bucket]
+                        for bucket in _CAL_CURRENT_HISTORY_FUNDING_USD)
+                        or sum(incremental_funding.values(), Decimal("0")) > Decimal("7.5585")):
+                    raise ValueError("financial_funding_limit_exceeded: CAL incremental funding exceeds its exact source")
+                _rounded_total, exact_buckets, _support = _validate_cost_envelopes(
+                    cal_plan, cal_request)
+                remaining_after_cal = _funding_remaining_after_pair(updated, exact_buckets)
+                # This is the exact paid-plan snapshot returned by the typed
+                # validator above; shared headroom is recomputed against retained
+                # commitments while the source and ledger locks are both active.
+                check_shared_finances(state, cal_snapshot,
+                    remaining_usd=sum(remaining_after_cal.values(), Decimal("0")))
+            elif (working_source is None and cal_replacement_context is None and day_context is None
+                    and raw_sha in {"4eaf460e2311c2b0fbda4e41ff284a9684783b5c888616c5dc405ca8254b7336",
+                              "d2bed458fcb3ac25e512dd01f04ed6d9514e5cdb78e54ae32874291dd1f59b3c"}
+                    and any(value > 0 for value in incremental_funding.values())):
+                raise ValueError("financial_amendment_invalid: source-bound O32/standing allocation Source required")
+            elif (working_source is None and cal_replacement_context is None and day_context is None
+                    and any(value > 0 for value in incremental_funding.values())
+                    and any(isinstance(row, Mapping)
+                        and isinstance(row.get("o32_financial_amendment"), Mapping)
+                        for row in state.get("source_history", []))):
+                raise ValueError("financial_amendment_invalid: O32-descended funding requires a standing Source")
+            if working_source is not None:
+                funding_buckets = ("primary", "replacements", "tax", "uncertainty", "optional")
+                funding_before = {key: _decimal(state.get("funding_remaining", {}).get(key, "0"))
+                    for key in funding_buckets}
             state["funding_remaining"] = updated
-            state["active_cost_source"] = {"path": inputs.source_path, "sha256": inputs.payload_sha256, "source_sha256": inputs.source_sha256}
-            state["source_history"].append({"path": inputs.source_path, "sha256": inputs.payload_sha256,
-                "source_sha256": inputs.source_sha256, "review_evidence_id": review_evidence["evidence_id"]})
+            source_record = {"path": inputs.source_path, "sha256": inputs.payload_sha256,
+                "source_sha256": inputs.source_sha256}
+            history_record = {**source_record, "review_evidence_id": review_evidence["evidence_id"]}
+            if o32_source_refs is not None:
+                source_record["o32_financial_amendment"] = {
+                    key: value.model_dump() for key, value in o32_source_refs.items()}
+                history_record["o32_financial_amendment"] = {
+                    key: value.model_dump() for key, value in o32_source_refs.items()}
+            if working_source is not None:
+                funding_after = {key: _decimal(updated.get(key, "0")) for key in funding_buckets}
+                standing_record = {"source_sha256": working_source.sha256,
+                    "intent": {"authority_sha256": authority_sha, "stage_id": stage_id},
+                    "baseline_ledger_sha256": working_source.json()["current_closed_ledger"]["sha256"],
+                    "cost_source_sha256": inputs.payload_sha256,
+                    "incremental_funding_usd": {key: str(value)
+                        for key, value in incremental_funding.items()},
+                    "funding_before_usd": {key: str(value) for key, value in funding_before.items()},
+                    "funding_after_reconciliation_usd": {key: str(value)
+                        for key, value in funding_after.items()},
+                    "unused_funding_withdrawn_usd": {key: str(max(
+                        funding_before.get(key, Decimal("0")) - funding_after.get(key, Decimal("0")),
+                        Decimal("0"))) for key in set(funding_before) | set(funding_after)}}
+                source_record["continuation_working_allocation"] = standing_record
+                history_record["continuation_working_allocation"] = standing_record
+            if day_source is not None:
+                funding_buckets = ("primary", "replacements", "tax", "uncertainty", "optional")
+                funding_before = (dict(prior_free) if day_source is not None else
+                    {key: _decimal(state.get("funding_remaining", {}).get(key, "0"))
+                     for key in funding_buckets})
+                funding_after = {key: _decimal(updated.get(key, "0")) for key in funding_buckets}
+                day_record = {"operator_scope_source": day_source.model_dump(),
+                    "intent": {"grant_identity_sha256": day_snapshot["day_grant_identity_sha256"],
+                        "operator_scope_sha256": day_source.sha256,
+                        "financial_authorization_sha256": day_authority.sha256,
+                        "normalized_cost_sha256": inputs.payload_sha256},
+                    "baseline_ledger": day_baseline,
+                    "incremental_funding_usd": {key: str(value) for key, value in incremental_funding.items()},
+                    "funding_before_usd": {key: str(value) for key, value in funding_before.items()},
+                    "funding_after_reconciliation_usd": {key: str(value) for key, value in funding_after.items()},
+                    "no_reserve_release_or_hold_reset": True}
+                source_record["day_current_history_funding"] = day_record
+                history_record["day_current_history_funding"] = day_record
+            if cal_source is not None:
+                cal_record = {"source": cal_source.model_dump(),
+                    "intent": {"source_sha256": cal_source.sha256,
+                        "financial_authorization_sha256": cal_authority.sha256,
+                        "normalized_cost_sha256": inputs.payload_sha256},
+                    "baseline_ledger": cal_baseline,
+                    "incremental_funding_usd": {key: str(value)
+                        for key, value in incremental_funding.items()},
+                    "no_reserve_release_or_hold_reset": True}
+                source_record["cal_current_history_funding"] = cal_record
+                history_record["cal_current_history_funding"] = cal_record
+            if cal_replacement_financial_decision is not None:
+                source_record["cal_replacement_funding"] = cal_replacement_record
+                history_record["cal_replacement_funding"] = cal_replacement_record
+            state["active_cost_source"] = source_record
+            state["source_history"].append(history_record)
             self._write(state)
             return state
-        finally: fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+        finally: _release_ledger_lock(fd)
+
+    def reconcile_week_funding(self, inputs: CostInputs, *, week_authority: Mapping[str, Any],
+                               expected_closed_ledger: Mapping[str, Any],
+                               financial_plans: Sequence[tuple[Any, Any]]) -> Mapping[str, Any]:
+        """Apply one explicit additive funding top-up for a fully approved WEEK.
+
+        This entry point is intentionally separate from activation and reserve:
+        it accepts only a validated whole-campaign authority plus all 56 typed
+        plans, verifies the closed-ledger byte/revision anchor under the ledger
+        lock, and adds only a derived shortfall. It never resets prior funding
+        or reservation history.
+        """
+        inputs = _validated_cost_inputs(inputs)
+        required_authority = {"document", "path", "sha256", "scope", "scope_sha256",
+            "financial_source_path", "financial_source_sha256", "approved_project_ceiling_eur",
+            "workflow_lifetime_cap_seconds", "ledger_source_identity", "financial_freshness_policy",
+            "validity"}
+        if (not isinstance(week_authority, Mapping) or set(week_authority) != required_authority
+                or not isinstance(week_authority.get("document"), Mapping)
+                or not isinstance(week_authority.get("scope"), Mapping)
+                or not isinstance(expected_closed_ledger, Mapping)
+                or set(expected_closed_ledger) != {"revision", "sha256"}
+                or type(expected_closed_ledger.get("revision")) is not int
+                or not re.fullmatch(r"[0-9a-f]{64}", str(expected_closed_ledger.get("sha256", "")))
+                or not isinstance(financial_plans, Sequence) or len(financial_plans) != 56):
+            raise ValueError("financial_week_funding_invalid: exact authority, closed baseline and 56 plans required")
+        document = week_authority["document"]
+        if (document.get("authority_type") != "paired-week-full-campaign-v2"
+                or document.get("approval_status") != "approved"
+                or document.get("cost_input_sha256") != inputs.payload_sha256
+                or document.get("financial_source_sha256") != week_authority.get("financial_source_sha256")
+                or week_authority.get("scope_sha256") != document.get("campaign_scope_sha256")):
+            raise ValueError("financial_week_funding_invalid: authority does not bind this exact cost input/scope")
+        from .financial_controls import FinancialAuthorization, financial_binding, provider_liability
+        week_financial_scope = document.get("week_financial_scope")
+        scope_source = week_financial_scope.get("source") if isinstance(week_financial_scope, Mapping) else None
+        if not isinstance(scope_source, Mapping):
+            raise ValueError("financial_week_funding_invalid: complete source-bound WEEK financial scope required")
+        card_source_path = week_authority["financial_source_path"]
+        card_source_sha = week_authority["financial_source_sha256"]
+        if (not isinstance(card_source_path, str) or not re.fullmatch(r"[0-9a-f]{64}", str(card_source_sha))
+                or hashlib.sha256(Path(card_source_path).read_bytes()).hexdigest() != card_source_sha):
+            raise ValueError("financial_week_funding_invalid: exact paid card source is unavailable or changed")
+        card = FinancialAuthorization.model_validate_json(Path(card_source_path).read_bytes())
+        scope_doc = card.week_scope_source._json_for_validation() if card.week_scope_source is not None else {}
+        if (card.stage_id != document.get("stage_id") or card.batch_id != scope_doc.get("batch_id")
+                or card.ledger_scope_id != self.scope_id or card.week_scope_source is None
+                or card.week_scope_source.model_dump(mode="json") != scope_source
+                or card.price.sha256 != inputs.payload_sha256 or len(card.entries) != 56
+                or card.approved_run_count != 168
+                or Decimal(str(card.caps.project_eur)) != Decimal(str(week_authority["approved_project_ceiling_eur"]))
+                or Decimal(str(card.caps.project_eur)) > Decimal("1010")):
+            raise ValueError("financial_week_funding_invalid: paid card is outside the approved whole-WEEK scope")
+        authority_path = Path(str(week_authority["path"]))
+        authority_raw = authority_path.read_bytes()
+        if hashlib.sha256(authority_raw).hexdigest() != week_authority["sha256"]:
+            raise ValueError("financial_week_funding_stale: approved authority changed")
+        authority_document = json.loads(authority_raw)
+        if authority_document != dict(document):
+            raise ValueError("financial_week_funding_invalid: validated authority DTO differs from source bytes")
+        decision_path = Path(str(document.get("decision_source_path", "")))
+        if (decision_path.is_symlink() or not decision_path.is_file()
+                or hashlib.sha256(decision_path.read_bytes()).hexdigest()
+                    != document.get("decision_source_sha256")):
+            raise ValueError("financial_week_funding_stale: human decision source changed")
+        decision = json.loads(decision_path.read_text(encoding="utf-8"))
+        if (decision.get("decision") != "approved"
+                or decision.get("authority_id") != document.get("authority_id")
+                or decision.get("stage_id") != document.get("stage_id")
+                or decision.get("draft_sha256") != document.get("draft_sha256")
+                or decision.get("week_financial_scope") != week_financial_scope):
+            raise ValueError("financial_week_funding_invalid: human decision does not bind this WEEK scope")
+        approved_entries = {digest(row) for row in card.entries}
+        observed_bindings: set[str] = set()
+        raw_planned_by_bucket = {bucket: Decimal(0) for bucket in
+            ("primary", "replacements", "tax", "uncertainty", "optional")}
+        provider_gross = {provider: Decimal(0) for provider in card.caps.providers_eur}
+        rate = amount(card.fx.conservative_eur_per_unit) * (1 + amount(card.fx_card_fee_rate))
+        week_gross = Decimal(0)
+        rounded_provider_total = Decimal(0)
+        for plan, request in financial_plans:
+            if (getattr(plan, "execution_scope", None) != "paid_request"
+                    or getattr(getattr(plan, "costs", None), "payload_sha256", None) != inputs.payload_sha256
+                    or getattr(plan.costs, "source_path", None) != inputs.source_path
+                    or str(getattr(request, "mode", "")).rsplit(".", 1)[-1].lower() != "short_study"):
+                raise ValueError("financial_week_funding_invalid: every plan must be a paid WEEK request on this source")
+            binding = financial_binding(plan, request)
+            binding_hash = digest(binding)
+            if binding_hash not in approved_entries or binding_hash in observed_bindings:
+                raise ValueError("financial_week_funding_invalid: plan binding is unapproved or duplicated")
+            observed_bindings.add(binding_hash)
+            _total, raw_buckets, _support = _validate_cost_envelopes(plan, request)
+            rounded_provider_total += _total
+            for bucket, value in raw_buckets.items():
+                raw_planned_by_bucket[bucket] += value
+            for provider, envelope in plan.cost_envelopes.items():
+                cost = provider_liability(envelope["components"], rate, amount(card.fixed_fees_eur))
+                provider_gross[provider] += cost
+                week_gross += cost
+        if observed_bindings != approved_entries:
+            raise ValueError("financial_week_funding_invalid: supplied plans do not cover the exact 56 approved entries")
+        planned_by_bucket = _week_funding_with_rounding(raw_planned_by_bucket,
+            rounded_provider_total)
+        declared_funding = {bucket: _decimal(inputs.payload.get("funding", {}).get(bucket, "0"))
+            for bucket in planned_by_bucket}
+        if declared_funding != planned_by_bucket:
+            raise ValueError("financial_week_funding_invalid: frozen cost funding does not equal the derived 56-entry plan")
+        if (week_gross != amount(scope_doc.get("provider_stage_total_eur"))
+                or provider_gross != {key: amount(value) for key, value in scope_doc.get("provider_stage_costs_eur", {}).items()}
+                or week_gross + amount(scope_doc.get("new_week_archive_eur")) != amount(scope_doc.get("case_total_eur"))
+                or amount(scope_doc.get("case_total_eur")) > Decimal(str(week_authority["approved_project_ceiling_eur"]))):
+            raise ValueError("financial_week_funding_invalid: derived provider plus archive case differs from approval")
+        fd = self._lock()
+        try:
+            state = self._read()
+            raw_sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+            intent = {"week_authority_sha256": week_authority["sha256"],
+                "financial_source_sha256": card_source_sha, "cost_input_sha256": inputs.payload_sha256,
+                "baseline_revision": expected_closed_ledger["revision"],
+                "baseline_sha256": expected_closed_ledger["sha256"]}
+            prior = [row.get("week_current_history_funding") for row in state.get("source_history", [])
+                if isinstance(row, Mapping) and isinstance(row.get("week_current_history_funding"), Mapping)]
+            current = state.get("active_cost_source")
+            if prior:
+                if (len(prior) == 1 and prior[0].get("intent") == intent and current
+                        and current.get("sha256") == inputs.payload_sha256
+                        and current.get("week_current_history_funding") == prior[0]):
+                    return state
+                raise ValueError("financial_week_funding_consumed: a different WEEK funding intent already exists")
+            card_path = Path(card_source_path)
+            if (card_path.is_symlink() or not card_path.is_file()
+                    or hashlib.sha256(card_path.read_bytes()).hexdigest() != card_source_sha):
+                raise ValueError("financial_week_funding_stale: paid card source changed")
+            if (state.get("scope_id") != self.scope_id
+                    or state.get("revision") != expected_closed_ledger["revision"]
+                    or raw_sha != expected_closed_ledger["sha256"]):
+                raise ValueError("financial_week_funding_stale: closed ledger baseline changed")
+            if (state.get("cleanup_open") or state.get("cleanup_blocked") or state.get("budget_blocked")
+                    or any(row.get("cleanup_open") or row.get("launch_uncertain")
+                        or row.get("financial_state_unresolved")
+                        or row.get("ledger_reconciliation_required")
+                        for row in state.get("reservations", {}).values())):
+                raise ValueError("financial_week_funding_blocked: existing ledger is not fully closed")
+            buckets = tuple(planned_by_bucket)
+            prior_free = {bucket: _decimal(state.get("funding_remaining", {}).get(bucket, "0"))
+                for bucket in buckets}
+            updated, incremental, _ = _week_additive_funding(prior_free, planned_by_bucket)
+            remaining_after = {bucket: updated[bucket] - raw_planned_by_bucket.get(bucket, Decimal(0))
+                for bucket in buckets}
+            if any(value < 0 for value in remaining_after.values()):
+                raise ValueError("financial_week_funding_invalid: rounded funding does not cover raw component debits")
+            snapshot = {"binding": {"mode": "short_study"},
+                "shared_history_snapshot": card.shared_history_snapshot.model_dump(),
+                "authority": {"path": card_source_path, "sha256": card_source_sha},
+                "scope_id": self.scope_id, "batch_id": card.batch_id, "stage_id": card.stage_id,
+                "caps": card.caps.model_dump(), "rate": str(rate), "gross_eur": str(week_gross),
+                "cash_eur": str(week_gross),
+                "providers_eur": {key: str(value) for key, value in provider_gross.items()},
+                "external_gross_eur": card.other_gross_eur,
+                "external_cash_eur": card.other_personal_cash_eur}
+            check_shared_finances(state, snapshot,
+                remaining_usd=sum(remaining_after.values(), Decimal(0)))
+            record = {"intent": intent, "baseline_ledger": dict(expected_closed_ledger),
+                "incremental_funding_usd": {key: str(value) for key, value in incremental.items()},
+                "funding_before_usd": {key: str(value) for key, value in prior_free.items()},
+                "funding_after_reconciliation_usd": {key: str(value) for key, value in updated.items()},
+                "no_reserve_release_or_hold_reset": True}
+            state["funding_remaining"] = {key: str(value) for key, value in updated.items()
+                if value > 0 or key in state.get("funding_remaining", {})}
+            source_record = {"path": inputs.source_path, "sha256": inputs.payload_sha256,
+                "source_sha256": inputs.source_sha256, "week_current_history_funding": record}
+            state["active_cost_source"] = source_record
+            state["source_history"].append({**source_record, "review_evidence_id":
+                f"week-approved-funding:{week_authority['sha256']}"})
+            self._write(state)
+            return state
+        finally:
+            _release_ledger_lock(fd)
 
     def reserve(self, request: ReservationRequest, *, plan: AdmissionPlan) -> AdmissionDecision:
         campaign = plan.resolved_campaign
@@ -1605,6 +4838,9 @@ class BudgetLedger:
             state = self._read()
             if state.get("budget_blocked"):
                 return AdmissionDecision("rejected", False, None, ("budget_exhausted",), state["revision"])
+            if _o29_pair_accounting_incomplete(state):
+                return AdmissionDecision("rejected", False, None,
+                    ("accounting_pair_incomplete",), state["revision"])
             mode = ExperimentMode(campaign.mode)
             key = request.campaign_id if mode in {ExperimentMode.CALIBRATION, ExperimentMode.DIAGNOSTIC_DAY} or request.schedule_entry_id.value is None else request.schedule_entry_id.value
             plan_payload = {"scope": plan.execution_scope, "prerequisites": dict(plan.prerequisites),
@@ -1633,6 +4869,46 @@ class BudgetLedger:
                     return AdmissionDecision("rejected", False, None, ("duplicate_conflict",), state["revision"])
                 ev = prior_evidence
                 return AdmissionDecision("reserved", False, ev, (), state["revision"])
+            cal_replacement_events = [(event_id, event)
+                for event_id, event in state.get("events", {}).items()
+                if isinstance(event, Mapping) and isinstance(event.get("payload"), Mapping)
+                and isinstance(event["payload"].get("cal_unused_replacement"), Mapping)]
+            pending_cal_replacement = [(event_id, event) for event_id, event in cal_replacement_events
+                if event["payload"]["cal_unused_replacement"].get("consumed_by") is None]
+            if len(pending_cal_replacement) > 1:
+                return AdmissionDecision("rejected", False, None,
+                    ("financial_amendment_batch_consumed",), state["revision"])
+            if pending_cal_replacement:
+                _replacement_event_id, replacement_event = pending_cal_replacement[0]
+                marker = replacement_event["payload"]["cal_unused_replacement"]
+                try:
+                    source_payload = Source(path=marker["source_path"],
+                        sha256=marker["source_sha256"]).json()
+                    replacement = source_payload["replacement"]
+                    from .financial_controls import digest as financial_digest
+                    binding = financial.get("binding", {}) if isinstance(financial, Mapping) else {}
+                    eligible = (financial is not None
+                        and financial_digest(binding) == marker.get("candidate_binding_sha256")
+                        and replacement.get("candidate_binding_sha256") == marker.get("candidate_binding_sha256")
+                        and replacement.get("run_ids") == dict(plan.child_identities)
+                        and replacement.get("namespaces") == dict(plan.namespaces)
+                        and replacement.get("cost_input", {}).get("sha256") == plan.costs.payload_sha256
+                        and replacement.get("cost_input", {}).get("path") == plan.costs.source_path
+                        and replacement.get("config", {}).get("sha256") == campaign.config_source.sha256
+                        and replacement.get("funding_by_bucket") == {
+                            key: str(value) for key, value in plan.funding.items()}
+                        and replacement.get("stage_id") == financial.get("stage_id")
+                        and replacement.get("entry_id") == "CAL-S1"
+                        and campaign.mode == ExperimentMode.CALIBRATION
+                        and campaign.admission.workflow_profile == "all_cloud_calibration_v1"
+                        and campaign.admission.lifetime_cap_seconds == 5100
+                        and {Provider(p) for p in request.selected_providers}
+                            == {Provider.AWS, Provider.AZURE, Provider.GCP})
+                except (ValueError, KeyError, TypeError, ValidationError, FinancialError):
+                    eligible = False
+                if not eligible:
+                    return AdmissionDecision("rejected", False, None,
+                        ("financial_amendment_batch_consumed",), state["revision"])
             active_source = state.get("active_cost_source")
             if active_source and (active_source.get("path") != plan.costs.source_path or active_source.get("sha256") != plan.costs.payload_sha256):
                 return AdmissionDecision("rejected", False, None, ("source_mismatch",), state["revision"])
@@ -1779,26 +5055,36 @@ class BudgetLedger:
             state["claims"][key] = {"fingerprint": fingerprint, "evidence": evidence.model_dump(mode="json")}
             state.setdefault("campaign_claims",{})[request.campaign_id] = state["claims"][key]
             state["source_history"].append({"path": plan.costs.source_path, "sha256": plan.costs.payload_sha256, "source_sha256": plan.costs.source_sha256})
+            if pending_cal_replacement:
+                replacement_event_id, replacement_event = pending_cal_replacement[0]
+                marker = replacement_event["payload"]["cal_unused_replacement"]
+                marker["consumed_by"] = rid
+                replacement_event["digest"] = hashlib.sha256(json.dumps(
+                    replacement_event["payload"], sort_keys=True).encode()).hexdigest()
             self._write(state)
             return AdmissionDecision("reserved", True, evidence, (), state["revision"], deadline)
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+            _release_ledger_lock(fd)
 
     def check_stage_fit(self, reservation_id: str, *, stage: str, remaining: WorkflowAllowance) -> StageDecision:
         if stage not in {"registration", "preparation", "measurement", "retrieval", "cleanup"}:
             raise ValueError("unknown stage")
-        state = self.inspect()
-        rec = state["reservations"].get(reservation_id)
-        if not rec: return StageDecision(False, ("ledger_unavailable",), None)
-        if rec.get("financial_terminal_state") in {"cancelled_unused", "contradicted"} and stage != "cleanup":
-            return StageDecision(False, ("reservation_terminal",), None)
-        if stage != "cleanup":
-            try:
-                revalidate_financial_record(rec, state=state, now=self.utc_now(),
-                    end=datetime.fromisoformat(rec["evidence"]["expires_at"]["value"]),
-                    existing_retrieval=(stage == "retrieval"))
-            except FinancialError as exc:
-                return StageDecision(False, (exc.reason,), None)
+        fd = self._lock()
+        try:
+            state = self._read()
+            rec = state["reservations"].get(reservation_id)
+            if not rec: return StageDecision(False, ("ledger_unavailable",), None)
+            if rec.get("financial_terminal_state") in {"cancelled_unused", "contradicted"} and stage != "cleanup":
+                return StageDecision(False, ("reservation_terminal",), None)
+            if stage != "cleanup":
+                try:
+                    revalidate_financial_record(rec, state=state, now=self.utc_now(),
+                        end=datetime.fromisoformat(rec["evidence"]["expires_at"]["value"]),
+                        existing_retrieval=(stage == "retrieval"))
+                except FinancialError as exc:
+                    return StageDecision(False, (exc.reason,), None)
+        finally:
+            _release_ledger_lock(fd)
         originals = rec.get("allowance_fields", {})
         remain_fields = {"registration_seconds":remaining.registration_seconds,"provision_seconds":remaining.provision_seconds,
             "readiness_seconds":remaining.readiness_seconds,"stabilization_seconds":remaining.stabilization_seconds,
@@ -1898,7 +5184,7 @@ class BudgetLedger:
             self._write(state)
             return True
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+            _release_ledger_lock(fd)
 
     def claim_creation(self, reservation_id: str, *, provider: Provider, expiry_requests: Sequence[ExpiryRequest], expiry_evidence: Sequence[ExpiryEvidence]) -> StageDecision:
         fd = self._lock()
@@ -2046,7 +5332,7 @@ class BudgetLedger:
             if reservation_id not in state["cleanup_open"]: state["cleanup_open"].append(reservation_id)
             self._write(state)
             return StageDecision(True,(),deadline,True)
-        finally: fcntl.flock(fd,fcntl.LOCK_UN);os.close(fd)
+        finally: _release_ledger_lock(fd)
 
     def reconcile(self, event: Reconciliation) -> ReservationEvidence:
         if (not event.event_id.strip() or not event.reservation_id.strip() or not isinstance(event.actual, bool)
@@ -2202,7 +5488,7 @@ class BudgetLedger:
             state["events"][event.event_id]={"digest":digest,"payload":payload}
             self._write(state)
             return ReservationEvidence.model_validate(rec["evidence"])
-        finally: fcntl.flock(fd,fcntl.LOCK_UN);os.close(fd)
+        finally: _release_ledger_lock(fd)
 
     @staticmethod
     def _validate_gate_evidence(evidence: Mapping[str, Any]) -> None:
@@ -2258,17 +5544,81 @@ def main(argv: Sequence[str] | None = None) -> int:
     c.add_argument("--controller-session-id",required=True)
     c.add_argument("--proof",required=True,type=Path,help="private JSON UnlaunchedCancellationEvidence object")
     c.add_argument("--apply",action="store_true",help="apply the terminal accounting event; default is read-only preview")
+    cp=sub.add_parser("cancel-unused-pair",help="review or apply the exact source-bound O29 accounting pair")
+    cp.add_argument("--ledger",required=True,type=Path)
+    cp.add_argument("--scope-id",required=True)
+    cp.add_argument("--controller-session-id",required=True)
+    cp.add_argument("--proof",required=True,type=Path,help="private JSON O29PairCancellationEvidence object")
+    cp.add_argument("--apply",action="store_true",help="apply both terminal events; default is read-only preview")
+    a=sub.add_parser("accounting-report",help="read-only accounting report from the ledger and private source records")
+    a.add_argument("--ledger",required=True,type=Path)
+    a.add_argument("--scope-id",required=True,help="F11 ledger scope")
+    a.add_argument("--controller-session-id",required=True)
+    a.add_argument("--project-scope-id",required=True,help="scope bound to private observed and forecast records")
+    a.add_argument("--reported-observation",required=True,type=Path,help="private user-reported account-level observation JSON")
+    a.add_argument("--forecasts",required=True,type=Path,help="private source-bound stage forecast rows JSON")
+    o=sub.add_parser("retire-o26-s1-withdraw",help="retire the exact source-pinned O26 S1 unused hold and withdraw its allocation")
+    o.add_argument("--ledger",required=True,type=Path)
+    o.add_argument("--scope-id",required=True)
+    o.add_argument("--controller-session-id",required=True)
+    o.add_argument("--expected-ledger-sha256",required=True)
+    o.add_argument("--closeout",required=True,type=Path)
+    o.add_argument("--aws-receipt",required=True,type=Path)
+    o.add_argument("--azure-receipt",required=True,type=Path)
+    o.add_argument("--gcp-receipt",required=True,type=Path)
+    o.add_argument("--apply",action="store_true",help="apply the atomic transaction; without this flag, fail closed")
     args=parser.parse_args(argv)
     try:
         if args.command == "cancel-unused":
             if args.proof.is_symlink() or not args.proof.is_file():
                 raise ValueError("cancellation proof file must be a regular non-symlink file")
-            proof = UnlaunchedCancellationEvidence(**json.loads(args.proof.read_text(encoding="utf-8")))
+            proof_payload = json.loads(args.proof.read_text(encoding="utf-8"))
+            if isinstance(proof_payload, Mapping) and proof_payload.get("kind") == "cal-unused-allocation-replacement-v1":
+                proof = CALUnusedAllocationReplacement(source_path=str(args.proof.resolve()),
+                    source_sha256=hashlib.sha256(args.proof.read_bytes()).hexdigest())
+            else:
+                proof = UnlaunchedCancellationEvidence(**proof_payload)
             ledger = BudgetLedger(args.ledger, scope_id=args.scope_id,
                 utc_now=lambda: datetime.now(timezone.utc), monotonic_now=time.monotonic,
                 controller_session_id=args.controller_session_id)
             report = (ledger.cancel_proven_unlaunched(proof) if args.apply
                 else ledger.preview_proven_unlaunched(proof))
+            print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+            return 0
+        if args.command == "cancel-unused-pair":
+            if args.proof.is_symlink() or not args.proof.is_file():
+                raise ValueError("pair cancellation proof file must be a regular non-symlink file")
+            payload = json.loads(args.proof.read_text(encoding="utf-8"))
+            members = tuple(UnlaunchedCancellationEvidence(**item) for item in payload.pop("members", ()))
+            pair = O29PairCancellationEvidence(**{**payload, "members": members})
+            ledger = BudgetLedger(args.ledger, scope_id=args.scope_id,
+                utc_now=lambda: datetime.now(timezone.utc), monotonic_now=time.monotonic,
+                controller_session_id=args.controller_session_id)
+            report = (ledger.cancel_proven_unlaunched_pair(pair) if args.apply
+                else ledger.preview_proven_unlaunched_pair(pair))
+            print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+            return 0
+        if args.command == "accounting-report":
+            from .accounting_report import build_accounting_report, render_accounting_report
+            ledger = BudgetLedger(args.ledger, scope_id=args.scope_id,
+                utc_now=lambda: datetime.now(timezone.utc), monotonic_now=time.monotonic,
+                controller_session_id=args.controller_session_id)
+            state = ledger.inspect()
+            report = build_accounting_report(state, args.reported_observation, args.forecasts,
+                expected_scope_id=args.project_scope_id)
+            print(json.dumps(render_accounting_report(report), sort_keys=True, separators=(",", ":")))
+            return 0
+        if args.command == "retire-o26-s1-withdraw":
+            if not args.apply:
+                raise ValueError("--apply is required; obtain a fresh reviewed ledger hash first")
+            ledger = BudgetLedger(args.ledger, scope_id=args.scope_id,
+                utc_now=lambda: datetime.now(timezone.utc), monotonic_now=time.monotonic,
+                controller_session_id=args.controller_session_id)
+            report = ledger.retire_o26_s1_and_withdraw(
+                expected_ledger_sha256=args.expected_ledger_sha256,
+                closeout_path=str(args.closeout), closeout_sha256=_O26_S1_CLOSEOUT_SHA256,
+                receipt_paths={"aws": str(args.aws_receipt), "azure": str(args.azure_receipt),
+                    "gcp": str(args.gcp_receipt)})
             print(json.dumps(report, sort_keys=True, separators=(",", ":")))
             return 0
         now=datetime.fromisoformat(args.now.replace("Z","+00:00")); _utc(now)

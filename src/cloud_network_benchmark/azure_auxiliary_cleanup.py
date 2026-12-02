@@ -182,6 +182,162 @@ class AuxiliaryCleanupCohort:
             return json.loads(json.dumps(state))
         return self._mutate(read)
 
+    def read_snapshot(self) -> dict[str, Any]:
+        """Read the durable cohort under a shared lock without rewriting it."""
+        if (self.configured_root.is_symlink()
+                or any(parent.is_symlink() for parent in self.configured_root.parents)
+                or self.configured_root.resolve(strict=True) != self.root
+                or self.path.is_symlink() or not self.path.is_file()
+                or self.lock.is_symlink() or not self.lock.is_file()):
+            raise ValueError("Azure auxiliary cleanup read-only snapshot path is unsafe or unavailable")
+        root_info, state_info, lock_info = self.root.stat(), self.path.stat(), self.lock.stat()
+        if (root_info.st_uid != os.getuid() or root_info.st_mode & 0o077
+                or state_info.st_uid != os.getuid() or state_info.st_mode & 0o077
+                or lock_info.st_uid != os.getuid() or lock_info.st_mode & 0o077):
+            raise PermissionError("Azure auxiliary cleanup snapshot must remain private and current-user owned")
+        fd = os.open(self.lock, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            state = json.loads(self.path.read_text(encoding="utf-8"))
+            if (state.get("schema_version") != 1 or state.get("spec_sha256") != self.digest
+                    or state.get("spec") != {k: v for k, v in self.spec.items() if k != "state_root"}):
+                raise ValueError("Azure auxiliary cleanup state is foreign or corrupt")
+            return json.loads(json.dumps(state))
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def append_unknown_group_reconciliation(self, receipt: dict[str, Any]) -> Path:
+        """Append a separately hash-bound absence reconciliation without changing history."""
+        required = {
+            "schema_version", "kind", "spec_sha256", "claim_id", "cohort_path",
+            "cohort_sha256", "leaf_outcome_sha256", "unknown_outcome_sha256",
+            "group_delete_action_id", "group_delete_result_sha256",
+            "unknown_absence_action_id", "unknown_absence_result_sha256",
+            "owner_absence_proofs", "readback_path", "readback_sha256",
+            "observed_absent_at_utc", "reconciled_at_utc", "receipt_sha256",
+        }
+        if (not isinstance(receipt, dict) or set(receipt) != required
+                or receipt.get("schema_version") != 1
+                or receipt.get("kind") != "azure-shared-group-unknown-absence-reconciliation"
+                or receipt.get("spec_sha256") != self.digest
+                or not is_sha256(receipt.get("claim_id"))
+                or receipt.get("cohort_path") != str(self.path)
+                or not all(is_sha256(receipt.get(key)) for key in (
+                    "cohort_sha256", "leaf_outcome_sha256", "unknown_outcome_sha256",
+                    "group_delete_result_sha256", "unknown_absence_result_sha256",
+                    "readback_sha256", "receipt_sha256"))
+                or not isinstance(receipt.get("group_delete_action_id"), str)
+                or not receipt["group_delete_action_id"].startswith("azure-")
+                or not isinstance(receipt.get("unknown_absence_action_id"), str)
+                or not receipt["unknown_absence_action_id"].startswith("azure-")
+                or not isinstance(receipt.get("readback_path"), str)
+                or not isinstance(receipt.get("owner_absence_proofs"), dict)
+                or set(receipt["owner_absence_proofs"]) != {owner_key(row) for row in self.spec["owners"]}
+                or receipt.get("receipt_sha256") != hashlib.sha256(canonical(
+                    {key: value for key, value in receipt.items() if key != "receipt_sha256"})).hexdigest()):
+            raise ValueError("Azure unknown group reconciliation receipt is malformed or foreign")
+        from datetime import datetime, timezone
+        for key in ("observed_absent_at_utc", "reconciled_at_utc"):
+            try:
+                value = datetime.fromisoformat(receipt[key].replace("Z", "+00:00"))
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise ValueError("Azure unknown group reconciliation timestamps are malformed") from exc
+            if value.tzinfo is None or value.utcoffset() is None:
+                raise ValueError("Azure unknown group reconciliation timestamps must be aware")
+            if key == "observed_absent_at_utc":
+                observed = value.astimezone(timezone.utc)
+            else:
+                reconciled = value.astimezone(timezone.utc)
+        if reconciled < observed:
+            raise ValueError("Azure reconciliation time precedes the saved absence observation")
+
+        raw_state = self.path.read_bytes()
+        if hashlib.sha256(raw_state).hexdigest() != receipt["cohort_sha256"]:
+            raise ValueError("Azure unknown group reconciliation does not bind the unchanged cohort bytes")
+        state = self.read_snapshot()
+        claim = state.get("claim")
+        outcomes = state.get("outcomes")
+        if (not isinstance(claim, dict) or claim.get("state") != "unknown"
+                or claim.get("claim_id") != receipt["claim_id"]
+                or not isinstance(outcomes, list) or len(outcomes) != 2
+                or outcomes[0].get("action") != "leaf_delete"
+                or outcomes[0].get("outcome") != "succeeded"
+                or outcomes[0].get("identity", "").lower() != self.spec["watcher_id"].lower()
+                or outcomes[0].get("typed_404_identity", "").lower() != self.spec["watcher_id"].lower()
+                or outcomes[0].get("evidence_sha256") != receipt["leaf_outcome_sha256"]
+                or outcomes[1].get("action") != "group_delete"
+                or outcomes[1].get("outcome") != "unknown"
+                or outcomes[1].get("identity", "").lower() != self.spec["resource_group_id"].lower()
+                or outcomes[1].get("evidence_sha256") != receipt["unknown_outcome_sha256"]
+                or receipt["unknown_outcome_sha256"] != receipt["unknown_absence_result_sha256"]
+                or receipt["group_delete_action_id"] == receipt["unknown_absence_action_id"]
+                or not isinstance(claim.get("late_recovery"), bool)
+                or (claim.get("late_recovery") is True and (isinstance(
+                    claim.get("bounded_recovery_deadline_monotonic"), bool)
+                    or not isinstance(claim.get("bounded_recovery_deadline_monotonic"), (int, float))))
+                or (claim.get("bounded_recovery_deadline_monotonic") is not None and (
+                    isinstance(claim.get("bounded_recovery_deadline_monotonic"), bool)
+                    or not isinstance(claim.get("bounded_recovery_deadline_monotonic"), (int, float))))):
+            raise ValueError("Azure unknown group reconciliation is not for the exact terminal two-outcome claim")
+        if state.get("group_only_recovery_intent") is not None or state.get("group_only_recovery_receipt") is not None:
+            raise ValueError("Azure unknown group reconciliation cannot mix with group-only recovery history")
+        if (set(state.get("owners", {})) != {owner_key(row) for row in self.spec["owners"]}
+                or any(not isinstance(row, dict) or row.get("state") != "parent_absent"
+                    or not is_sha256(row.get("baseline_sha256")) or not is_sha256(row.get("activity_sha256"))
+                    for row in state.get("owners", {}).values())):
+            raise ValueError("Azure unknown group reconciliation lacks both exact owner absence proofs")
+        owner_deadlines = [row.get("deadline_monotonic") for row in state.get("owners", {}).values()]
+        if (not owner_deadlines or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(float(value)) for value in owner_deadlines)):
+            raise ValueError("Azure unknown group reconciliation lacks original owner deadline anchors")
+        original_deadline = min(float(value) for value in owner_deadlines)
+        for owner in self.spec["owners"]:
+            key = owner_key(owner)
+            proof = receipt["owner_absence_proofs"].get(key)
+            owner_state = state["owners"][key]
+            if (not isinstance(proof, dict)
+                    or proof.get("entry_id") != owner["entry_id"]
+                    or proof.get("state") != "parent_absent"
+                    or proof.get("baseline_sha256") != owner_state["baseline_sha256"]
+                    or proof.get("activity_sha256") != owner_state["activity_sha256"]
+                    or not is_sha256(proof.get("cleanup_settings_sha256"))
+                    or not is_sha256(proof.get("provider_journal_sha256"))
+                    or not is_sha256(proof.get("lifecycle_identity_sha256"))
+                    or not isinstance(proof.get("cleanup_settings_path"), str)
+                    or not isinstance(proof.get("provider_journal_path"), str)):
+                raise ValueError("Azure unknown group reconciliation owner evidence is incomplete or foreign")
+
+        receipt_path = self.root / (self.spec["cohort_id"]
+            + ".azure-group-absence-reconciliation-" + receipt["receipt_sha256"][:16] + ".json")
+        prior_receipts = list(self.root.glob(self.spec["cohort_id"]
+            + ".azure-group-absence-reconciliation-*.json"))
+        if any(path != receipt_path for path in prior_receipts):
+            raise FileExistsError("Azure cohort already has a different group absence reconciliation receipt")
+        if receipt_path.exists() or receipt_path.is_symlink():
+            if receipt_path.is_symlink() or not receipt_path.is_file() or receipt_path.read_bytes() != canonical(receipt) + b"\n":
+                raise FileExistsError("Azure unknown group reconciliation receipt path already has different content")
+            return receipt_path
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(receipt_path, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(canonical(receipt) + b"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            directory = os.open(self.root, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except BaseException:
+            try:
+                receipt_path.unlink()
+            except OSError:
+                pass
+            raise
+        return receipt_path
+
     def record_group_only_recovery_receipt(self, receipt: dict[str, Any]) -> None:
         """Persist group-only completion without rewriting the old leaf claim or deadline."""
         required = {"schema_version", "spec_sha256", "claim_id", "source_entry_id", "leaf_receipt_sha256",
@@ -218,8 +374,14 @@ class AuxiliaryCleanupCohort:
                 and outcomes[0].get("identity", "").lower() == self.spec["watcher_id"].lower()
                 and outcomes[0].get("typed_404_identity", "").lower() == self.spec["watcher_id"].lower()
                 and outcomes[0].get("evidence_sha256") == receipt["leaf_receipt_sha256"])
+            unknown_leaf = (isinstance(claim, dict) and claim.get("state") == "unknown"
+                and isinstance(outcomes, list) and len(outcomes) == 1
+                and outcomes[0].get("action") == "leaf_delete"
+                and outcomes[0].get("outcome") == "unknown"
+                and outcomes[0].get("identity", "").lower() == self.spec["watcher_id"].lower()
+                and outcomes[0].get("evidence_sha256") == receipt["leaf_receipt_sha256"])
             if (not isinstance(claim, dict) or claim.get("claim_id") != receipt["claim_id"]
-                    or not (untouched or continued)):
+                    or not (untouched or continued or unknown_leaf)):
                 raise ValueError("Azure auxiliary group-only receipt does not match the saved leaf claim")
             intent = state.get("group_only_recovery_intent")
             if (not isinstance(intent, dict) or intent.get("group_delete_action_id") != receipt["group_delete_action_id"]
@@ -267,8 +429,14 @@ class AuxiliaryCleanupCohort:
                 and outcomes[0].get("identity", "").lower() == self.spec["watcher_id"].lower()
                 and outcomes[0].get("typed_404_identity", "").lower() == self.spec["watcher_id"].lower()
                 and outcomes[0].get("evidence_sha256") == intent["leaf_receipt_sha256"])
+            unknown_leaf = (isinstance(claim, dict) and claim.get("state") == "unknown"
+                and isinstance(outcomes, list) and len(outcomes) == 1
+                and outcomes[0].get("action") == "leaf_delete"
+                and outcomes[0].get("outcome") == "unknown"
+                and outcomes[0].get("identity", "").lower() == self.spec["watcher_id"].lower()
+                and outcomes[0].get("evidence_sha256") == intent["leaf_receipt_sha256"])
             if (not isinstance(claim, dict) or claim.get("claim_id") != intent["claim_id"]
-                    or not (untouched or continued)):
+                    or not (untouched or continued or unknown_leaf)):
                 raise ValueError("Azure auxiliary group-only intent does not match the saved leaf claim")
             prior = state.get("group_only_recovery_intent")
             if prior is not None:
@@ -487,7 +655,9 @@ def _finite_monotonic(value: Any, label: str) -> float:
 
 def _validate_precreation_baseline(baseline: dict[str, Any], owner: dict[str, Any], spec: dict[str, Any]) -> None:
     from datetime import datetime, timezone
-    expected_profile = "all_cloud_acceptance_v1" if spec["profile"] == "normal_pair" else "all_cloud_calibration_v1"
+    expected_profile = {"normal_pair": "all_cloud_acceptance_v1",
+        "calibration_self": "all_cloud_calibration_v1",
+        "diagnostic_day_27h": "diagnostic_day_27h_v1"}[spec["profile"]]
     try:
         started = datetime.fromisoformat(baseline["capture_started_at_utc"].replace("Z", "+00:00"))
         finished = datetime.fromisoformat(baseline["capture_finished_at_utc"].replace("Z", "+00:00"))
@@ -556,7 +726,7 @@ def validate_spec(spec: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Azure auxiliary cleanup runtime binding is malformed")
     if type(spec["schema_version"]) is not int or spec["schema_version"] != 1:
         raise ValueError("Azure auxiliary cleanup schema is unsupported")
-    if spec["profile"] not in {"normal_pair", "calibration_self"}:
+    if spec["profile"] not in {"normal_pair", "calibration_self", "diagnostic_day_27h"}:
         raise ValueError("Azure auxiliary cleanup profile is unsupported")
     if (not isinstance(spec["cohort_id"], str)
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", spec["cohort_id"])
@@ -693,7 +863,8 @@ def validate_spec(spec: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("Azure auxiliary cleanup owner IDs differ from the exact bound subscription/deployment")
     if len({owner_key(owner) for owner in owners}) != expected_count:
         raise ValueError("Azure auxiliary cleanup owners are not unique")
-    expected_entries = {"V-S1", "V-S3"} if spec["profile"] == "normal_pair" else {"CAL-S1"}
+    expected_entries = ({"V-S1", "V-S3"} if spec["profile"] == "normal_pair" else
+        {"CAL-S1"} if spec["profile"] == "calibration_self" else {"DAY"})
     if {owner["entry_id"] for owner in owners} != expected_entries:
         raise ValueError("Azure auxiliary cleanup owner set is outside the exact normal or CAL scope")
     if member_entries != expected_entries:

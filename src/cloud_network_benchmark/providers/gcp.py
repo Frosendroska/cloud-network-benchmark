@@ -85,6 +85,8 @@ class GcpRuntimeSettings(StrictModel):
     primary_review_decision: Optional[StructuredEvidence] = None
     plan_review_timeout_seconds: int = Field(default=0, ge=0, le=600)
     plan_review_admission_path: Optional[Path] = Field(default=None, exclude_if=lambda value: value is None)
+    acceptance_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
+    week_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
     command_timeout_seconds: int = Field(default=120, gt=0, le=1800)
     registration_timeout_seconds: int = Field(default=180, gt=0, le=600)
 
@@ -271,7 +273,15 @@ class GcpProviderDriver:
         journal.update({"cap_started_at": reservation.cap_started_at.value.isoformat(), "cap_expires_at": reservation.expires_at.value.isoformat(), "trigger": trigger.isoformat(), "registration_may_have_started": True, "binding_sha256": self._binding_fingerprint(deployment), "reservation_id": reservation.reservation_id.value, "controller_session_id": CONTROLLER_SESSION_ID})
         self._save(attempt, journal)
         try:
-            out = self._terraform(attempt, "protection", "apply", deployment, {"expiry_time": trigger.isoformat().replace("+00:00", "Z")})
+            machine_authority = self.settings.week_plan_authority
+            if machine_authority is not None:
+                machine_authority = {**machine_authority,
+                    "reservation_id": reservation.reservation_id.value,
+                    "reservation_expires_at": reservation.expires_at.value.isoformat(),
+                    "expected_expiry_time": trigger.isoformat()}
+            out = self._terraform(attempt, "protection", "apply", deployment,
+                {"expiry_time": trigger.isoformat().replace("+00:00", "Z")},
+                machine_authority=machine_authority)
             templates = self._outputs(out).get("templates", {})
             if set(templates) != {"vm_a", "vm_b"}:
                 raise GcpProviderError("both template identities were not observed", category="expiry_uncertain")
@@ -1301,7 +1311,8 @@ class GcpProviderDriver:
         finally:
             if os.path.exists(name): os.unlink(name)
 
-    def _run(self, action: str, argv: list[str], cwd: Path, timeout: int | None = None) -> CommandResult:
+    def _run(self, action: str, argv: list[str], cwd: Path, timeout: int | None = None,
+             *, machine_authority: dict[str, Any] | None = None) -> CommandResult:
         terraform_root = next((Path(arg.split("=", 1)[1]).name for arg in argv if arg.startswith("-chdir=")), None)
         cleanup_destroy = (action in {"gcp-pair-destroy", "gcp-protection-destroy"}
             and terraform_root in {"pair", "protection"}
@@ -1374,7 +1385,9 @@ class GcpProviderDriver:
             from ..terraform_plan import reviewed_apply
             return reviewed_apply(request, execute, review_seconds=self.settings.plan_review_timeout_seconds,
                 command_timeout_seconds=command_limit,
-                review_admission_path=self.settings.plan_review_admission_path)
+                review_admission_path=self.settings.plan_review_admission_path,
+                machine_authority=(machine_authority or self.settings.week_plan_authority
+                    or self.settings.acceptance_plan_authority))
         return execute(request)
 
     def _record_command(self, request: CommandRequest, result: CommandResult) -> None:
@@ -1397,7 +1410,8 @@ class GcpProviderDriver:
         journal.setdefault("commands", []).append({"request": request_view, "result": result_view})
         self._save(attempt, journal)
 
-    def _terraform(self, attempt: Path, root: str, action: str, deployment: ProviderDeploymentInput, extra: dict[str, Any]) -> dict[str, Any]:
+    def _terraform(self, attempt: Path, root: str, action: str, deployment: ProviderDeploymentInput,
+                   extra: dict[str, Any], *, machine_authority: dict[str, Any] | None = None) -> dict[str, Any]:
         work = attempt / root
         if work.is_symlink() or os.path.commonpath((str(attempt.absolute()), str(work.absolute()))) != str(attempt.absolute()):
             raise GcpProviderError("Terraform work directory must remain inside its private attempt", category="state_path_unsafe")
@@ -1481,7 +1495,9 @@ class GcpProviderDriver:
         argv = [self.settings.terraform, f"-chdir={root_path}", action, "-input=false", "-auto-approve", f"-state={work / 'terraform.tfstate'}", f"-var-file={vars_path}"]
         if legacy_pair_cleanup:
             argv.append("-var=cleanup_mode=true")
-        rc = self._run(f"gcp-{root}-{action}", argv, work, timeout=deployment.provisioning_timeout_seconds if action == "apply" else deployment.cleanup_timeout_seconds)
+        rc = self._run(f"gcp-{root}-{action}", argv, work,
+            timeout=deployment.provisioning_timeout_seconds if action == "apply" else deployment.cleanup_timeout_seconds,
+            machine_authority=machine_authority)
         if rc.outcome != "succeeded" or rc.exit_code != 0:
             raise GcpProviderError(f"GCP Terraform {root} {action} failed", category="terraform_failed", action_id=rc.action_id)
         if action == "destroy": return {}

@@ -84,8 +84,7 @@ def journal(stage):
     return json.loads((Path(stage["state_root"]) / stage["stage_id"] / "campaign-journal.json").read_text())
 
 
-@pytest.mark.parametrize("first_failure", [False, True])
-def test_full_week_runs_56_observations_with_two_calls_per_slot_and_shared_budget(tmp_path, first_failure):
+def test_full_week_runs_56_observations_with_two_calls_per_slot_and_shared_budget(tmp_path):
     from cloud_network_benchmark.admission import BudgetLedger, load_cost_inputs
     from cloud_network_benchmark.config import resolve_campaign
     from cloud_network_benchmark.contracts.common import Evidence, Provider
@@ -130,13 +129,11 @@ def test_full_week_runs_56_observations_with_two_calls_per_slot_and_shared_budge
         rid = decision.evidence.reservation_id.value
         for provider in (Provider.AWS, Provider.AZURE, Provider.GCP):
             record_absence(book, f"{entry['entry_id']}-{provider.value}", rid, provider, clock.utc_now())
-        return {"status": "failed" if first_failure and entry["entry_id"] == "P0-00" else "complete",
-                "cleanup_open": False}
+        return {"status": "complete", "cleanup_open": False}
 
     driver(clock, launch).run(stage)
     saved = journal(stage)
-    expected = {"complete": 55, "failed": 1} if first_failure else {"complete": 56}
-    assert Counter(item["state"] for item in saved["entries"].values()) == expected
+    assert Counter(item["state"] for item in saved["entries"].values()) == {"complete": 56}
     assert Counter(e.split("-")[0] for e in launched) == {"P0": 28, "P1": 28}
     assert len(launched) == len(set(launched)) == 56
     assert max(active_peaks) == 2
@@ -512,10 +509,10 @@ def test_missed_slots_are_recorded_and_never_backfilled(tmp_path):
     stage = stage_fixture(tmp_path, slots=2)
     clock = FakeClock(START + timedelta(hours=1))
     launched = []
-    driver(clock, lambda entry, _: launched.append(entry["entry_id"]) or {"status": "complete", "cleanup_open": False}).run(stage)
+    driver(clock, lambda entry, _: launched.append(entry["entry_id"]) or {"status": "complete"}).run(stage)
     states = {key: value["state"] for key, value in journal(stage)["entries"].items()}
-    assert states == {"P0-00": "missed", "P1-00": "missed", "P0-01": "complete", "P1-01": "complete"}
-    assert set(launched) == {"P0-01", "P1-01"}
+    assert states == {"P0-00": "missed", "P1-00": "missed", "P0-01": "missed", "P1-01": "missed"}
+    assert launched == []
 
 
 @pytest.mark.parametrize("uncertain_state", ["starting", "running"])
@@ -702,6 +699,117 @@ def test_lifecycle_success_json_is_parsed_as_multiline_and_missing_files_still_f
     assert result["validated_outputs_present"] is False
 
 
+@pytest.mark.parametrize("legacy_exit", [True, False])
+def test_real_lifecycle_reader_accepts_partial_week_capsule_with_external_parent(tmp_path, monkeypatch, legacy_exit):
+    """Exercise the producer's approved-results parent ref through the production reader."""
+
+    stage = stage_fixture(tmp_path, slots=1)
+    repository_root = tmp_path / "source"
+    repository_root.mkdir()
+    stage["repository_root"] = str(repository_root)
+    entry = stage["entries"][0]
+    archive_root = tmp_path / "archive"
+    capsule_path = archive_root / "replay-capsules" / "campaign-1-reservation-1.json"
+    capsule_path.parent.mkdir(parents=True)
+    runtime_path = Path(entry["runtime_config_path"])
+    runtime_path.parent.mkdir(parents=True)
+    runtime_path.write_text(json.dumps({"archive_sink": {"archive_root": str(archive_root),
+        "maximum_capsule_bytes": 100_000}}))
+    parent_path = Path(entry["parent_manifest_path"])
+    parent_path.parent.mkdir(parents=True)
+    parent_path.write_text(json.dumps({"campaign_id": "campaign-1"}))
+    manifest_hashes = {provider: (provider[0] * 64) for provider in ("aws", "gcp")}
+    capsule = {"schema_version": 2, "status": "archive_pending_replay", "week_partial": True,
+        "approved_results_root": str(Path(stage["results_root"]).resolve()),
+        "archives": {provider: {"status": "verified", "verified": True,
+            "run_id": entry["run_ids"][provider], "manifest_sha256": manifest_hashes[provider]}
+            for provider in ("aws", "gcp")},
+        "provider_results": {provider: {"execution_state": "succeeded", "cleanup_state": "succeeded"}
+            for provider in ("aws", "gcp")} | {"azure": {
+                "execution_state": "failed", "cleanup_state": "succeeded"}},
+        "reservation": {"campaign_id": "campaign-1", "reservation_id": {"value": "reservation-1"}},
+        "parent_path": "@approved-results/manifests/P0-00.json",
+        "parent_manifest": {"campaign_id": "campaign-1"}}
+    capsule_bytes = (json.dumps(capsule, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    capsule_path.write_bytes(capsule_bytes)
+    capsule_ref = {"status": "archive_pending_replay", "path": str(capsule_path),
+        "sha256": hashlib.sha256(capsule_bytes).hexdigest(), "bytes": len(capsule_bytes),
+        "providers": ["aws", "gcp"], "week_partial": True,
+        "manifest_sha256": manifest_hashes}
+    providers = {provider: {"execution_state": "succeeded", "cleanup_state": "succeeded",
+        "archive_status": {"status": "verified", "verified": True,
+            "completion_generation": f"{provider}-generation",
+            "manifest_sha256": manifest_hashes[provider]}}
+        for provider in ("aws", "gcp")}
+    providers["azure"] = {"execution_state": "failed", "cleanup_state": "succeeded",
+        "primary_failure": "azure_prepare_failed", "archive_status": None}
+    report = {"status": "failed" if legacy_exit else "archive_pending_validation",
+        "campaign_id": "campaign-1", "reservation_id": "reservation-1",
+        "run_ids": entry["run_ids"], "providers": providers, "finalization_failure": None,
+        "replay_capsule": capsule_ref}
+
+    state_folder = Path(stage["state_root"]) / stage["stage_id"]
+    if not legacy_exit:
+        import subprocess
+
+        class ClosedProcess:
+            pid = 999999
+            returncode = 0
+
+            def __init__(self, command, **kwargs):
+                kwargs["stdout"].write((json.dumps(report) + "\n").encode())
+                kwargs["stdout"].flush()
+
+            def poll(self):
+                return 0
+
+        monkeypatch.setattr(subprocess, "Popen", ClosedProcess)
+        result = CampaignDriver._launch_lifecycle(entry, stage)
+        assert result["returncode"] == 0
+        assert result["status"] == "archive_pending_validation"
+        assert result["replay_capsule"] == capsule_ref
+        return
+    state_folder.mkdir(parents=True)
+    (state_folder / "prepared-stage.json").write_text(json.dumps(stage))
+    log_path = state_folder / f"{entry['entry_id']}.log"
+    log_bytes = (json.dumps(report) + "\n").encode()
+    log_path.write_bytes(log_bytes)
+    driver_under_test = CampaignDriver(clock=FakeClock())
+    journal_path = state_folder / "campaign-journal.json"
+    journal = driver_under_test._load_or_create_journal(stage, journal_path)
+    journal["entries"][entry["entry_id"]].update(state="failed", finished_at=START.isoformat(),
+        error="lifecycle did not report complete", result={"status": "failed", "returncode": 1,
+            "cleanup_open": False, "log": str(log_path), "provider_results": providers})
+    journal_path.write_text(json.dumps(journal))
+    monkeypatch.setattr(driver_under_test, "_reconcile_week_archives",
+        lambda *_args, **_kwargs: None)
+    contradictory = {**report, "finalization_failure": {"category": "post_cleanup_validation_failed"}}
+    contradictory_bytes = (json.dumps(contradictory) + "\n").encode()
+    log_path.write_bytes(contradictory_bytes)
+    with pytest.raises(ValueError, match="production partial-WEEK reader"):
+        driver_under_test.recover_partial_week_archive(stage["state_root"], stage["stage_id"],
+            entry["entry_id"], expected_log_sha256=hashlib.sha256(contradictory_bytes).hexdigest(),
+            expected_log_bytes=len(contradictory_bytes), expected_capsule_sha256=capsule_ref["sha256"],
+            expected_capsule_bytes=capsule_ref["bytes"])
+    assert json.loads(journal_path.read_text())["entries"][entry["entry_id"]]["state"] == "failed"
+    log_path.write_bytes(log_bytes)
+    result = driver_under_test.recover_partial_week_archive(stage["state_root"], stage["stage_id"],
+        entry["entry_id"], expected_log_sha256=hashlib.sha256(log_bytes).hexdigest(),
+        expected_log_bytes=len(log_bytes), expected_capsule_sha256=capsule_ref["sha256"],
+        expected_capsule_bytes=capsule_ref["bytes"])
+    saved = json.loads(journal_path.read_text())
+    recovered = saved["entries"][entry["entry_id"]]
+    assert recovered["state"] == "archive_pending_validation"
+    assert recovered["result"]["preserved_legacy_failure"]["report_status"] == "failed"
+    result = recovered["result"]
+    assert result["returncode"] == 1
+    assert result["lifecycle_status_complete"] is False
+    assert result["cleanup_open"] is False
+    assert result["status"] == "archive_pending_validation"
+    assert result["replay_capsule"] == capsule_ref
+    assert result["provider_results"]["azure"]["primary_failure"] == "azure_prepare_failed"
+
+
 def test_lifecycle_records_sampled_disk_highwater_even_when_space_recovers_before_exit(tmp_path, monkeypatch):
     import cloud_network_benchmark.campaign as campaign_module
     from types import SimpleNamespace
@@ -742,6 +850,68 @@ def test_lifecycle_records_sampled_disk_highwater_even_when_space_recovers_befor
     assert result["peak_process_rss_bytes"] == 50 * 1024
 
 
+def test_week_measurement_failure_with_verified_cleanup_blocks_later_slots(tmp_path):
+    stage = stage_fixture(tmp_path, slots=2)
+    clock = FakeClock()
+    launched = []
+
+    def launch(entry, _):
+        launched.append(entry["entry_id"])
+        return {"status": "failed" if entry["entry_id"] == "P0-00" else "complete", "cleanup_open": False}
+
+    driver(clock, launch).run(stage)
+    saved = journal(stage)
+    assert set(launched) == {"P0-00", "P1-00"}
+    assert saved["entries"]["P0-00"]["state"] == "failed"
+    assert saved["entries"]["P1-00"]["state"] == "complete"
+    assert all(saved["entries"][name]["state"] == "missed" for name in ("P0-01", "P1-01"))
+
+
+
+def test_week_shared_ledger_requires_existing_book_and_inspects_without_writing(tmp_path, monkeypatch):
+    from cloud_network_benchmark import lifecycle_runtime
+    from cloud_network_benchmark.admission import BudgetLedger, load_cost_inputs
+
+    ledger_path = tmp_path / "shared-week-ledger.json"
+    cost_path = Path(__file__).parents[1] / "fixtures/f11/cost-inputs.json"
+    runtime = {"ledger": {"path": str(ledger_path), "scope_id": "synthetic-week-scope",
+        "initialize_if_missing": True}}
+    monkeypatch.setattr(lifecycle_runtime, "load_runtime_config", lambda *_args, **_kwargs: runtime)
+    def book(path):
+        return BudgetLedger(path, scope_id="synthetic-week-scope",
+            utc_now=lambda: datetime(2026, 11, 29, 23, 0, tzinfo=timezone.utc),
+            monotonic_now=lambda: 1.0, controller_session_id="synthetic-controller-session")
+    original_initialize = BudgetLedger.initialize
+    original_initialize(book(ledger_path), load_cost_inputs(cost_path))
+    before = book(ledger_path).inspect()
+    initialize_calls = []
+    def counted_initialize(ledger, costs):
+        initialize_calls.append(ledger.path)
+        raise AssertionError("WEEK must not initialize or reset an existing shared book")
+
+    monkeypatch.setattr(BudgetLedger, "initialize", counted_initialize)
+    driver = CampaignDriver(prepare=lambda *_a, **_k: None, validate=lambda *_a, **_k: [],
+        clock=lambda: datetime(2026, 11, 29, 23, 0, tzinfo=timezone.utc))
+    entries = [{"runtime_config_path": str(tmp_path / "runtime.json"),
+        "run_ids": {"aws": "a", "azure": "b", "gcp": "c"},
+        "cost_inputs_path": str(cost_path)}]
+    stage = {"scope_id": "synthetic-week-scope", "ledger_path": str(ledger_path),
+        "controller_session_id": "synthetic-controller-session"}
+
+    driver._ensure_week_shared_ledger_initialized(entries, stage)
+    driver._ensure_week_shared_ledger_initialized(entries, stage)
+
+    assert initialize_calls == []
+    assert ledger_path.is_file()
+    assert book(ledger_path).inspect() == before
+    missing_path = tmp_path / "missing-week-ledger.json"
+    runtime["ledger"]["path"] = str(missing_path)
+    stage["ledger_path"] = str(missing_path)
+    with pytest.raises(ValueError, match="existing shared ledger"):
+        driver._ensure_week_shared_ledger_initialized(entries, stage)
+    assert not missing_path.exists()
+
+
 def test_week_measurement_failure_with_verified_cleanup_allows_later_slots(tmp_path):
     stage = stage_fixture(tmp_path, slots=2)
     clock = FakeClock()
@@ -753,10 +923,208 @@ def test_week_measurement_failure_with_verified_cleanup_allows_later_slots(tmp_p
 
     driver(clock, launch).run(stage)
     saved = journal(stage)
-    assert set(launched) == {"P0-00", "P1-00", "P0-01", "P1-01"}
+    assert set(launched) == {"P0-00", "P1-00"}
     assert saved["entries"]["P0-00"]["state"] == "failed"
     assert saved["entries"]["P1-00"]["state"] == "complete"
-    assert all(saved["entries"][name]["state"] == "complete" for name in ("P0-01", "P1-01"))
+    assert all(saved["entries"][name]["state"] == "missed" for name in ("P0-01", "P1-01"))
+
+
+@pytest.mark.parametrize("wake_delay,preflight_delay,expected_state", [
+    (0.000369, 2.0, "complete"),
+    (119.0, 2.0, "complete"),
+    (120.000001, 0.0, "missed"),
+    (0.000369, 1200.0, "missed"),
+])
+def test_week_timer_wakeup_tolerance_is_bounded_and_latched_through_preflight(
+        tmp_path, monkeypatch, wake_delay, preflight_delay, expected_state):
+    from cloud_network_benchmark import campaign as campaign_module
+
+    class LateWakeClock(FakeClock):
+        def sleep(self, seconds):
+            self.sleeps.append(seconds)
+            self.current += timedelta(seconds=seconds + wake_delay)
+
+    clock = LateWakeClock()
+    stage = stage_fixture(tmp_path, slots=1)
+    slot = START + timedelta(seconds=10)
+    for entry in stage["entries"]:
+        entry["launch_at"] = slot.isoformat()
+        entry["scheduled_start"] = (slot + timedelta(seconds=1200)).isoformat()
+    stage["minimum_free_bytes"] = 0
+    stage["week_plan_authority_ref"] = {
+        "financial_freshness_policy": {"policy_id": "week-frozen-reviewed-cost-v1"}}
+    monkeypatch.setattr(campaign_module, "_validate_week_plan_authority", lambda *_args: None)
+    launched = []
+    engine = driver(clock, lambda entry, _stage:
+        launched.append((entry["entry_id"], clock.utc_now()))
+        or {"status": "complete", "cleanup_open": False})
+    monkeypatch.setattr(engine, "_refresh_week_financial_state", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(engine, "_reconcile_week_archives", lambda *_args, **_kwargs: None)
+
+    def preflight(_group, _stage, **_kwargs):
+        clock.current += timedelta(seconds=preflight_delay)
+
+    monkeypatch.setattr(engine, "_prepare_week_financial_receipts", preflight)
+    engine.run(stage)
+
+    saved = journal(stage)
+    assert {row["state"] for row in saved["entries"].values()} == {expected_state}
+    assert bool(launched) is (expected_state == "complete")
+    if launched:
+        assert all(instant > slot for _entry_id, instant in launched)
+        assert all(instant < slot + timedelta(seconds=1200) for _entry_id, instant in launched)
+    assert len(launched) in {0, 2}
+
+
+def test_week_resumed_after_original_launch_is_missed_without_wait_window(tmp_path, monkeypatch):
+    from cloud_network_benchmark import campaign as campaign_module
+
+    slot = START + timedelta(seconds=10)
+    clock = FakeClock(current=slot + timedelta(microseconds=369))
+    stage = stage_fixture(tmp_path, slots=1)
+    for entry in stage["entries"]:
+        entry["launch_at"] = slot.isoformat()
+        entry["scheduled_start"] = (slot + timedelta(seconds=120)).isoformat()
+    stage["minimum_free_bytes"] = 0
+    stage["week_plan_authority_ref"] = {
+        "financial_freshness_policy": {"policy_id": "week-frozen-reviewed-cost-v1"}}
+    monkeypatch.setattr(campaign_module, "_validate_week_plan_authority", lambda *_args: None)
+    engine = driver(clock, lambda *_args: pytest.fail("a resumed late slot must not dispatch"))
+    monkeypatch.setattr(engine, "_refresh_week_financial_state", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(engine, "_reconcile_week_archives", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(engine, "_prepare_week_financial_receipts",
+        lambda *_args, **_kwargs: pytest.fail("expired slot must miss before preflight"))
+
+    engine.run(stage)
+
+    saved = journal(stage)
+    assert {row["state"] for row in saved["entries"].values()} == {"missed"}
+    assert clock.sleeps == []
+
+
+def test_week_real_timer_wakeup_dispatches_original_pair_without_provider_calls(tmp_path, monkeypatch):
+    import time
+    from cloud_network_benchmark import campaign as campaign_module
+
+    slot = datetime.now(timezone.utc) + timedelta(seconds=0.5)
+    stage = stage_fixture(tmp_path, slots=1)
+    for entry in stage["entries"]:
+        entry["launch_at"] = slot.isoformat()
+        entry["scheduled_start"] = (slot + timedelta(minutes=2)).isoformat()
+    stage["minimum_free_bytes"] = 0
+    stage["week_plan_authority_ref"] = {
+        "financial_freshness_policy": {"policy_id": "week-frozen-reviewed-cost-v1"}}
+    monkeypatch.setattr(campaign_module, "_validate_week_plan_authority", lambda *_args: None)
+    launched = []
+    engine = CampaignDriver(launch=lambda entry, _stage:
+        launched.append((entry["entry_id"], datetime.now(timezone.utc)))
+        or {"status": "complete", "cleanup_open": False})
+    monkeypatch.setattr(engine, "_refresh_week_financial_state", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(engine, "_reconcile_week_archives", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(engine, "_prepare_week_financial_receipts", lambda *_args, **_kwargs: None)
+
+    started = time.monotonic()
+    engine.run(stage)
+    elapsed = time.monotonic() - started
+
+    saved = journal(stage)
+    assert elapsed >= 0.4
+    assert {row["state"] for row in saved["entries"].values()} == {"complete"}
+    assert len(launched) == 2
+    assert all(instant >= slot for _entry_id, instant in launched)
+    assert all(instant < slot + timedelta(minutes=2) for _entry_id, instant in launched)
+
+
+@pytest.mark.parametrize("reason,expected_later,expected_launches", [
+    ("source_fetch_failed", "complete", {"P0-01", "P1-01"}),
+    ("liability_history_unresolved", "scheduled", set()),
+])
+def test_week_freshness_failure_settles_only_clean_source_miss(tmp_path, monkeypatch,
+        reason, expected_later, expected_launches):
+    from cloud_network_benchmark import campaign as campaign_module
+    from cloud_network_benchmark.week_financial_freshness import FinancialFreshnessBlocked
+
+    stage = stage_fixture(tmp_path, slots=2)
+    stage["week_plan_authority_ref"] = {"synthetic": True}
+    monkeypatch.setattr(campaign_module, "_validate_week_plan_authority", lambda *_args: None)
+    clock = FakeClock()
+    driver = CampaignDriver(clock=clock, sleep=clock.sleep, launch=lambda entry, _stage:
+        {"status": "complete", "cleanup_open": False})
+    monkeypatch.setattr(driver, "_ensure_week_shared_ledger_initialized", lambda *_args: None)
+    def collect_receipts(group, _stage, **_kwargs):
+        if group[0]["entry_id"] == "P0-00":
+            raise FinancialFreshnessBlocked(reason, "synthetic offline source or history failure")
+    monkeypatch.setattr(driver, "_prepare_week_financial_receipts", collect_receipts)
+
+    driver.run(stage)
+    saved = journal(stage)
+    assert saved["entries"]["P0-00"]["state"] == "missed"
+    assert saved["entries"]["P1-00"]["state"] == "missed"
+    assert saved["entries"]["P0-00"]["result"]["cleanup_open"] is False
+    assert saved["entries"]["P0-00"]["result"]["provider_calls"] == 0
+    assert saved["entries"]["P0-00"]["result"]["reservations"] == 0
+    assert {name: saved["entries"][name]["state"] for name in ("P0-01", "P1-01")} == {
+        name: expected_later for name in ("P0-01", "P1-01")}
+    assert {name for name in ("P0-01", "P1-01")
+        if saved["entries"][name]["state"] == "complete"} == expected_launches
+    assert (saved["entries"]["P0-00"].get("blocked_reason") == "financial_state_unresolved") is (
+        reason == "liability_history_unresolved")
+
+
+def test_week_pair_receipt_capacity_debits_first_sibling_from_fresh_quota(tmp_path, monkeypatch):
+    import shutil
+    from cloud_network_benchmark import campaign as campaign_module
+    from cloud_network_benchmark import week_financial_freshness as freshness
+
+    quota_refs = []
+    for index in range(2):
+        path = tmp_path / f"quota-{index}.json"
+        path.write_bytes(b"q" * 100)
+        quota_refs.append({"path": str(path), "sha256": "a" * 64})
+    authority_path = tmp_path / "authority.json"
+    authority_path.write_text(json.dumps({"campaign_entries": [], "validity_utc": {}}))
+    authority_ref = {"path": str(authority_path),
+        "sha256": hashlib.sha256(authority_path.read_bytes()).hexdigest(),
+        "workflow_lifetime_cap_seconds": 1200,
+        "financial_freshness_policy": {"receipt_directory": str(tmp_path / "receipts")}}
+    stage = {"week_plan_authority_ref": authority_ref,
+        "week_replay_quota_refresh_enabled": True}
+    entries = [{"entry_id": "slot-s1", "scenario": "S1", "launch_at": "2026-12-01T10:00:00Z"},
+        {"entry_id": "slot-s3", "scenario": "S3", "launch_at": "2026-12-01T10:00:00Z"}]
+    observations = {entry["entry_id"]: {"ref": quota_refs[index],
+        "payload": {"measured_free_bytes": 600_000}}
+        for index, entry in enumerate(entries)}
+    archive_path = tmp_path / "frozen-quota.json"
+    frozen_payload = {"measured_free_bytes": 10_000_000}
+    archive_path.write_text(json.dumps(frozen_payload))
+    archive = {"maximum_capsule_bytes": 1_000_000,
+        "maximum_archive_bytes": 2_000_000,
+        "controller_quota_free_bytes": 10_000_000,
+        "controller_quota_evidence_path": str(archive_path),
+        "controller_quota_evidence_sha256": hashlib.sha256(archive_path.read_bytes()).hexdigest(),
+        "minimum_controller_free_bytes": 1024}
+    monkeypatch.setattr(campaign_module, "_now", lambda _clock: START)
+    monkeypatch.setattr("cloud_network_benchmark.week_plan_authority.entry_cleanup_horizon",
+        lambda _authority, _entry_id: START + timedelta(hours=1))
+    monkeypatch.setattr(shutil, "disk_usage",
+        lambda _path: type("Usage", (), {"free": 10_000_000})())
+    attempted_receipts = []
+
+    def fake_producer(**kwargs):
+        current = kwargs["current_quota_free_bytes"]
+        freshness._validate_financial_evidence_capacity(retained_bytes=512_000,
+            archive=archive, receipt_directory=tmp_path,
+            current_quota_free_bytes=current)
+        attempted_receipts.append(current)
+        return {"retained_evidence_bytes": 512_000}
+
+    monkeypatch.setattr(freshness, "produce_week_financial_freshness_receipt", fake_producer)
+    driver = CampaignDriver(clock=FakeClock(), sleep=lambda _delay: None,
+        launch=lambda *_args: pytest.fail("capacity preflight must precede provider launch"))
+    with pytest.raises(ValueError, match="available controller user-quota reserve"):
+        driver._prepare_week_financial_receipts(entries, stage,
+            quota_observations=observations)
+    assert attempted_receipts == [599_800]
 
 
 def test_week_rejects_incomplete_or_duplicate_pair_before_launch(tmp_path):
@@ -784,15 +1152,14 @@ def test_week_restart_does_not_launch_a_single_remaining_pair_member(tmp_path):
     path = Path(stage["state_root"]) / stage["stage_id"] / "campaign-journal.json"
     saved = engine._load_or_create_journal(stage, path)
     saved["entries"]["P1-00"]["state"] = "complete"
-    saved["entries"]["P1-00"]["result"] = {"status": "complete", "cleanup_open": False}
     saved["entries"]["P1-00"]["finished_at"] = clock.utc_now().isoformat()
     path.write_text(json.dumps(saved))
     called = []
-    result = driver(clock, lambda entry, _: called.append(entry["entry_id"]) or {"status": "complete", "cleanup_open": False}).run(stage)
-    assert set(called) == {"P0-01", "P1-01"}
+    result = driver(clock, lambda entry, _: called.append(entry["entry_id"]) or {"status": "complete"}).run(stage)
+    assert called == []
     assert result["entries"]["P0-00"]["state"] == "missed"
     assert result["entries"]["P1-00"]["state"] == "complete"
-    assert all(result["entries"][name]["state"] == "complete" for name in ("P0-01", "P1-01"))
+    assert all(result["entries"][name]["state"] == "missed" for name in ("P0-01", "P1-01"))
 
 
 def test_sleeping_controller_that_wakes_after_the_slot_never_launches_backfill(tmp_path):
@@ -1052,8 +1419,7 @@ def test_restart_blocks_all_later_slots_while_archive_validation_is_pending(tmp_
 
     assert launched == []
     assert result["counts"]["archive_pending_validation"] == 1
-    assert result["counts"]["scheduled"] == 1
-    assert result["status"] == "awaiting_operator"
+    assert result["counts"]["missed"] == 1
 
 
 def test_archive_reconciliation_rejects_open_cleanup_and_handwritten_receipt(tmp_path):

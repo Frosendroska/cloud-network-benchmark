@@ -9,7 +9,7 @@ from typing import Callable, List
 from pydantic import Field, model_validator
 
 from .access import AccessFailureEvidence, ConnectionOutput, RemoteActionEvidence, RemoteDeadline, _action, _execute, _identity_references_available, _request, _request_failure, _scrub
-from .bootstrap import BootstrapResult, _acl_matches, _process_identity_command, _process_identity_matches, _unit_log_destinations_match, _unit_environment_matches, _unit_environment_value_matches
+from .bootstrap import BootstrapResult, _acl_matches, _cloud_init_status, _cloud_init_status_accepted, _process_identity_command, _process_identity_matches, _unit_log_destinations_match, _unit_environment_matches, _unit_environment_value_matches
 from .contracts.common import CommandOutcome, StrictModel
 from .contracts.execution import CommandRunner
 
@@ -91,7 +91,7 @@ def _predicate(name: str, stdout: str, connection: ConnectionOutput, prepared: B
     if name in {"ssh-vm-a", "ssh-vm-b"}:
         return True
     if name.startswith("cloud-init"):
-        return stdout.strip().lower() == "status: done" or stdout.strip().lower() == "done"
+        return _cloud_init_status(stdout) in {"complete", "recoverable"}
     if name == "private-icmp":
         return connection.private_ipv4_b in stdout
     if name == "private-tcp":
@@ -132,8 +132,8 @@ def run_readiness(connection: ConnectionOutput, config: ReadinessConfig, runner:
     checks = [
         ("ssh-vm-a", connection.vm_a, ["true"], connection.timeouts.ssh_seconds),
         ("ssh-vm-b", connection.vm_b, ["true"], connection.timeouts.ssh_seconds),
-        ("cloud-init-vm-a", connection.vm_a, ["cloud-init", "status", "--wait"], connection.timeouts.cloud_init_seconds),
-        ("cloud-init-vm-b", connection.vm_b, ["cloud-init", "status", "--wait"], connection.timeouts.cloud_init_seconds),
+        ("cloud-init-vm-a", connection.vm_a, ["cloud-init", "status", "--wait", "--format", "json"], connection.timeouts.cloud_init_seconds),
+        ("cloud-init-vm-b", connection.vm_b, ["cloud-init", "status", "--wait", "--format", "json"], connection.timeouts.cloud_init_seconds),
         ("private-icmp", connection.vm_a, ["ping", "-c", "1", "-W", "1", connection.private_ipv4_b], connection.timeouts.private_path_seconds),
         ("private-tcp", connection.vm_a, ["nc", "-z", "-w", "1", connection.private_ipv4_b, "5201"], connection.timeouts.private_path_seconds),
         ("service-sockperf", connection.vm_b, ["systemctl", "show", f"cnb-{connection.deployment_id}-sockperf", "--property=LoadState,ActiveState,MainPID,ExecStart,StandardOutput,StandardError,Restart"], connection.timeouts.server_seconds),
@@ -163,6 +163,8 @@ def run_readiness(connection: ConnectionOutput, config: ReadinessConfig, runner:
             result = _execute(runner, request)
             actions.append(_action(request.action_id, "ssh", vm, request, result))
             healthy = result.outcome == CommandOutcome.SUCCEEDED and _predicate(name, result.stdout, connection, prepared)
+            if name.startswith("cloud-init"):
+                healthy = _cloud_init_status_accepted(result.stdout, result)
             remaining_after = deadline.remaining(clock, readiness=True)
             if name.startswith("socket-") and healthy:
                 tool = name.removeprefix("socket-")

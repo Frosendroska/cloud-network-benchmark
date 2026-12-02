@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import PurePosixPath
+from datetime import datetime
 from pathlib import Path
 import hashlib
 import re
@@ -8,7 +9,8 @@ from typing import Callable, Dict, Literal, Optional
 
 from pydantic import Field, model_validator
 
-from .common import ArtifactExpectation, ExperimentMode, FailureEvidence, IDENTIFIER_PATTERN, StrictModel, StringEvidence, Evidence, VmRole
+from .common import (ArtifactExpectation, ExperimentMode, FailureEvidence,
+    IDENTIFIER_PATTERN, Provider, StrictModel, StringEvidence, Evidence, VmRole, utc_datetime)
 
 
 def _normalized_relative_path(value: str) -> str:
@@ -107,6 +109,54 @@ class ArtifactRecord(StrictModel):
             raise ValueError("materialized artifact size does not match recorded size")
         if self.sha256.value != digest.hexdigest():
             raise ValueError("materialized artifact hash does not match recorded SHA-256")
+
+
+class SealedPrefixReceipt(StrictModel):
+    """Checkpoint proof for a copied prefix; it never changes ArtifactRecord semantics."""
+
+    schema_version: int = Field(strict=True, ge=1, le=1)
+    checkpoint_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    checkpoint_sequence: int = Field(strict=True, ge=1)
+    run_id: str = Field(pattern=IDENTIFIER_PATTERN)
+    deployment_id: str = Field(pattern=IDENTIFIER_PATTERN)
+    provider: Provider
+    artifact_id: str = Field(pattern=IDENTIFIER_PATTERN)
+    path: str = Field(min_length=1)
+    kind: str = Field(pattern=IDENTIFIER_PATTERN)
+    producer: VmRole
+    source_role: VmRole
+    unit_id: Optional[str] = Field(default=None, pattern=IDENTIFIER_PATTERN)
+    artifact_record_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    source_path: str = Field(min_length=2)
+    source_offset: int = Field(strict=True, ge=1)
+    source_prefix_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    copied_size_bytes: int = Field(strict=True, ge=1)
+    copied_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    command_action_ids: list[str] = Field(min_length=1)
+    copy_started_at: datetime
+    copy_finished_at: datetime
+
+    @model_validator(mode="after")
+    def exact_prefix_identity(self):
+        _normalized_relative_path(self.path)
+        source = PurePosixPath(self.source_path)
+        if (not self.source_path.startswith("/") or source.as_posix() != self.source_path
+                or ".." in source.parts):
+            raise ValueError("sealed prefix source path must be normalized absolute POSIX")
+        if self.source_offset != self.copied_size_bytes:
+            raise ValueError("sealed prefix source offset must equal reconstructed prefix size")
+        if self.producer != self.source_role:
+            raise ValueError("sealed prefix source role must match the original artifact producer")
+        if (len(set(self.command_action_ids)) != len(self.command_action_ids)
+                or any(not re.fullmatch(IDENTIFIER_PATTERN, item) for item in self.command_action_ids)):
+            raise ValueError("sealed prefix command references must be unique action IDs")
+        started = utc_datetime(self.copy_started_at)
+        finished = utc_datetime(self.copy_finished_at)
+        if finished < started:
+            raise ValueError("sealed prefix copy interval is reversed")
+        object.__setattr__(self, "copy_started_at", started)
+        object.__setattr__(self, "copy_finished_at", finished)
+        return self
 
 
 class ArtifactLayout(StrictModel):
