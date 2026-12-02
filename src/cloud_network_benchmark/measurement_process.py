@@ -13,6 +13,8 @@ from typing import BinaryIO, Callable, Mapping, Optional, Protocol, Sequence
 
 from .contracts import CommandOutcome, CommandRequest, CommandResult
 
+_EVENT_RECHECK_SECONDS = 0.1
+
 
 class MeasurementClock(Protocol):
     def monotonic(self) -> float: ...
@@ -247,7 +249,10 @@ class LocalMeasurementProcesses:
         if timeout <= 0:
             return None
         try:
-            return self._events.get(timeout=timeout)
+            # A child exit event is queued before its watcher thread returns.
+            # If poll() sees that thread still alive, the next poll must not
+            # sleep through the entire guest deadline with no further event.
+            return self._events.get(timeout=min(timeout, _EVENT_RECHECK_SECONDS))
         except queue.Empty:
             return None
 
