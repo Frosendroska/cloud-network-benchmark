@@ -1843,8 +1843,16 @@ def test_remote_f04_collector_is_started_and_stopped_by_exact_guest_process_iden
         def run(self, request):
             self.requests.append(request)
             if request.action_id.startswith("f09-diagnostics-start-"):
+                import shlex
                 assert "setsid python3" in request.argv[-1]
                 assert "process_group" in request.argv[-1] and "/proc/sys/kernel/random/boot_id" in request.argv[-1]
+                remote = shlex.split(request.argv[-1])
+                shell_tokens = shlex.split(remote[2])
+                code_index = next(index for index in range(len(shell_tokens) - 2)
+                    if shell_tokens[index:index + 2] == ["python3", "-c"])
+                python_code = shell_tokens[code_index + 2]
+                compile(python_code, "remote-diagnostics-process-record", "exec")
+
                 return result(request.action_id, json.dumps({"pid": 4321, "process_group": 4321,
                     "boot_id": boot_id, "start_ticks": 7654}))
             if request.action_id.startswith("f09-diagnostics-stop-"):
@@ -1878,6 +1886,51 @@ def test_remote_f04_collector_is_started_and_stopped_by_exact_guest_process_iden
     assert closure.outcome["state"] == "interrupted" and len(closure.outcome["closed_paths"]) == 3
     assert [item.action_id.split("-")[2] for item in runner.requests if item.action_id.startswith("f09-diagnostics-")] == [
         "mkdir", "helper", "context", "start", "stop", "outcome"]
+
+
+def test_remote_f04_collector_start_failure_retains_bounded_failed_action(tmp_path):
+    import json
+    from cloud_network_benchmark.lifecycle_adapters import start_remote_diagnostics
+    from cloud_network_benchmark.lifecycle_cli import _measurement_failure_projection
+    from cloud_network_benchmark.lifecycle_remote import _measurement_failure_outcome
+    from tests.fixtures.f02r.support import connection, deadline, result
+    from tests.integration.test_diagnostics_collection import seed
+
+    connected = connection(tmp_path)
+    metadata = seed("vm_b")
+    metadata["deployment_id"] = connected.deployment_id
+    context = {"deployment_id": connected.deployment_id, "vm_role": "vm_b", "provider": "aws",
+        "interface": "eth0", "output_root": "/var/lib/cnb/work", "duration_seconds": 60,
+        "metadata_seed": metadata}
+
+    class Runner:
+        def __init__(self): self.requests = []
+        def run(self, request):
+            self.requests.append(request)
+            if request.action_id.startswith("f09-diagnostics-start-"):
+                return result(request.action_id, success=False,
+                    stderr="SyntaxError: collector start failed; AWS_SESSION_TOKEN=synthetic-secret")
+            return result(request.action_id)
+
+    runner = Runner()
+    try:
+        start_remote_diagnostics(connected, context, runner=runner,
+            remote_root=f"/var/lib/cnb/control/{connected.deployment_id}", deadline=deadline(), clock=lambda:100)
+    except RuntimeError as exc:
+        stage = _measurement_failure_outcome(exc)
+    else:
+        raise AssertionError("failed production collector start must remain a failed measurement")
+
+    projection = _measurement_failure_projection("synthetic-run-aws", "aws", stage)
+    serialized = json.dumps(projection)
+    assert len(runner.requests) == 4
+    assert stage.succeeded is False
+    assert projection["commands"][0]["action_id"].startswith("f09-diagnostics-start-")
+    assert projection["commands"][0]["exit_code"] == 1
+    assert "SyntaxError" in projection["commands"][0]["diagnostic"]
+    assert "synthetic-secret" not in serialized
+    assert connected.vm_b.host not in serialized
+    assert "StrictHostKeyChecking" not in serialized
 
 
 def test_vm_b_listener_closure_stops_selected_systemd_units_and_observes_closed_logs(tmp_path):
@@ -1920,6 +1973,112 @@ def test_vm_b_listener_closure_fails_closed_when_unit_is_still_active(tmp_path):
     assert len(closure.failures) == 2
 
 
+def test_vm_b_listener_terminal_states_require_exact_saved_process_absence(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    from datetime import datetime, timezone
+    from pathlib import Path
+    import pytest
+    from cloud_network_benchmark.bootstrap import ListenerObservation
+    from cloud_network_benchmark.lifecycle_adapters import stop_vm_b_listeners
+    from tests.fixtures.f02r.support import connection, deadline, result
+
+    if not Path("/proc/sys/kernel/random/boot_id").is_file():
+        pytest.skip("listener process identity regression requires Linux /proc")
+    connected = connection(tmp_path)
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    processes = {}
+    saved = []
+    for tool, port in (("sockperf", 11111), ("iperf3", 5201)):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        processes[tool] = process
+        stat = Path(f"/proc/{process.pid}/stat").read_text()
+        start_ticks = int(stat[stat.rfind(")") + 2:].split()[19])
+        saved.append(ListenerObservation(role="vm_b", tool=tool, address=connected.private_ipv4_b,
+            protocol="udp" if tool == "sockperf" else "tcp", port=port,
+            unit=f"cnb-{connected.deployment_id}-{tool}", binary_path=f"/var/lib/cnb/install/bin/{tool}",
+            stdout_path=f"/var/lib/cnb/work/server-logs/{tool}.log",
+            stderr_path=f"/var/lib/cnb/work/server-logs/{tool}.err",
+            allowed_source=f"{connected.private_ipv4_a}/32", state="active", pid=process.pid,
+            boot_id=boot_id, start_ticks=start_ticks))
+
+    class Runner:
+        def __init__(self, absence_payloads=None):
+            self.requests = []
+            self.absence_payloads = absence_payloads or {}
+        def run(self, request):
+            self.requests.append(request)
+            aid = request.action_id
+            if aid.startswith("f09-listener-stop-"):
+                tool = aid.rsplit("-", 1)[-1]
+                if processes[tool].poll() is None:
+                    processes[tool].terminate()
+                    processes[tool].wait(timeout=3)
+                return result(aid)
+            if aid.startswith("f09-listener-exit-"):
+                if aid.endswith("-sockperf"):
+                    return result(aid, "LoadState=not-found\nActiveState=inactive\nMainPID=0\nInactiveEnterTimestamp= \n")
+                return result(aid, "LoadState=loaded\nActiveState=failed\nMainPID=0\nInactiveEnterTimestamp=Fri 2026-11-27 12:18:04 UTC\n")
+            if aid.startswith("f09-listener-closure-clock-"):
+                return result(aid, datetime.now(timezone.utc).isoformat() + "\n")
+            if aid.startswith("f09-listener-process-absence-"):
+                tool = aid.rsplit("-", 1)[-1]
+                if tool in self.absence_payloads:
+                    return result(aid, json.dumps(self.absence_payloads[tool]))
+                import shlex
+                remote = shlex.split(request.argv[-1])
+                observed = subprocess.run([sys.executable, *remote[1:]], capture_output=True,
+                    text=True, timeout=3)
+                return result(aid, observed.stdout, success=observed.returncode == 0,
+                    stderr=observed.stderr)
+            raise AssertionError(f"unexpected listener command {aid}")
+
+    try:
+        runner = Runner()
+        closure = stop_vm_b_listeners(connected, runner=runner, deadline=deadline(),
+            expected_listeners=saved, clock=lambda: 100)
+        assert closure.closed and not closure.failures
+        assert closure.observations["sockperf"]["closure_timestamp_basis"] == "authenticated_guest_utc_after_saved_process_and_unit_cgroup_absence"
+        assert closure.observations["iperf3"]["ActiveState"] == "failed"
+        assert {row.action_id for row in closure.actions if "process-absence" in row.action_id} == {
+            f"f09-listener-process-absence-{connected.deployment_id}-sockperf",
+            f"f09-listener-process-absence-{connected.deployment_id}-iperf3"}
+        for request in runner.requests:
+            if request.action_id.startswith("f09-listener-process-absence-"):
+                import shlex
+                remote = shlex.split(request.argv[-1])
+                assert remote[:2] == ["python3", "-c"]
+                compile(remote[2], "production-listener-absence-check", "exec")
+        for tool in ("sockperf", "iperf3"):
+            absence = next(row for row in closure.actions
+                if row.action_id == f"f09-listener-process-absence-{connected.deployment_id}-{tool}")
+            checked_at = datetime.fromisoformat(absence.result["finished_at"].replace("Z", "+00:00"))
+            closed_at = datetime.fromisoformat(closure.observations[tool]["closed_at_utc"])
+            assert closed_at >= checked_at and closed_at.microsecond > 0
+        missing_identity = stop_vm_b_listeners(connected, runner=Runner(), deadline=deadline(),
+            expected_listeners=(), clock=lambda: 100)
+        assert not missing_identity.closed
+        assert any("identity is unavailable" in reason for reason in missing_identity.failures)
+        for state, observed_boot, observed_start in (
+                ("present", boot_id, saved[0].start_ticks),
+                ("pid_reused", boot_id, saved[0].start_ticks + 1),
+                ("boot_mismatch", "0" * 36, None)):
+            payloads = {tool: {"state": state, "boot_id": observed_boot,
+                "pid": saved[index].pid, "start_ticks": observed_start,
+                "binary_path": saved[index].binary_path, "cgroup_state": "empty"}
+                for index, tool in enumerate(("sockperf", "iperf3"))}
+            rejected = stop_vm_b_listeners(connected, runner=Runner(payloads), deadline=deadline(),
+                expected_listeners=saved, clock=lambda: 100)
+            assert not rejected.closed, state
+    finally:
+        for process in processes.values():
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=3)
+
+
 def test_remote_workspace_inventory_is_hash_bound_bounded_and_symlink_failing(tmp_path):
     import ast
     import hashlib
@@ -1946,6 +2105,68 @@ def test_remote_workspace_inventory_is_hash_bound_bounded_and_symlink_failing(tm
     malformed = Runner([{**rows[0], "sha256":"bad"}])
     rejected = inventory_remote_workspace(connected, role="vm_a", workspace="/var/lib/cnb/work",
         runner=malformed, deadline=deadline(), clock=lambda:100)
+    assert rejected.files == () and rejected.failures
+
+
+def test_remote_inventory_scopes_real_venv_workspace_to_declared_artifacts(tmp_path):
+    import hashlib
+    import json
+    import subprocess
+    import sys
+    from datetime import datetime, timezone
+    from cloud_network_benchmark.contracts.artifacts import ArtifactInput
+    from cloud_network_benchmark.contracts.execution import CommandResult
+    from cloud_network_benchmark.lifecycle_adapters import inventory_remote_workspace
+    from tests.fixtures.f02r.support import connection, deadline
+
+    connected = connection(tmp_path)
+    workspace = tmp_path / "guest-workspace"
+    native = workspace / "measurements" / "unit-1" / "sockperf.stdout.log"
+    native.parent.mkdir(parents=True)
+    native.write_bytes(b"native result\n")
+    venv = workspace / "runtime" / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)],
+        check=True, capture_output=True, text=True)
+    assert any(path.is_symlink() for path in venv.rglob("*"))
+    expected = {"path": "measurements/unit-1/sockperf.stdout.log",
+        "size_bytes": len(native.read_bytes()), "sha256": hashlib.sha256(native.read_bytes()).hexdigest()}
+
+    class LocalProductionCommandRunner:
+        def __init__(self): self.requests = []
+        def run(self, request):
+            self.requests.append(request)
+            completed = subprocess.run(["sh", "-c", request.argv[-1]],
+                capture_output=True, text=True, timeout=request.timeout_seconds)
+            now = datetime.now(timezone.utc)
+            return CommandResult(action_id=request.action_id,
+                outcome="succeeded" if completed.returncode == 0 else "failed",
+                started_at=now, finished_at=now, duration_seconds=0,
+                exit_code=completed.returncode, stdout=completed.stdout, stderr=completed.stderr)
+
+    declarations = [ArtifactInput(artifact_id="unit-1-sockperf-stdout",
+        path=expected["path"], kind="sockperf-log", producer="vm_a", unit_id="unit-1",
+        expectation="required")]
+    runner = LocalProductionCommandRunner()
+    scoped = inventory_remote_workspace(connected, role="vm_a", workspace=str(workspace),
+        runner=runner, deadline=deadline(), clock=lambda:100, declarations=declarations)
+    assert scoped.failures == () and scoped.files == (expected,)
+    assert "runtime/venv" not in json.dumps(scoped.files)
+    assert runner.requests[0].action_id.startswith("f09-inventory-")
+
+    # The legacy full-tree contract remains strict and exposes the actual venv links.
+    full_scan = inventory_remote_workspace(connected, role="vm_a", workspace=str(workspace),
+        runner=runner, deadline=deadline(), clock=lambda:100)
+    assert full_scan.files == () and full_scan.failures
+
+    outside = tmp_path / "foreign-native.log"
+    outside.write_text("foreign", encoding="utf-8")
+    escaped = workspace / "measurements" / "unit-1" / "unexpected.log"
+    escaped.symlink_to(outside)
+    symlink_declaration = ArtifactInput(artifact_id="unit-1-unexpected",
+        path="measurements/unit-1/unexpected.log", kind="native", producer="vm_a",
+        unit_id="unit-1", expectation="optional")
+    rejected = inventory_remote_workspace(connected, role="vm_a", workspace=str(workspace),
+        runner=runner, deadline=deadline(), clock=lambda:100, declarations=[symlink_declaration])
     assert rejected.files == () and rejected.failures
 
 

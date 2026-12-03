@@ -68,8 +68,8 @@ def test_failed_prepare_aborts_ready_barrier_before_siblings_wait(tmp_path, monk
     revision = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
         check=True, capture_output=True, text=True).stdout.strip()
     providers = ("aws", "azure", "gcp")
-    participant_rows = [{"entry_id": "CAL-S1", "provider": name, "run_id": f"run-{name}"}
-        for name in providers]
+    participant_rows = [{"entry_id": entry, "provider": name, "run_id": f"{prefix}{name}"}
+        for entry, prefix in (("V-S1", "run-"), ("V-S3", "peer-")) for name in providers]
     spec = {"schema_version": 1, "barrier_id": f"prepare-failure-{int(raises)}",
         "barrier_root": str(tmp_path / "barrier"), "participants": participant_rows,
         "start_policy": "all_ready", "execution_window": {
@@ -82,12 +82,12 @@ def test_failed_prepare_aborts_ready_barrier_before_siblings_wait(tmp_path, monk
             deployment_id=f"deployment-{provider}", config_id=f"config-{provider}",
             experiment_id="experiment", config_provenance=SimpleNamespace(
                 implementation_git_commit=SimpleNamespace(value=revision)),
-            resolved_observation=SimpleNamespace(provider=provider, mode="calibration",
+            resolved_observation=SimpleNamespace(provider=provider, mode="acceptance",
                 config_id=f"config-{provider}", experiment_id="experiment", schedule_entry=None))
         children[provider] = child
         refs.append(SimpleNamespace(provider=provider, result_path=str(tmp_path)))
     parent = SimpleNamespace(child_runs=refs)
-    campaign = SimpleNamespace(selected_providers=providers, mode="calibration")
+    campaign = SimpleNamespace(selected_providers=providers, mode="acceptance")
     class Ledger:
         controller_session_id = "session"
         def inspect(self):
@@ -110,8 +110,7 @@ def test_failed_prepare_aborts_ready_barrier_before_siblings_wait(tmp_path, monk
         return exact_failure
     monkeypatch.setattr(lifecycle_adapters, "prepare_remote_pair", fail)
     stages = build_provider_remote_stages(provider="aws", campaign=campaign, parent=parent,
-        children=children, runtime={"workflow_profile": "all_cloud_calibration_v1",
-            "measurement_start_barrier": spec, "observer": {"entry_id": "CAL-S1"},
+        children=children, runtime={"measurement_start_barrier": spec, "observer": {"entry_id": "V-S1"},
             "allowance": SimpleNamespace(readiness_seconds=100, cleanup_seconds=10),
             "access": {"bootstrap": object(), "readiness": object(), "timeouts": object(),
                 "guest_remote_root": "/var/lib/cnb"}},
