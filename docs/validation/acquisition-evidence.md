@@ -374,3 +374,30 @@ validation and `git diff --check` exited 0. The exact pinned Sockperf source ban
 inspected in the zero-fuzz patch proof checkout (`src/sockperf.cpp:370`; `src/defs.h:286`); both
 packaged native patches again reverse-applied and reapplied with `--fuzz=0`, all four operations
 exiting 0. No native compilation/help, cloud, SSH, credentials, or benchmark traffic was run.
+
+## Post-omit interval boundary correction (2026-11-29)
+
+The exact reset defect is in the pinned iperf source: `iperf_reset_stats` resets received bytes,
+interval counters and `rp->start_time`, but leaves `rp->end_time` at the old pre-omit boundary.
+Because `iperf_stats_callback` uses the last retained interval plus `rp->end_time` as the next
+interval start, clamping JSON offsets to the new `start_time` disagreed with the old-boundary
+`interval_duration`. The updated packaged patch sets `rp->end_time = now` at reset as well. It
+preserves historical interval records and existing byte accounting and changes no parser behavior,
+workload, duration, CLI, native file grammar, or tool version.
+
+The public archive SHA remains
+`d6b4d2c7b20157c5b7fbd2de66f22bd3428958b5f2e28899151b6e22745886fe`; the refreshed complete
+iperf patch SHA is
+`4ba28124ead0a6aa6c82f07aea47584bef9825623f5a79700c68cd23ccf4588a`. The existing
+`CNB_ACQ_V1` observation semantics remain `iperf-3.17.1-stats-v1`; the patch's functional reporting
+correction is bound through the source/build patch digest, not mislabeled as instrumentation-only.
+The prior hash table and evidence above describe the earlier frozen patch and build. New source
+builds and prebuilt receipts must use this refreshed pin; old sources remain valid for their old
+evidence.
+
+Before/after native acceptance is a separate Root-owned Linux step. Use localhost only, `-t 10
+-O 5`, one stream and four streams per binary; retain the native server JSONL, client JSON and
+`CNB_ACQ_V1` observations. Compare post-omit JSON offsets with the interval's native seconds at the
+JSON's display precision and corroborate all receiver interval boundaries and bytes against V1.
+Record observed coverage and final summary bytes separately from the sum of closed interval bytes.
+This source patch application check is not a compile or native execution result.

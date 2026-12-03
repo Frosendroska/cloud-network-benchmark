@@ -10,9 +10,10 @@ from threading import Lock
 from typing import Any, Mapping
 
 
-def _failure(message: str, occurred_at: datetime, category: str) -> Any:
+def _failure(message: str, occurred_at: datetime, category: str, *, details: Mapping[str, Any] | None = None) -> Any:
     from .contracts.common import FailureEvidence
-    return FailureEvidence(category=category, message=message, occurred_at=occurred_at)
+    return FailureEvidence(category=category, message=message, occurred_at=occurred_at,
+        details=dict(details or {}))
 
 
 def _value(value: Any) -> Any:
@@ -195,6 +196,10 @@ def _sync_manifest(*, parent_path: Path, child_path: Path, root: Path, child: An
         update_child_evidence, update_child_execution, update_child_runtime_evidence)
     current = ChildRunManifest.model_validate_json(child_path.read_text(encoding="utf-8"))
     stage_times = result.stage_times
+    def replay_event_at(original_at):
+        """Append a replay projection event after the saved manifest history."""
+        return max(original_at, current.updated_at)
+
     terminal_at = max((value["finished_at"] for value in stage_times.values()),
         default=evaluated_at)
     creation = stage_times.get("create")
@@ -202,8 +207,10 @@ def _sync_manifest(*, parent_path: Path, child_path: Path, root: Path, child: An
     if execution == ExecutionState.INITIALIZED and result.primary_failure:
         execution = ExecutionState.FAILED
     if execution == ExecutionState.PROVISION_READY and current.execution_state == ExecutionState.INITIALIZED:
+        original_at = creation["finished_at"] if creation else evaluated_at
         current = update_child_execution(child_path, ExecutionState.PROVISION_READY,
-            creation["finished_at"] if creation else evaluated_at, parent_manifest_path=parent_path)
+            replay_event_at(original_at), parent_manifest_path=parent_path,
+            actual_occurred_at=original_at)
     elif execution == ExecutionState.FAILED:
         if current.execution_state not in {ExecutionState.FAILED, ExecutionState.INTERRUPTED}:
             stage = next((name for name in ("protect", "claim", "create", "prepare", "stabilize", "measure", "close", "retrieve")
@@ -212,43 +219,74 @@ def _sync_manifest(*, parent_path: Path, child_path: Path, root: Path, child: An
             provider = getattr(child.provider, "value", child.provider)
             cause = result.primary_failure or f"{provider} lifecycle failed"
             observed_failure = getattr(result.values.get("protect"),"failure",None)
-            failure = observed_failure or _failure(cause, observed_at, "lifecycle_failure")
+            failure = observed_failure
+            if failure is None:
+                prepare_outcome = result.values.get("prepare")
+                if prepare_outcome is not None:
+                    from .lifecycle_cli import _prepare_failure_projection
+                    provider = getattr(child.provider, "value", child.provider)
+                    prepare_evidence = _prepare_failure_projection(child.run_id, provider, prepare_outcome)
+                else:
+                    prepare_evidence = None
+                from .lifecycle_cli import _close_failure_projection
+                close_evidence = _close_failure_projection(child.run_id, provider,
+                    result.values.get("close"))
+                failure = _failure(cause, observed_at, "lifecycle_failure",
+                    details=({"prepare_failure_evidence": prepare_evidence}
+                        if prepare_evidence is not None else {})
+                        | ({"close_failure_evidence": close_evidence}
+                            if close_evidence is not None else {}))
             if observed_failure is not None:
                 observed_at = observed_failure.occurred_at
+            # Replayed lifecycle evidence describes the original outcome, while
+            # the manifest may already contain later reconciliation events.
+            # Preserve the original occurrence in failure/timing fields and
+            # place only the appended transition at the manifest high-water mark.
             target = ExecutionState.INTERRUPTED if result.interrupted else ExecutionState.FAILED
-            current = update_child_execution(child_path, target, observed_at, failure,
-                parent_manifest_path=parent_path)
+            current = update_child_execution(child_path, target, replay_event_at(observed_at), failure,
+                parent_manifest_path=parent_path, actual_occurred_at=observed_at)
     elif execution == ExecutionState.SUCCEEDED:
         if current.execution_state == ExecutionState.INITIALIZED:
             create_at = stage_times["create"]["finished_at"]
             current = update_child_execution(child_path, ExecutionState.PROVISION_READY,
-                create_at, parent_manifest_path=parent_path)
+                replay_event_at(create_at), parent_manifest_path=parent_path, actual_occurred_at=create_at)
             guest = _guest_from(result)
             run_at = guest.guest_started_at if guest is not None else stage_times["measure"]["started_at"]
             current = update_child_execution(child_path, ExecutionState.RUNNING,
-                run_at, parent_manifest_path=parent_path)
+                replay_event_at(run_at), parent_manifest_path=parent_path, actual_occurred_at=run_at)
+            collecting_at = stage_times["close"]["started_at"]
             current = update_child_execution(child_path, ExecutionState.COLLECTING,
-                stage_times["close"]["started_at"], parent_manifest_path=parent_path)
+                replay_event_at(collecting_at), parent_manifest_path=parent_path,
+                actual_occurred_at=collecting_at)
+            validating_at = stage_times["retrieve"]["finished_at"]
             current = update_child_execution(child_path, ExecutionState.VALIDATING,
-                stage_times["retrieve"]["finished_at"], parent_manifest_path=parent_path)
+                replay_event_at(validating_at), parent_manifest_path=parent_path,
+                actual_occurred_at=validating_at)
 
     cleanup_state = CleanupState(result.cleanup_state)
     cleanup = stage_times.get("cleanup")
     if cleanup and current.cleanup_state == CleanupState.NOT_STARTED:
+        # Original cleanup times can predate a later reconciliation. Replay the
+        # state transition at the manifest high-water mark without rewriting
+        # the provider's saved stage times.
+        cleanup_started_at = cleanup["started_at"]
         current = update_child_cleanup(child_path, CleanupState.ATTEMPTED,
-            cleanup["started_at"], parent_manifest_path=parent_path)
+            replay_event_at(cleanup_started_at), parent_manifest_path=parent_path)
         if cleanup_state == CleanupState.SUCCEEDED:
+            cleanup_finished_at = cleanup["finished_at"]
             current = update_child_cleanup(child_path, CleanupState.SUCCEEDED,
-                cleanup["finished_at"], parent_manifest_path=parent_path)
+                replay_event_at(cleanup_finished_at), parent_manifest_path=parent_path)
         elif cleanup_state == CleanupState.FAILED:
             provider = getattr(child.provider, "value", child.provider)
+            cleanup_finished_at = cleanup["finished_at"]
             current = update_child_cleanup(child_path, CleanupState.FAILED,
-                cleanup["finished_at"], _failure(f"{provider} cleanup failed",
-                    cleanup["finished_at"], "cleanup_failure"), parent_manifest_path=parent_path)
+                replay_event_at(cleanup_finished_at), _failure(f"{provider} cleanup failed",
+                    cleanup_finished_at, "cleanup_failure"), parent_manifest_path=parent_path)
 
     if execution == ExecutionState.SUCCEEDED and current.execution_state == ExecutionState.VALIDATING:
         current = update_child_execution(child_path, ExecutionState.SUCCEEDED,
-            terminal_at, parent_manifest_path=parent_path)
+            replay_event_at(terminal_at), parent_manifest_path=parent_path,
+            actual_occurred_at=terminal_at)
 
     commands, timings = [], []
     guest = _guest_from(result)
@@ -321,7 +359,7 @@ def _sync_manifest(*, parent_path: Path, child_path: Path, root: Path, child: An
 
 
 def _validator_input(*, parent: Any, parent_path: Path, child: Any, child_path: Path,
-                     root: Path, result: Any, reservation: Any) -> Any:
+                     root: Path, repository_root: Path, result: Any, reservation: Any) -> Any:
     from .contracts.common import Evidence, IdentityContext, VmRole
     from .contracts.measurements import CommandEvidence, DiagnosticSample, MeasurementTiming, VmMetadata
     from .contracts.validation import ValidatorInput
@@ -401,8 +439,16 @@ def _validator_input(*, parent: Any, parent_path: Path, child: Any, child_path: 
             else:
                 clock_mappings.extend(parsed)
     receiver_commands = list(getattr(remote, "receiver_command_evidence", ()) or ())
-    resolved_path = root / child.config_provenance.resolved_snapshot_path
-    config_path = root / child.config_provenance.snapshot_path
+    def snapshot_path(value: str) -> Path:
+        path = Path(value)
+        if path.is_absolute():
+            return path
+        # Manifest snapshot paths are repository relative when the result tree
+        # lives inside the owning checkout, and result relative otherwise.
+        repository_path = repository_root / path
+        return repository_path if repository_path.is_file() else root / path
+    resolved_path = snapshot_path(child.config_provenance.resolved_snapshot_path)
+    config_path = snapshot_path(child.config_provenance.snapshot_path)
     schedule_path = (Evidence[str](value=str(root / "schedule.csv"))
         if child.schedule_entry.value is not None and child.config_provenance.schedule_sha256.value
         else Evidence[str](unavailable_reason="no schedule row supplied"))
@@ -470,7 +516,7 @@ def finalize_production_batch(*, parent_path: Path, children: Mapping[str, Any],
             child = _sync_manifest(parent_path=parent_path, child_path=child_path,
                 root=root, child=child, result=result, reservation=reservation, evaluated_at=fixed_at)
         value, builds, receiver_commands, clock_mappings = _validator_input(parent=parent, parent_path=parent_path, child=child,
-            child_path=child_path, root=root, result=result, reservation=reservation)
+            child_path=child_path, root=root, repository_root=repository_root, result=result, reservation=reservation)
         value = ValidatorInput.model_validate(value.model_dump(mode="python"))
         from .lifecycle_bundle import bind_retrieved_acquisition_sources
         from .contracts.common import Evidence, StringEvidence

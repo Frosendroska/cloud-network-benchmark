@@ -32,6 +32,81 @@ def test_runtime_config_requires_exact_provider_selection(tmp_path):
         load_runtime_config(path, selected_providers={"gcp"})
 
 
+def test_profile_review_timeout_is_source_configured_finite_and_keeps_legacy_default():
+    from cloud_network_benchmark.lifecycle_runtime import _plan_review_timeout_seconds
+
+    assert _plan_review_timeout_seconds({}, "all_cloud_acceptance_v1") == 50
+    assert _plan_review_timeout_seconds({"plan_review_timeout_seconds": 120},
+        "all_cloud_acceptance_v1") == 120
+    assert _plan_review_timeout_seconds({}, None) == 0
+    assert _plan_review_timeout_seconds({"plan_review_timeout_seconds": 30}, None) == 30
+    for value in (0, 601, 120.0, True, "120"):
+        with pytest.raises(ValueError, match="plan_review_timeout_seconds"):
+            _plan_review_timeout_seconds({"plan_review_timeout_seconds": value},
+                "all_cloud_acceptance_v1")
+
+
+def test_archive_staging_readiness_requires_writable_real_directory_and_original_headroom(tmp_path, monkeypatch):
+    import tempfile
+    from types import SimpleNamespace
+    import cloud_network_benchmark.lifecycle_runtime as lifecycle_runtime
+
+    staging = tmp_path / "staging"
+    staging.mkdir(mode=0o700)
+    sink = {"staging_directory": str(staging), "maximum_staging_bytes": 1024,
+        "minimum_controller_free_bytes": 512, "controller_quota_free_bytes": 4096}
+    lifecycle_runtime._validate_archive_staging_readiness(sink)
+    assert list(staging.iterdir()) == []
+
+    missing = {**sink, "staging_directory": str(tmp_path / "missing")}
+    with pytest.raises(ValueError, match="unavailable"):
+        lifecycle_runtime._validate_archive_staging_readiness(missing)
+    link = tmp_path / "staging-link"
+    link.symlink_to(staging, target_is_directory=True)
+    with pytest.raises(ValueError, match="unavailable"):
+        lifecycle_runtime._validate_archive_staging_readiness({**sink, "staging_directory": str(link)})
+    with pytest.raises(OSError, match="original part and headroom bound"):
+        lifecycle_runtime._validate_archive_staging_readiness({**sink, "controller_quota_free_bytes": 1535})
+
+    monkeypatch.setattr(lifecycle_runtime.shutil, "disk_usage",
+        lambda _path: SimpleNamespace(free=1535))
+    with pytest.raises(OSError, match="original part and headroom bound"):
+        lifecycle_runtime._validate_archive_staging_readiness(sink)
+    monkeypatch.undo()
+
+    def denied_probe(**_kwargs):
+        raise PermissionError("synthetic read-only staging root")
+    monkeypatch.setattr(tempfile, "mkstemp", denied_probe)
+    with pytest.raises(OSError, match="readiness failed: PermissionError"):
+        lifecycle_runtime._validate_archive_staging_readiness(sink)
+
+
+def test_build_runtime_checks_archive_staging_before_constructing_ledger(tmp_path):
+    from types import SimpleNamespace
+    from cloud_network_benchmark.lifecycle_runtime import build_runtime
+
+    campaign = SimpleNamespace(selected_providers=["aws"], mode="acceptance")
+    child = SimpleNamespace(execution_state="initialized", mode="acceptance")
+    runtime = {"providers": {"aws": {}}, "ledger": {"path": str(tmp_path / "ledger.json"),
+        "scope_id": "thesis-primary"}, "archive_sink": {"staging_directory": str(tmp_path / "missing"),
+        "maximum_staging_bytes": 1024, "minimum_controller_free_bytes": 512,
+        "controller_quota_free_bytes": 4096}}
+    with pytest.raises(ValueError, match="staging directory is unavailable"):
+        build_runtime(campaign=campaign, parent=SimpleNamespace(), children={"aws": child},
+            costs=SimpleNamespace(), runtime=runtime, controller_session_id="test",
+            runner=SimpleNamespace(), clock=SimpleNamespace(), private_root=tmp_path)
+    assert not (tmp_path / "ledger.json").exists()
+
+
+def test_post_provision_remainder_uses_only_the_original_reserved_components():
+    from cloud_network_benchmark.lifecycle_runtime import _post_provision_seconds
+    allowance = WorkflowAllowance(registration_seconds=10, provision_seconds=20,
+        readiness_seconds=30, stabilization_seconds=40, measurement_seconds=50,
+        measurement_shutdown_seconds=5, retrieval_seconds=15, cleanup_seconds=25,
+        source_id="synthetic-test", provider_leads_seconds={"aws": 1})
+    assert _post_provision_seconds(allowance) == 165
+
+
 def test_f11_request_uses_initialized_child_ids_and_exact_cost_rows(repository_root, tmp_path):
     campaign, _ = resolve_campaign(repository_root / "configs/tests/exp-900-single-provider.yaml",
                                    repository_root)
@@ -90,6 +165,29 @@ def test_f11_request_uses_initialized_child_ids_and_exact_cost_rows(repository_r
     assert blocked.outstanding_cleanup is True
 
 
+def test_f11_request_rounds_complete_provider_liabilities_before_aggregation():
+    from decimal import ROUND_CEILING
+    from cloud_network_benchmark.admission import rounded_provider_cost_total
+
+    raw = {
+        "aws": "1.9002126961554286",
+        "azure": "3.7598114621877015",
+        "gcp": "1.8983905148983125",
+    }
+    rows = {provider: {"components": {"complete": {"amount_usd": value}}}
+        for provider, value in raw.items()}
+    total = rounded_provider_cost_total(rows)
+    assert total == Decimal("7.5586")
+    per_entry = {provider: rounded_provider_cost_total({provider: row})
+        for provider, row in rows.items()}
+    four_fixed_slots = {provider: value * 4 for provider, value in per_entry.items()}
+    assert four_fixed_slots == {"aws": Decimal("7.6012"),
+        "azure": Decimal("15.0396"), "gcp": Decimal("7.5936")}
+    assert sum(four_fixed_slots.values(), Decimal("0")) == Decimal("30.2344")
+    raw_sum = sum((Decimal(value) for value in raw.values()), Decimal("0"))
+    assert raw_sum.quantize(Decimal("0.0001"), rounding=ROUND_CEILING) == Decimal("7.5585")
+
+
 def test_aws_workflow_factory_binds_actual_reservation_and_source_hash(repository_root, tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
@@ -125,22 +223,20 @@ def test_aws_workflow_factory_binds_actual_reservation_and_source_hash(repositor
     observation = campaign.observations[0]
     envelope = {"provider_run_envelopes": {"aws": {"run_id": child.run_id}}}
     costs = CostInputs("test-costs", "2026-10-23", str(source), digest, digest, envelope, ("fixture",), False)
-    allowance = WorkflowAllowance(105, 180, 210, 60, 100, 15, 45, 120, "test-policy", {"aws": 360})
+    allowance = WorkflowAllowance(10, 20, 10, 60, 76, 1, 10, 10, "test-policy", {"aws": 360})
     runtime = {"allowance": allowance, "providers": {"aws": {
         "options": {"account_id": "123456789012", "controller_cidr": "203.0.113.4/32",
             "ami_ids": {"eu-central-1": "ami-0123456789abcdef0"},
             "public_key_path": public_key, "authentication_reference": "test-key-ref",
-            "plan_review_timeout_seconds": 60, "iam_settle_seconds": 30},
+            "plan_review_timeout_seconds": 30,
+            "expiry_role_permissions_boundary_arn": "arn:aws:iam::123456789012:policy/team/ExpiryBoundary"},
         "bootstrap_template": repository_root / "terraform/aws/bootstrap.yaml",
         "terraform_directory": repository_root / "terraform/aws",
         "sources": {"expiry_cost_path": provider_root / "aws-ssm-automation-public-2026-10-22.json",
             "primary_review_path": None}}}}
     class Clock:
-        current = now
-        @classmethod
-        def utc_now(cls): return cls.current
-        @staticmethod
-        def monotonic(): return 100.0
+        utc_now = staticmethod(lambda: now)
+        monotonic = staticmethod(lambda: 100.0)
     class Ledger:
         def inspect(self):
             return {"reservations": {"reservation-aws-test": {"cap_start_monotonic": 100,
@@ -161,31 +257,6 @@ def test_aws_workflow_factory_binds_actual_reservation_and_source_hash(repositor
     assert captured["deployment"].resolved_sha256.value == "a" * 64
     assert captured["request"].expires_at.value == reservation.expires_at.value - timedelta(seconds=360)
     assert captured["driver"].settings.cost_input_sha256 == digest
-    assert captured["driver"].settings.complete_workflow_remaining_seconds == 835
-    assert captured["driver"].settings.post_registration_workflow_seconds == 730
-    assert captured["driver"].settings.post_provision_workflow_seconds == 550
-    assert captured["driver"].settings.registration_timeout_seconds == 105
-    assert captured["driver"].settings.plan_review_timeout_seconds == 60
-    assert captured["driver"].settings.iam_settle_seconds == 30
-    # At the full sourced registration allowance, the fixed 840s trigger span
-    # still leaves exactly the sourced 180s provisioning phase after reserving
-    # readiness through cleanup; the 1,200s reservation cap is unchanged.
-    full_registration_remaining = 840 - 105
-    full_registration_apply_window = (full_registration_remaining
-        - captured["driver"].settings.post_provision_workflow_seconds)
-    assert full_registration_apply_window == 185
-    from cloud_network_benchmark.providers.aws import _pair_apply_timeout_seconds
-    assert _pair_apply_timeout_seconds(180, 120, 60, full_registration_apply_window) == 180
-    # Advance the production driver's injected clock by the observed 74s registration.
-    # The fixed cap remains 1,200s and AWS's trigger remains 840s after activation.
-    Clock.current = now + timedelta(seconds=74)
-    remaining_after_registration = (captured["request"].expires_at.value - captured["driver"].clock()).total_seconds()
-    assert remaining_after_registration == 766
-    assert remaining_after_registration < captured["driver"].settings.complete_workflow_remaining_seconds
-    assert remaining_after_registration >= captured["driver"].settings.post_registration_workflow_seconds
-    available_to_provision = (remaining_after_registration
-        - captured["driver"].settings.post_provision_workflow_seconds)
-    assert available_to_provision == 216  # 180s sourced provision allowance plus 36s available slack.
-    # 60s review is inside the 180s provision phase, leaving the normal 120s
-    # command budget. The trigger slack is not mistaken for extra phase budget.
-    assert _pair_apply_timeout_seconds(180, 120, 60, available_to_provision) == 180
+    assert captured["driver"].settings.plan_review_timeout_seconds == 30
+    assert captured["driver"].settings.expiry_role_permissions_boundary_arn == (
+        "arn:aws:iam::123456789012:policy/team/ExpiryBoundary")

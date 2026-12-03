@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import json
 import math
+import re
 from dataclasses import replace
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -85,7 +86,11 @@ def _acquisition_windows(value: ValidatorInput, timing: MeasurementTiming, *,
                 raise ValueError("source clock domain lacks one bounded clock mapping")
             mapping = mappings[0]
             uncertainty = mapping.estimated_error_ms.value / 1000
-            replayed_windows = list(iter_source_windows(root, source, candidates, value.commands, [build], timing.clock_mappings))
+            replayed_windows = list(iter_source_windows(root, source, candidates, value.commands,
+                [build], timing.clock_mappings, sealed_prefix_receipts=value.sealed_prefix_receipts,
+                run_identity={"run_id": value.identity.run_id,
+                    "deployment_id": value.identity.deployment_id,
+                    "provider": str(getattr(value.provider, "value", value.provider))}))
             for window in replayed_windows:
                 start = mapping.utc_timestamp.timestamp() + window.start_latest_ns / 1_000_000_000 - mapping.monotonic_seconds + uncertainty
                 end = mapping.utc_timestamp.timestamp() + window.end_earliest_ns / 1_000_000_000 - mapping.monotonic_seconds - uncertainty
@@ -97,7 +102,12 @@ def _acquisition_windows(value: ValidatorInput, timing: MeasurementTiming, *,
                 if (origin_record is None or str(getattr(source.producer, "value", source.producer)) != "vm_b"
                         or not source.session_id or str(getattr(mapping.vm_role, "value", mapping.vm_role)) != "vm_b"):
                     raise ValueError("verified receiver origin lacks exact B source identity")
-                origin_record.verify_materialized_file(root)
+                from .day_checkpoint_replay import verify_artifact_or_prefix
+                verify_artifact_or_prefix(origin_record, root,
+                    receipts=value.sealed_prefix_receipts, commands=value.commands,
+                    identity={"run_id": value.identity.run_id,
+                        "deployment_id": value.identity.deployment_id,
+                        "provider": str(getattr(value.provider, "value", value.provider))})
                 from .acquisition import parse_observation_stream
                 by_stream: dict[str, int] = {}
                 expected_streams: int | None = None
@@ -267,6 +277,27 @@ def _validate_artifacts(value: ValidatorInput) -> tuple[list[ValidationFinding],
                 record.unit_id not in {unit.unit_id for unit in value.measurement_units}):
             findings.append(_finding("artifact.identity", "error",
                 "artifact record deployment or measurement unit contradicts the bundle", unit=record.unit_id, artifact=record.artifact_id))
+        prefix_receipts = [item for item in value.sealed_prefix_receipts
+            if item.artifact_id == record.artifact_id and item.path == record.path]
+        if prefix_receipts:
+            if len(prefix_receipts) != 1:
+                findings.append(_finding("artifact.sealed_prefix_ambiguous", "error",
+                    "artifact has multiple checkpoint prefix receipts", unit=record.unit_id,
+                    artifact=record.artifact_id))
+                continue
+            try:
+                from .day_checkpoint_replay import verify_materialized_prefix
+                verify_materialized_prefix(record, prefix_receipts[0], Path(value.child_result_root),
+                    commands=value.commands, identity={"run_id": value.identity.run_id,
+                        "deployment_id": value.identity.deployment_id,
+                        "provider": str(getattr(value.provider, "value", value.provider))})
+                records[key] = record
+                continue
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                findings.append(_finding("artifact.sealed_prefix_invalid", "error",
+                    f"checkpoint prefix receipt is invalid: {exc}", unit=record.unit_id,
+                    artifact=record.artifact_id))
+                continue
         # Every recorded source may be read below, including native count and day
         # logs which do not have a separate ArtifactExpectation entry.
         if record.retrieval_state != "verified" or not record.closed:
@@ -704,6 +735,27 @@ def _parse_unit(value: ValidatorInput, unit: Any, records: dict[tuple[str, str |
     return sock, tcp
 
 
+def _listener_session_origins(
+        acquisition: dict[str, tuple[list[tuple[str, float, float]], list[str]]],
+        origins_by_unit: dict[str, dict[str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+    """Combine only per-unit origins backed by successful positive V1 windows."""
+    result: dict[str, dict[str, Any]] = {}
+    conflicts: set[str] = set()
+    for unit_id, origins in origins_by_unit.items():
+        windows, errors = acquisition.get(unit_id, ([], []))
+        if errors or not any(tool == "iperf3" and end > start for tool, start, end in windows):
+            continue
+        for cookie, origin in origins.items():
+            previous = result.get(cookie)
+            if previous is not None and previous != origin:
+                conflicts.add(cookie)
+            else:
+                result[cookie] = origin
+    for cookie in conflicts:
+        result.pop(cookie, None)
+    return result
+
+
 def _f02r_iperf_listener(command: CommandEvidence, argv: list[str]) -> bool:
     action = "f02r-vm_b-listener-iperf3"
     if (command.producer != "vm_b" or command.request.get("action_id") != action
@@ -956,11 +1008,181 @@ def _receiver_session_for_unit(value: ValidatorInput, unit: Any, parsed: NativeP
                 else:
                     kept.append(interval)
         intervals = tuple(kept)
+    boundary_error_lines = _verified_listener_boundary_error_lines(
+        value, parsed, verified_origins)
+    if boundary_error_lines:
+        findings = []
+        for finding in parsed.findings:
+            match = re.fullmatch(r"line ([0-9]+): iperf3 error event", finding.message)
+            if finding.code == "native.iperf3.error" and match and int(match.group(1)) in boundary_error_lines:
+                findings.append(finding.model_copy(update={
+                    "severity": "info",
+                    "message": "verified out-of-session persistent-listener boundary event; native diagnostic retained",
+                }))
+            else:
+                findings.append(finding)
+        parsed = replace(parsed, findings=tuple(findings))
     return replace(parsed,
         receiver_intervals=intervals,
         receiver_totals=tuple(item for item in parsed.receiver_totals if item["session_id"] == selected),
         findings=(*(item for item in parsed.findings if item.code != "native.iperf3.multiple_sessions"), *additions), sessions=(selected,),
         session_details=tuple(item for item in parsed.session_details if item.get("session_id") == selected))
+
+
+def _verified_listener_boundary_error_lines(value: ValidatorInput, parsed: NativeParse,
+        verified_origins: dict[str, dict[str, Any]]) -> set[int]:
+    """Recognize only the two production listener boundary events around complete V1 sessions.
+
+    Generic parsing keeps all iperf3 errors fatal. This source-bound exception is
+    available only after acquisition replay has verified every receiver cookie,
+    its patched post-omit origin, and positive measured support.
+    """
+    if (not parsed.source or parsed.source.producer != "vm_b"
+            or not parsed.source.artifact_id.startswith("iperf3_server")
+            or not verified_origins):
+        return set()
+    records = [record for record in value.artifact_records
+        if record.artifact_id == parsed.source.artifact_id and record.path == parsed.source.path
+        and record.producer == "vm_b" and record.kind == "iperf3-server-jsonl"
+        and record.closed and record.retrieval_state == "verified"]
+    if len(records) != 1:
+        return set()
+    record = records[0]
+    try:
+        from .day_checkpoint_replay import verify_artifact_or_prefix
+        verify_artifact_or_prefix(record, Path(value.child_result_root),
+            receipts=value.sealed_prefix_receipts, commands=value.commands,
+            identity={"run_id": value.identity.run_id,
+                "deployment_id": value.identity.deployment_id,
+                "provider": str(getattr(value.provider, "value", value.provider))})
+        rows = []
+        from .native import _extract_totals, _json_load
+        with _artifact_path(value, record).open(encoding="utf-8") as stream:
+            for line_no, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                if not line.endswith("\n"):
+                    return set()
+                row = _json_load(line)
+                if not isinstance(row, dict):
+                    return set()
+                rows.append((line_no, row))
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return set()
+
+    expected_cookies = set(verified_origins)
+    if not expected_cookies:
+        return set()
+    expected_tcp_units = {unit.unit_id for unit in value.measurement_units
+        if unit.kind in {"phase", "calibration_trial"}
+        and str(getattr(unit.phase, "value", unit.phase)) != "idle_latency"}
+    client_tcp_units = {command.unit_id for command in value.commands
+        if command.producer == "vm_a" and command.unit_id is not None
+        and isinstance(command.request.get("argv"), list)
+        and command.request["argv"] and "iperf3" in str(command.request["argv"][0]).lower()
+        and _option(command.request["argv"], "-c") is not None}
+    if len(expected_cookies) != len(expected_tcp_units) or client_tcp_units != expected_tcp_units:
+        return set()
+    starts: list[tuple[int, str, str]] = []
+    bound_ends: list[int] = []
+    unbound_ends: list[tuple[int, dict[str, Any]]] = []
+    errors: list[tuple[int, str, bool]] = []
+    active_cookie: str | None = None
+    for line_no, row in rows:
+        event = row.get("event")
+        data = row.get("data")
+        if event == "start":
+            if active_cookie is not None or not isinstance(data, dict):
+                return set()
+            start = data.get("start", data)
+            cookie = start.get("cookie") if isinstance(start, dict) else None
+            if not isinstance(cookie, str) or not cookie:
+                return set()
+            test = start.get("test_start", start) if isinstance(start, dict) else {}
+            if not isinstance(test, dict) or str(test.get("protocol", "")).upper() != "TCP":
+                return set()
+            try:
+                streams = int(test.get("num_streams"))
+            except (TypeError, ValueError):
+                return set()
+            if isinstance(test.get("num_streams"), bool) or streams < 1:
+                return set()
+            raw_stamp = start.get("timestamp")
+            if isinstance(raw_stamp, dict):
+                raw_stamp = raw_stamp.get("timesecs") or raw_stamp.get("time")
+            try:
+                session_stamp = float(raw_stamp)
+            except (TypeError, ValueError):
+                return set()
+            matching_units = []
+            for command in value.commands:
+                if (command.unit_id not in expected_tcp_units or command.producer != "vm_a"
+                        or not isinstance(command.request.get("argv"), list)
+                        or _option(command.request["argv"], "-c") is None
+                        or command.started_at.value is None):
+                    continue
+                unit_config = next((item for item in value.measurement_units
+                                    if item.unit_id == command.unit_id), None)
+                expected_streams = (unit_config.streams or 1) if unit_config else 1
+                if expected_streams == streams and abs(command.started_at.value.timestamp() - session_stamp) <= 2:
+                    matching_units.append(command.unit_id)
+            if len(matching_units) != 1:
+                return set()
+            origin = verified_origins.get(cookie)
+            if (origin is None or origin.get("stream_count") != streams
+                    or matching_units[0] in {unit_id for _, _, unit_id in starts}):
+                return set()
+            starts.append((line_no, cookie, matching_units[0]))
+            active_cookie = cookie
+        elif event == "end":
+            if not isinstance(data, dict):
+                return set()
+            if active_cookie is None:
+                unbound_ends.append((line_no, data))
+            else:
+                if not _extract_totals(data, parsed.source, line_no, str(len(starts))):
+                    return set()
+                bound_ends.append(line_no)
+                active_cookie = None
+        elif event == "error":
+            text = data if isinstance(data, str) else (
+                data.get("error") if isinstance(data, dict) else None)
+            if not isinstance(text, str):
+                return set()
+            errors.append((line_no, text, active_cookie is not None))
+        elif event in {"interval", "server_output", "server_output_json"}:
+            if active_cookie is None:
+                return set()
+            continue
+        else:
+            return set()
+
+    if (active_cookie is not None or len(starts) != len(expected_cookies)
+            or {cookie for _, cookie, _ in starts} != expected_cookies
+            or len({cookie for _, cookie, _ in starts}) != len(starts)
+            or len(bound_ends) != len(expected_cookies)
+            or len(unbound_ends) != 2 or len(errors) != 2):
+        return set()
+    if {unit_id for _, _, unit_id in starts} != expected_tcp_units:
+        return set()
+    first_start = starts[0][0]
+    last_bound_end = bound_ends[-1]
+    first_error, last_error = errors
+    if (first_error[1] != "error - unable to receive cookie at server: "
+            or first_error[2] or first_error[0] >= first_start
+            or last_error[1] != "interrupt - the server has terminated"
+            or last_error[2] or last_error[0] <= last_bound_end):
+        return set()
+    if (unbound_ends[0][0] <= first_error[0] or unbound_ends[0][0] >= first_start
+            or unbound_ends[1][0] <= last_error[0]):
+        return set()
+    for _, data in unbound_ends:
+        # The production listener emits empty control END objects before a
+        # session and after its final measured session. Require that exact
+        # shape so arbitrary unbound END payloads remain unexplained failures.
+        if data != {}:
+            return set()
+    return {first_error[0], last_error[0]}
 
 
 def _tcp_statistics(tcp: NativeParse | None) -> dict[str, Any]:
@@ -1134,7 +1356,7 @@ def _command_findings(value: ValidatorInput) -> list[ValidationFinding]:
             if any(len(_option_values(argv, flag)) != 1 for flag in ("-p", "--mps", "--reply-every", "-m", "-t")):
                 findings.append(_finding("command.duplicate_option", "error", "Sockperf resolved options must each occur once", unit=command.unit_id))
             unit = next((u for u in value.measurement_units if u.unit_id == command.unit_id), None)
-            expected_duration = unit.measured_seconds + (5 if unit and unit.phase == "idle_latency" else 10) if unit else None
+            expected_duration = unit.measured_seconds + 10 if unit else None
             if expected_duration is not None and _option(argv, "-t") != str(expected_duration) and unit.kind not in {"probe_chunk", "continuous_day"}:
                 findings.append(_finding("command.duration", "error", f"Sockperf duration must be {expected_duration} seconds including warm-up/coordination", unit=unit.unit_id))
             if unit and unit.kind == "probe_chunk":
@@ -1474,12 +1696,171 @@ def _sequence_timing_findings(value: ValidatorInput, parsed: dict[str, NativePar
     return findings
 
 
+
+def _prebuilt_origin_errors(value: ValidatorInput) -> list[str]:
+    """Require a complete paired origin chain whenever any prebuilt marker exists."""
+    roles, tools = ("vm_a", "vm_b"), ("sockperf", "iperf3")
+    metadata_by_role = {role: [m for m in value.vm_metadata_records if str(m.vm_role) == role]
+        for role in roles}
+    origin_records = [r for r in value.artifact_records if r.kind == "build-origin"
+        or (isinstance(r.artifact_id, str) and r.artifact_id.endswith("-origin"))]
+    supplied_any = False
+    for group in metadata_by_role.values():
+        for metadata in group:
+            builds = metadata.source_builds.value if isinstance(metadata.source_builds.value, dict) else {}
+            for row in builds.values():
+                if not isinstance(row, dict):
+                    continue
+                supplied = row.get("supplied", row)
+                if isinstance(supplied, dict) and (supplied.get("build_origin") == "controller-prebuilt"
+                        or supplied.get("origin_artifact_id") is not None):
+                    supplied_any = True
+    declared_any = any(d.kind == "build-origin" or d.artifact_id.endswith("-origin")
+        for d in value.artifacts.values())
+    if not origin_records and not supplied_any and not declared_any:
+        return []
+    errors: list[str] = []
+    expected_origin_ids = {f"f02r-{role}-{tool}-origin" for role in roles for tool in tools}
+    observed_origin_ids = {r.artifact_id for r in origin_records}
+    if observed_origin_ids != expected_origin_ids or len(origin_records) != len(expected_origin_ids):
+        errors.append("prebuilt origin evidence must contain exactly one declared artifact for each tool and VM role")
+    paired: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {tool: [] for tool in tools}
+    from .acquisition import _expected_build_identity, _parse_build_identity
+    for role in roles:
+        if len(metadata_by_role[role]) != 1:
+            errors.append(f"{role} prebuilt provenance requires exactly one VM metadata record")
+            continue
+        metadata = metadata_by_role[role][0]
+        builds = metadata.source_builds.value if isinstance(metadata.source_builds.value, dict) else {}
+        for tool in tools:
+            origin_id = f"f02r-{role}-{tool}-origin"
+            build_id = f"f02r-{role}-{tool}-build"
+            row = builds.get(tool, {})
+            supplied = row.get("supplied", row) if isinstance(row, dict) else {}
+            matches = [r for r in value.artifact_records if r.artifact_id == origin_id]
+            build_records = [r for r in value.artifact_records if r.artifact_id == build_id]
+            if (supplied.get("build_origin") != "controller-prebuilt"
+                    or supplied.get("origin_artifact_id") != origin_id or len(matches) != 1
+                    or len(build_records) != 1):
+                errors.append(f"{role}/{tool} prebuilt origin, metadata and V1 build artifacts must all be present exactly once")
+                continue
+            origin_record, build_record = matches[0], build_records[0]
+            if (str(origin_record.producer) != role or origin_record.kind != "build-origin"
+                    or origin_record.deployment_id != value.identity.deployment_id
+                    or origin_record.unit_id is not None or origin_record.closed is not True
+                    or str(origin_record.retrieval_state) != "verified"):
+                errors.append(f"{role}/{tool} origin artifact is not a closed verified same-role artifact")
+                continue
+            try:
+                origin_record.verify_materialized_file(Path(value.child_result_root))
+                build_record.verify_materialized_file(Path(value.child_result_root))
+                proof_bytes = _artifact_path(value, origin_record).read_bytes()
+                proof = json.loads(proof_bytes)
+                identity = _parse_build_identity(_artifact_path(value, build_record).read_bytes())
+            except Exception:
+                errors.append(f"{role}/{tool} origin or V1 receipt bytes are invalid")
+                continue
+            try:
+                commit, patch_path, patch_sha, source_sha = _expected_build_identity(tool)
+                expected_source = ("sockperf-" if tool == "sockperf" else "iperf-") + commit
+                controller = proof.get("controller_receipt", {})
+                guest = proof.get("guest_verification", {})
+                evidence_text = controller.get("operational_build_evidence_json")
+                evidence = json.loads(evidence_text) if isinstance(evidence_text, str) else {}
+                raw_binary = evidence.get("binary", {})
+                supplied_hash = supplied.get("binary_sha256")
+                if isinstance(supplied_hash, dict): supplied_hash = supplied_hash.get("value")
+                supplied_version = supplied.get("binary_version")
+                if isinstance(supplied_version, dict): supplied_version = supplied_version.get("value")
+                valid = (
+                    proof.get("schema") == "CNB_PREBUILT_V1" and proof.get("origin") == "controller-prebuilt"
+                    and proof.get("role") == role and proof.get("tool") == tool
+                    and proof.get("binary_sha256") == identity.get("binary_sha256") == guest.get("binary_sha256") == supplied_hash
+                    and proof.get("bundle_sha256") and re.fullmatch(r"[a-f0-9]{64}", str(proof.get("bundle_sha256")))
+                    and proof.get("bundle_artifact_id") == "f02r-controller-prebuilt-bundle"
+                    and identity.get("tool") == tool and identity.get("source_reference") == expected_source
+                    and identity.get("source_sha256") == source_sha and identity.get("upstream_commit") == commit
+                    and identity.get("patch_path") == patch_path and identity.get("patch_sha256") == patch_sha
+                    and identity.get("observation_capability") == "CNB_ACQ_V1"
+                    and identity.get("binary_path") == f"/var/lib/cnb/install/bin/{tool}"
+                    and guest.get("binary_version") == identity.get("binary_version") == supplied_version
+                    and guest.get("binary_path") == identity.get("binary_path")
+                    and controller.get("tool") == tool and controller.get("source_sha256") == source_sha
+                    and controller.get("upstream_commit") == commit and controller.get("patch_path") == patch_path
+                    and controller.get("patch_sha256") == patch_sha
+                    and controller.get("binary_sha256") == identity.get("binary_sha256")
+                    and isinstance(evidence_text, str)
+                    and hashlib.sha256(evidence_text.encode("utf-8")).hexdigest() == controller.get("build_evidence_sha256")
+                    and evidence.get("origin") == "controller-prebuilt" and evidence.get("provider_calls") == 0
+                    and evidence.get("success") is True and evidence.get("binary", {}).get("sha256") == identity.get("binary_sha256")
+                    and raw_binary.get("acquisition_marker_present") is True
+                    and "ELF64" in guest.get("elf_header", "")
+                    and "Advanced Micro Devices X86-64" in guest.get("elf_header", "")
+                    and "2.39" in guest.get("guest_glibc", "")
+                    and "not found" not in guest.get("guest_dependencies", "")
+                    and supplied.get("origin_proof_sha256") == hashlib.sha256(proof_bytes).hexdigest()
+                )
+                if not valid:
+                    raise ValueError("prebuilt receipt fields did not agree")
+                expected_version = lambda text: text.splitlines()[0].strip() if isinstance(text, str) and text.splitlines() else ""
+                if expected_version(controller.get("binary_version")) != expected_version(guest.get("binary_version")):
+                    raise ValueError("controller and guest stable version lines differ")
+                paired[tool].append((controller, proof))
+            except Exception:
+                errors.append(f"{role}/{tool} prebuilt build receipt, guest proof and V1 identity disagree")
+    for tool, rows in paired.items():
+        if len(rows) != 2:
+            if not any(f"{role}/{tool}" in error for role in roles for error in errors):
+                errors.append(f"both VM roles must retain {tool} prebuilt provenance")
+            continue
+        if rows[0][0] != rows[1][0] or rows[0][1].get("bundle_sha256") != rows[1][1].get("bundle_sha256"):
+            errors.append(f"paired {tool} controller receipt, evidence SHA and bundle identity differ by role")
+    bundle_hashes = {proof.get("bundle_sha256") for rows in paired.values() for _, proof in rows}
+    if len(bundle_hashes) != 1 or not bundle_hashes:
+        errors.append("both tools and both roles must identify the same controller-prebuilt bundle")
+    else:
+        bundle_id = "f02r-controller-prebuilt-bundle"
+        bundle_rows = [r for r in value.artifact_records if r.artifact_id == bundle_id]
+        if len(bundle_rows) != 1:
+            errors.append("the exact controller-prebuilt bundle must be retained once as a closed raw artifact")
+        else:
+            bundle_record = bundle_rows[0]
+            try:
+                if (bundle_record.kind != "controller-prebuilt-bundle" or str(bundle_record.producer) != "controller"
+                        or bundle_record.deployment_id != value.identity.deployment_id or bundle_record.unit_id is not None
+                        or bundle_record.closed is not True or str(bundle_record.retrieval_state) != "verified"):
+                    raise ValueError("bundle artifact declaration mismatch")
+                bundle_record.verify_materialized_file(Path(value.child_result_root))
+                bundle_path = _artifact_path(value, bundle_record)
+                from .bootstrap import SourceBuild
+                sources = []
+                for tool in tools:
+                    commit, patch_path, patch_sha, source_sha = _expected_build_identity(tool)
+                    prefix = "sockperf-" if tool == "sockperf" else "iperf-"
+                    repo = "Mellanox/sockperf" if tool == "sockperf" else "esnet/iperf"
+                    url = f"https://codeload.github.com/{repo}/tar.gz/{commit}"
+                    archive = "sockperf.tar.gz" if tool == "sockperf" else "iperf3.tar.gz"
+                    sources.append(SourceBuild(tool=tool, source_url=url, source_reference=prefix + commit,
+                        archive_name=archive, source_sha256=source_sha, upstream_commit=commit,
+                        observation_patch_path=patch_path, observation_patch_sha256=patch_sha))
+                from .build_bundle import validate_bundle
+                digest = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
+                if digest not in bundle_hashes:
+                    raise ValueError("bundle raw artifact SHA differs from both guest roles")
+                validate_bundle(bundle_path, digest, sources)
+            except Exception:
+                errors.append("retained controller bundle bytes do not validate against role proofs and production pins")
+    return errors
+
+
 def validate_bundle(value: ValidatorInput, *, evaluated_at: datetime) -> ValidationResult:
     if evaluated_at.tzinfo is None or evaluated_at.utcoffset() is None:
         raise ValueError("evaluated_at must be timezone-aware")
     findings, records, provenance = _validate_artifacts(value)
     findings.extend(_validate_materialized_records(value, records))
     findings.extend(_validate_manifests(value))
+    findings.extend(_finding("provenance.prebuilt_origin_invalid", "error", error)
+        for error in _prebuilt_origin_errors(value))
     resolved_findings, resolved_obj = _resolved_snapshot_findings(value)
     findings.extend(resolved_findings)
     findings.extend(_command_findings(value))
@@ -1492,6 +1873,7 @@ def validate_bundle(value: ValidatorInput, *, evaluated_at: datetime) -> Validat
         acquisition[timing.unit_id] = (windows, errors)
         findings.extend(_finding("provenance.acquisition_source_invalid", "error", error,
                                  unit=timing.unit_id) for error in errors)
+    listener_origins = _listener_session_origins(acquisition, verified_origins_by_unit)
     if value.retrieval_failure is not None:
         findings.append(_finding("retrieval.failed", "warning", "artifact retrieval failure is recorded; bundle cannot be complete"))
     units_payload: list[dict[str, Any]] = []
@@ -1501,7 +1883,7 @@ def validate_bundle(value: ValidatorInput, *, evaluated_at: datetime) -> Validat
     for unit in value.measurement_units:
         unit_origins = verified_origins_by_unit.get(unit.unit_id, {})
         if unit_origins:
-            sock, tcp = _parse_unit(value, unit, records, unit_origins)
+            sock, tcp = _parse_unit(value, unit, records, listener_origins)
         else:
             sock, tcp = _parse_unit(value, unit, records)
         if value.mode in {ExperimentMode.ACCEPTANCE, ExperimentMode.SHORT_STUDY, ExperimentMode.CALIBRATION}:

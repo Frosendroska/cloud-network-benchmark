@@ -22,6 +22,19 @@ def deadline() -> RemoteDeadline:
 def bootstrap_config() -> BootstrapConfig:
     return BootstrapConfig(sources=[SourceBuild(tool="sockperf", source_url="https://example.invalid/sockperf.tar.gz", source_reference="sockperf-src", archive_name="sockperf.tar.gz", source_sha256="a"*64), SourceBuild(tool="iperf3", source_url="https://example.invalid/iperf3.tar.gz", source_reference="iperf3-src", archive_name="iperf3.tar.gz", source_sha256="b"*64)], remote_root="/var/lib/cnb", workspace="/var/lib/cnb/work", install_prefix="/var/lib/cnb/install")
 
+def cloud_init_status_output(*, recoverable: bool = False) -> str:
+    warning = "synthetic recoverable warning"
+    recoverable_errors = {"modules-final": [warning]} if recoverable else {}
+    return json.dumps({"datasource": "DataSourceNoCloud", "boot_status_code": "enabled-by-generator",
+        "status": "done", "extended_status": "degraded done" if recoverable else "done",
+        "detail": "DataSourceNoCloud", "errors": [], "recoverable_errors": recoverable_errors,
+        "last_update": "Tue, 29 Nov 2026 00:00:00 +0000", "stage": None,
+        "init-local": {"start": 1.0, "finished": 2.0, "errors": []},
+        "init": {"start": 2.0, "finished": 3.0, "errors": []},
+        "modules-config": {"start": 3.0, "finished": 4.0, "errors": []},
+        "modules-final": {"start": 4.0, "finished": 5.0, "errors": [],
+            "recoverable_errors": recoverable_errors}})
+
 def result(action_id: str, stdout: str="", success: bool=True, stderr: str="") -> CommandResult:
     now=datetime.now(timezone.utc)
     return CommandResult(action_id=action_id, outcome="succeeded" if success else "failed", started_at=now, finished_at=now, duration_seconds=0, exit_code=0 if success else 1, stdout=stdout, stderr=stderr)
@@ -41,7 +54,7 @@ class BootstrapRunner:
     def run(self, request):
         self.requests.append(request); aid=request.action_id
         if aid==self.fail_action: return result(aid, success=False, stderr="failed")
-        if aid.endswith("cloud-init"): out="status: done"
+        if aid.endswith("cloud-init"): out=cloud_init_status_output()
         elif "listener-verify-" in aid:
             tool=aid.rsplit("-",1)[-1]
             port=11111 if tool=="sockperf" else 5201
@@ -92,7 +105,7 @@ def readiness_output(request, prepared):
     if "unit-config-" in aid:
         tool="sockperf" if "sockperf" in aid else "iperf3"
         return f"[Service]\nStandardOutput=append:{next(item.stdout_path for item in prepared.listeners if item.tool==tool)}\nStandardError=append:{next(item.stderr_path for item in prepared.listeners if item.tool==tool)}"
-    if "cloud-init" in aid: return "status: done"
+    if "cloud-init" in aid: return cloud_init_status_output()
     if "private-icmp" in aid: return "64 bytes from 10.0.0.2"
     if "private-tcp" in aid: return ""
     if "service-" in aid:

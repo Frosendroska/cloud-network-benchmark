@@ -11,7 +11,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from .contracts.admission import ExpiryRequest
 from .contracts.deployment import ProviderDeploymentInput
@@ -30,6 +30,8 @@ class GuestRuntimeEvidence:
     pydantic_version: str
     yaml_version: str
     actions: tuple[Any, ...]
+    initialization_revision: str | None = None
+    transition_plan_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,8 @@ class RemoteFileInventory:
 
 def stage_guest_runtime(connection: Any, *, source_root: Path, source_revision: str,
                         remote_root: str, runner: Any, deadline: Any,
+                        initialization_revision: str | None = None,
+                        transition_plan_sha256: str | None = None,
                         clock: Callable[[], float] = __import__("time").monotonic) -> GuestRuntimeEvidence:
     """Stage the exact package source on A and verify its private venv.
 
@@ -161,7 +165,7 @@ def stage_guest_runtime(connection: Any, *, source_root: Path, source_revision: 
             f"tar -xzf {shlex.quote(destination)} -C {shlex.quote(runtime)}",
             f"test \"$(cat {shlex.quote(runtime + '/runtime-source-revision.txt')})\" = {shlex.quote(source_revision)}",
             f"python3 -m venv --system-site-packages {shlex.quote(runtime + '/venv')}",
-            f"{shlex.quote(runtime + '/venv/bin/python')} -m pip install 'pydantic>=2.0,<3' 'PyYAML>=6.0,<7'",
+            f"{shlex.quote(runtime + '/venv/bin/python')} -m pip install 'pydantic>=2.13.5,<3' 'PyYAML>=6.0,<7'",
             f"PYTHONPATH={shlex.quote(runtime + '/source')} {shlex.quote(runtime + '/venv/bin/python')} -c {shlex.quote(python_probe)}",
         ))
         verify = _request(f"f09-runtime-verify-{connection.deployment_id}", vm,
@@ -187,7 +191,8 @@ def stage_guest_runtime(connection: Any, *, source_root: Path, source_revision: 
         if pydantic_major < 2:
             raise ValueError("guest Pydantic must satisfy the package's Pydantic >=2 requirement")
         return GuestRuntimeEvidence(source_revision, package_digest, archive_digest, runtime,
-            python_version, pydantic_version, yaml_version, tuple(actions))
+            python_version, pydantic_version, yaml_version, tuple(actions),
+            initialization_revision, transition_plan_sha256)
 
 
 def _deployment_with(deployment: ProviderDeploymentInput, *, reservation: Any = None, expiry: Any = None) -> ProviderDeploymentInput:
@@ -215,6 +220,8 @@ class RemoteStages:
 def prepare_remote_pair(connection: Any, *, bootstrap_config: Any, readiness_config: Any,
                          runner: Any, deadline: Any, source_root: Path,
                          source_revision: str, remote_root: str,
+                         initialization_revision: str | None = None,
+                         transition_plan_sha256: str | None = None,
                          clock: Callable[[], float] = __import__("time").monotonic):
     """Run the existing paired bootstrap/readiness and A-local source preparation.
 
@@ -235,15 +242,31 @@ def prepare_remote_pair(connection: Any, *, bootstrap_config: Any, readiness_con
             {"bootstrap": prepared, "readiness": readiness})
     guest = stage_guest_runtime(connection, source_root=source_root,
         source_revision=source_revision, remote_root=remote_root, runner=runner,
-        deadline=deadline, clock=clock)
+        deadline=deadline, initialization_revision=initialization_revision,
+        transition_plan_sha256=transition_plan_sha256, clock=clock)
     return ProviderStageOutcome("prepare", True,
         {"bootstrap": prepared, "readiness": readiness, "guest_runtime": guest})
+
+
+def _compact_successful_day_poll(result: Any, *, progress_sha256: str) -> Any:
+    """Bound durable successful DAY poll evidence without changing live progress."""
+    raw = result.stdout.encode("utf-8")
+    status_line = next((line for line in result.stdout.splitlines()
+        if line.startswith("CNB_STATUS=")), "")
+    evidence = {"original_stdout_bytes": len(raw),
+        "original_stdout_sha256": hashlib.sha256(raw).hexdigest(),
+        "observer_progress_sha256": progress_sha256}
+    compact = status_line + "\nCNB_OBSERVER_PROGRESS_EVIDENCE=" + json.dumps(
+        evidence, sort_keys=True, separators=(",", ":")) + "\n"
+    return result.model_copy(update={"stdout": compact})
 
 
 def run_remote_f03(connection: Any, request: Any, *, runner: Any, runtime: GuestRuntimeEvidence,
                    deadline: Any, clock: Callable[[], float] = __import__("time").monotonic,
                    cancel_event: Any = None, sleep: Callable[[float], None] = __import__("time").sleep,
-                   on_process_record: Callable[[dict[str, Any]], None] | None = None) -> RemoteGuestExecution:
+                   on_process_record: Callable[[dict[str, Any]], None] | None = None,
+                   on_observer_progress: Callable[[dict[str, Any]], None] | None = None,
+                   on_day_checkpoint: Callable[[dict[str, Any]], None] | None = None) -> RemoteGuestExecution:
     """Run the existing F03 entry on VM A and strictly retrieve its outcome.
 
     Request and response files use unique per-invocation names under the
@@ -340,6 +363,7 @@ def run_remote_f03(connection: Any, request: Any, *, runner: Any, runtime: Guest
             module_root = str(PurePosixPath(runtime.remote_root) / "source")
             status_path = root / f"{invocation}.status"
             process_path = root / f"{invocation}.process.json"
+            observer_progress_path = Path(request.output_root) / ".observer-progress.json"
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("controller cancellation arrived before F03 launch")
             guest_argv = (f"PYTHONPATH={shlex.quote(module_root)} {shlex.quote(python)} -m "
@@ -387,6 +411,12 @@ def run_remote_f03(connection: Any, request: Any, *, runner: Any, runtime: Guest
                 on_process_record(process_record)
             status = None
             stage = "guest status polling"
+            observer_progress_sha256 = None
+            latest_progress = None
+            # The checkpointed 27-hour DAY carries an expanding command journal
+            # in each authenticated status response. Bound that control traffic
+            # without changing the continuous guest workload or legacy polling.
+            progress_poll_seconds = 5.0 if on_day_checkpoint is not None else 0.25
             while status is None:
                 remaining = deadline.remaining(clock)
                 if remaining <= 0:
@@ -394,29 +424,69 @@ def run_remote_f03(connection: Any, request: Any, *, runner: Any, runtime: Guest
                         process_path=str(process_path), runner=runner, deadline=deadline, clock=clock, actions=actions)
                     return interrupted_execution(f"F03 active cap expired; {cancellation_status}",
                         retrieve=cancellation_status == "process_group_stopped", preserve_cleanup=True)
+                poll_script = ("if test -s " + shlex.quote(str(status_path))
+                     + "; then printf 'CNB_STATUS=exited '; cat " + shlex.quote(str(status_path))
+                     + "; elif kill -0 -" + str(process_record["process_group"])
+                     + " 2>/dev/null; then printf 'CNB_STATUS=running\\n'; else printf 'CNB_STATUS=absent\\n'; fi; "
+                     + "if test -s " + shlex.quote(str(observer_progress_path))
+                     + "; then printf 'CNB_OBSERVER_PROGRESS='; cat "
+                     + shlex.quote(str(observer_progress_path)) + "; fi")
                 poll = _request(f"f09-guest-status-{invocation}", vm,
-                    ["sh", "-c", "if test -s " + shlex.quote(str(status_path))
-                     + "; then printf 'exited '; cat " + shlex.quote(str(status_path))
-                     + "; elif kill -0 -- -" + str(process_record["process_group"])
-                     + " 2>/dev/null; then printf 'running\\n'; else printf 'absent\\n'; fi"],
+                    ["sh", "-c", poll_script],
                     min(connection.timeouts.command_seconds, remaining))
                 poll_result = _execute(runner, poll)
                 actions.append(_action(poll.action_id, poll.action_type, vm, poll, poll_result))
                 if poll_result.outcome != CommandOutcome.SUCCEEDED:
                     raise RuntimeError("VM-A F03 authenticated status poll failed")
-                line = poll_result.stdout.strip()
-                if line.startswith("exited "):
-                    code = line.removeprefix("exited ").strip()
+                lines = poll_result.stdout.splitlines()
+                status_line = next((line for line in lines if line.startswith("CNB_STATUS=")), "")
+                if not status_line:
+                    legacy_line = next((line for line in lines if line == "running" or line == "absent"
+                                        or line.startswith("exited ")), "")
+                    status_line = ("CNB_STATUS=" + legacy_line) if legacy_line else ""
+                valid_progress_sha256 = None
+                if on_observer_progress is not None or on_day_checkpoint is not None:
+                    progress_line = next((line for line in lines if line.startswith("CNB_OBSERVER_PROGRESS=")), None)
+                    if progress_line is not None:
+                        progress_bytes = progress_line.removeprefix("CNB_OBSERVER_PROGRESS=").encode("utf-8")
+                        progress_sha256 = hashlib.sha256(progress_bytes).hexdigest()
+                        try:
+                            progress = json.loads(progress_bytes)
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError("VM-A observer progress record is malformed") from exc
+                        from .observer_publisher import validate_guest_progress
+                        progress = validate_guest_progress(progress, deployment_id=connection.deployment_id)
+                        latest_progress = progress
+                        valid_progress_sha256 = progress_sha256
+                        if progress_sha256 != observer_progress_sha256:
+                            if on_observer_progress is not None:
+                                on_observer_progress(progress)
+                            observer_progress_sha256 = progress_sha256
+                if (on_day_checkpoint is not None and valid_progress_sha256 is not None
+                        and (status_line in {"CNB_STATUS=running", "CNB_STATUS=absent"}
+                            or re.fullmatch(r"CNB_STATUS=exited [0-9]+", status_line))):
+                    compact_result = _compact_successful_day_poll(
+                        poll_result, progress_sha256=valid_progress_sha256)
+                    actions[-1] = _action(poll.action_id, poll.action_type, vm, poll, compact_result)
+                if on_day_checkpoint is not None and latest_progress is not None:
+                    try:
+                        on_day_checkpoint(latest_progress)
+                    except Exception:
+                        # Checkpoint failure is evidence of unavailable recovery,
+                        # not a reason to stop the single continuous TCP process.
+                        pass
+                if status_line.startswith("CNB_STATUS=exited "):
+                    code = status_line.removeprefix("CNB_STATUS=exited ").strip()
                     if not code.isdigit():
                         raise ValueError("VM-A F03 guest exit status is malformed")
                     status = int(code)
-                elif line == "running":
+                elif status_line == "CNB_STATUS=running":
                     if cancel_event is not None and cancel_event.is_set():
                         cancellation_status = _stop_remote_f03(connection, process_record, invocation,
                             process_path=str(process_path), runner=runner, deadline=deadline, clock=clock, actions=actions)
                         return interrupted_execution(f"controller cancellation; {cancellation_status}",
                             retrieve=cancellation_status == "process_group_stopped", preserve_cleanup=True)
-                    sleep(min(0.25, remaining))
+                    sleep(min(progress_poll_seconds, remaining))
                 else:
                     raise RuntimeError("VM-A F03 process disappeared without an authenticated terminal status")
             if status != 0:
@@ -600,7 +670,7 @@ def start_remote_diagnostics(connection: Any, context: Mapping[str, Any], *, run
                     "import json,os,pathlib,sys; p=int(sys.argv[1]); "
                     "s=pathlib.Path(f'/proc/{p}/stat').read_text(); f=s[s.rfind(')')+2:].split(); "
                     "r={'pid':p,'process_group':os.getpgid(p),'boot_id':pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'start_ticks':int(f[19])}; "
-                    "pathlib.Path(sys.argv[2]).write_text(json.dumps(r,sort_keys=True)+'\\n'); print(json.dumps(r,sort_keys=True)"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps(r,sort_keys=True)+'\\n'); print(json.dumps(r,sort_keys=True))"
                     ) + " \"$pid\" " + shlex.quote(process_path))
             start = _request(f"f09-diagnostics-start-{invocation}", vm,
                 ["sh", "-c", script], min(connection.timeouts.command_seconds, remaining))
@@ -621,7 +691,14 @@ def start_remote_diagnostics(connection: Any, context: Mapping[str, Any], *, run
             return RemoteDiagnosticsProcess(connection.deployment_id, role, invocation,
                 pid, pgid, boot_id, start_ticks, str(root), context_path, outcome_path,
                 context, tuple(actions))
-    except BaseException:
+    except BaseException as exc:
+        # Preserve only the already-scrubbed action records for the measure
+        # boundary; callers can project bounded result diagnostics without
+        # losing the original collector-start failure.
+        try:
+            setattr(exc, "remote_actions", tuple(actions))
+        except (AttributeError, TypeError):
+            pass
         raise
 
 
@@ -710,13 +787,30 @@ def stop_remote_diagnostics(connection: Any, process: RemoteDiagnosticsProcess, 
         outcome, (*process.actions, *actions), tuple(failures))
 
 
+def _systemd_exact_unit_not_loaded(result: Any, unit: str) -> bool:
+    """Recognize only systemctl's exact missing transient-unit response."""
+    from .contracts.common import CommandOutcome
+
+    if (getattr(result, "outcome", None) != CommandOutcome.FAILED
+            or type(getattr(result, "exit_code", None)) is not int
+            or result.exit_code == 0 or getattr(result, "stdout", None) != ""):
+        return False
+    canonical = unit if unit.endswith(".service") else f"{unit}.service"
+    expected = f"Failed to stop {canonical}: Unit {canonical} not loaded."
+    return getattr(result, "stderr", None) in {expected, expected + "\n", expected + "\r\n"}
+
+
 def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
+        expected_listeners: Any = (),
         clock: Callable[[], float] = __import__("time").monotonic) -> RemoteListenerClosure:
     """Stop only this deployment's two F02 B-side systemd listeners and verify exit.
 
     systemd owns these listeners; stopping the selected unit waits for its
     process and append-log descriptors to close. No broad process-name kill is
-    used. Guest terminal timestamps and MainPID/ActiveState must agree.
+    used. If systemd unloads or marks the exact unit failed, closure additionally
+    requires post-stop absence of the saved F02 PID/boot/start identity. When
+    systemd omits its timestamp for an unloaded unit, the authenticated stop
+    command completion is retained as the closure upper bound.
     """
     from .access import _action, _execute, _request
     from .contracts.common import CommandOutcome
@@ -725,6 +819,35 @@ def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
     actions = []
     observations: dict[str, dict[str, str]] = {}
     failures = []
+    expected_by_tool = {}
+    for saved in expected_listeners:
+        tool = getattr(saved, "tool", None)
+        if tool in {"sockperf", "iperf3"} and tool not in expected_by_tool:
+            expected_by_tool[tool] = saved
+    absence_script = (
+        "import json,pathlib,sys\n"
+        "pid=int(sys.argv[1]); expected_boot=sys.argv[2]; expected_start=int(sys.argv[3]); expected_binary=sys.argv[4]; cgroup_rel=sys.argv[5]\n"
+        "boot=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()\n"
+        "if boot != expected_boot:\n"
+        " print(json.dumps({'state':'boot_mismatch','boot_id':boot,'pid':pid,'start_ticks':None,'binary_path':expected_binary,'cgroup_state':'unknown'},sort_keys=True)); sys.exit(0)\n"
+        "try:\n"
+        " raw=pathlib.Path('/proc/%d/stat' % pid).read_text(); fields=raw[raw.rfind(')')+2:].split(); start=int(fields[19])\n"
+        "except FileNotFoundError:\n"
+        " start=None\n"
+        "except Exception:\n"
+        " sys.exit(2)\n"
+        "state='absent' if start is None else ('present' if start == expected_start else 'pid_reused')\n"
+        "cg=pathlib.Path('/sys/fs/cgroup') / cgroup_rel.lstrip('/')\n"
+        "try:\n"
+        " populated=any(p.read_text().strip() for p in cg.rglob('cgroup.procs')) if cg.exists() else False\n"
+        "except Exception:\n"
+        " sys.exit(3)\n"
+        "cg_state='populated' if populated else ('empty' if cg.exists() else 'absent')\n"
+        "print(json.dumps({'state':state,'boot_id':boot,'pid':pid,'start_ticks':start,'binary_path':expected_binary,'cgroup_state':cg_state},sort_keys=True))\n"
+    )
+    import base64
+    encoded_absence_script = base64.b64encode(absence_script.encode("utf-8")).decode("ascii")
+    absence_command = "exec(__import__('base64').b64decode(%r))" % encoded_absence_script
     for tool in ("sockperf", "iperf3"):
         unit = f"cnb-{connection.deployment_id}-{tool}"
         remaining = deadline.remaining(clock, cleanup=True)
@@ -736,7 +859,8 @@ def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
             min(connection.timeouts.command_seconds, remaining))
         result = _execute(runner, stop)
         actions.append(_action(stop.action_id, stop.action_type, vm, stop, result))
-        if result.outcome != CommandOutcome.SUCCEEDED:
+        unit_not_loaded = _systemd_exact_unit_not_loaded(result, unit)
+        if result.outcome != CommandOutcome.SUCCEEDED and not unit_not_loaded:
             failures.append(f"{tool} listener stop command failed")
         remaining = deadline.remaining(clock, cleanup=True)
         if remaining <= 0:
@@ -744,7 +868,7 @@ def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
             continue
         inspect = _request(f"f09-listener-exit-{connection.deployment_id}-{tool}", vm,
             ["systemctl", "show", unit,
-             "--property=LoadState,ActiveState,MainPID,InactiveEnterTimestamp"],
+             "--property=LoadState,ActiveState,MainPID,InactiveEnterTimestamp,ControlGroup"],
             min(connection.timeouts.server_seconds, remaining))
         inspected = _execute(runner, inspect)
         actions.append(_action(inspect.action_id, inspect.action_type, vm, inspect, inspected))
@@ -753,20 +877,109 @@ def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
             continue
         fields = dict(line.split("=", 1) for line in inspected.stdout.splitlines() if "=" in line)
         observations[tool] = fields
-        if (fields.get("LoadState") != "loaded" or fields.get("ActiveState") != "inactive"
-                or fields.get("MainPID") != "0"):
-            failures.append(f"{tool} listener is not observed inactive with MainPID=0")
+        load_state, active_state, main_pid = (fields.get("LoadState"),
+            fields.get("ActiveState"), fields.get("MainPID"))
+        terminal_shape = main_pid == "0" and (
+            (load_state == "loaded" and active_state in {"inactive", "failed"})
+            or (load_state == "not-found" and active_state == "inactive"))
+        if not terminal_shape:
+            failures.append(f"{tool} listener is not observed terminal with MainPID=0")
             continue
-        raw_time = fields.get("InactiveEnterTimestamp", "")
+        if unit_not_loaded and not (load_state == "not-found" and active_state == "inactive"):
+            failures.append(f"{tool} listener stop command failed")
+            continue
+        raw_time = fields.get("InactiveEnterTimestamp", "").strip()
+        observed = None
+        if raw_time:
+            try:
+                observed = datetime.strptime(raw_time, "%a %Y-%m-%d %H:%M:%S %Z")
+                if raw_time.endswith(" UTC"):
+                    observed = observed.replace(tzinfo=timezone.utc)
+                if observed.tzinfo is None or observed.utcoffset() is None:
+                    raise ValueError("systemd terminal timestamp is not timezone-aware")
+                observed = observed.astimezone(timezone.utc)
+            except ValueError:
+                failures.append(f"{tool} listener terminal timestamp is malformed")
+                continue
+        elif not (load_state == "not-found" and active_state == "inactive"):
+            failures.append(f"{tool} listener terminal timestamp is unavailable")
+            continue
+
+        # Keep the legacy loaded/inactive/timestamp proof unchanged. Other
+        # terminal states need the original typed F02 process identity.
+        if load_state == "loaded" and active_state == "inactive" and observed is not None:
+            observations[tool]["closed_at_utc"] = observed.isoformat()
+            observations[tool]["closure_timestamp_basis"] = "systemd_inactive_enter_timestamp"
+            continue
+        if result.outcome != CommandOutcome.SUCCEEDED and not unit_not_loaded:
+            continue
+        saved = expected_by_tool.get(tool)
+        saved_identity_ok = (saved is not None and getattr(saved, "role", None) == "vm_b"
+            and getattr(saved, "state", None) == "active" and getattr(saved, "unit", None) == unit
+            and getattr(saved, "binary_path", None) == f"/var/lib/cnb/install/bin/{tool}"
+            and type(getattr(saved, "pid", None)) is int and saved.pid > 1
+            and isinstance(getattr(saved, "boot_id", None), str)
+            and re.fullmatch(r"[a-f0-9-]{36}", saved.boot_id) is not None
+            and type(getattr(saved, "start_ticks", None)) is int and saved.start_ticks > 0)
+        if not saved_identity_ok:
+            failures.append(f"{tool} listener saved process identity is unavailable or mismatched")
+            continue
+        cgroup = fields.get("ControlGroup", "").strip() or f"/system.slice/{unit}.service"
+        cgroup_parts = PurePosixPath(cgroup).parts
+        if (not cgroup.startswith("/system.slice/") or cgroup_parts[-1:] != (f"{unit}.service",)
+                or ".." in cgroup_parts):
+            failures.append(f"{tool} listener unit cgroup identity is unavailable or mismatched")
+            continue
+        remaining = deadline.remaining(clock, cleanup=True)
+        if remaining <= 0:
+            failures.append(f"{tool} listener process-absence verification exceeded the cleanup allowance")
+            continue
+        verify = _request(f"f09-listener-process-absence-{connection.deployment_id}-{tool}", vm,
+            ["python3", "-c", absence_command, str(saved.pid), saved.boot_id, str(saved.start_ticks),
+             saved.binary_path, cgroup],
+            min(connection.timeouts.server_seconds, remaining))
+        verified = _execute(runner, verify)
+        actions.append(_action(verify.action_id, verify.action_type, vm, verify, verified))
+        if verified.outcome != CommandOutcome.SUCCEEDED:
+            failures.append(f"{tool} saved process identity absence could not be verified")
+            continue
         try:
-            observed = datetime.strptime(raw_time, "%a %Y-%m-%d %H:%M:%S %Z")
-            if raw_time.endswith(" UTC"):
-                observed = observed.replace(tzinfo=timezone.utc)
-            if observed.tzinfo is None or observed.utcoffset() is None:
-                raise ValueError("systemd terminal timestamp is not timezone-aware")
-            observations[tool]["closed_at_utc"] = observed.astimezone(timezone.utc).isoformat()
+            process = json.loads(verified.stdout.strip().splitlines()[-1])
+            if (set(process) != {"state", "boot_id", "pid", "start_ticks", "binary_path", "cgroup_state"}
+                    or process.get("state") != "absent" or process.get("boot_id") != saved.boot_id
+                    or process.get("pid") != saved.pid or process.get("start_ticks") is not None
+                    or process.get("binary_path") != saved.binary_path
+                    or process.get("cgroup_state") not in {"empty", "absent"}):
+                raise ValueError("saved process identity is present, reused, or from another boot")
+        except (ValueError, KeyError, IndexError, TypeError):
+            failures.append(f"{tool} saved process identity absence is not proven")
+            continue
+        remaining = deadline.remaining(clock, cleanup=True)
+        if remaining <= 0:
+            failures.append(f"{tool} listener closure clock exceeded the cleanup allowance")
+            continue
+        guest_clock = _request(f"f09-listener-closure-clock-{connection.deployment_id}-{tool}", vm,
+            ["python3", "-c",
+             "import datetime; print(datetime.datetime.now(datetime.timezone.utc).isoformat())"],
+            min(connection.timeouts.server_seconds, remaining))
+        clock_result = _execute(runner, guest_clock)
+        actions.append(_action(guest_clock.action_id, guest_clock.action_type, vm, guest_clock, clock_result))
+        if clock_result.outcome != CommandOutcome.SUCCEEDED:
+            failures.append(f"{tool} authenticated guest closure clock could not be observed")
+            continue
+        try:
+            upper_bound = datetime.fromisoformat(clock_result.stdout.strip().replace("Z", "+00:00"))
+            if upper_bound.tzinfo is None or upper_bound.utcoffset() is None:
+                raise ValueError("guest closure clock lacks UTC offset")
+            upper_bound = upper_bound.astimezone(timezone.utc)
         except ValueError:
-            failures.append(f"{tool} listener terminal timestamp is unavailable or malformed")
+            failures.append(f"{tool} authenticated guest closure clock is malformed")
+            continue
+        if observed is not None:
+            upper_bound = max(upper_bound, observed)
+            observations[tool]["inactive_enter_timestamp_utc"] = observed.isoformat()
+        observations[tool]["closed_at_utc"] = upper_bound.isoformat()
+        observations[tool]["closure_timestamp_basis"] = "authenticated_guest_utc_after_saved_process_and_unit_cgroup_absence"
     times = [datetime.fromisoformat(row["closed_at_utc"]) for row in observations.values()
              if "closed_at_utc" in row]
     closed_at = max(times) if len(times) == 2 and not failures else None
@@ -776,8 +989,13 @@ def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
 
 def inventory_remote_workspace(connection: Any, *, role: str, workspace: str, runner: Any,
         deadline: Any, clock: Callable[[], float] = __import__("time").monotonic,
-        maximum_files: int = 10000) -> RemoteFileInventory:
-    """Read a bounded, symlink-free inventory and hashes from one closed VM workspace."""
+        maximum_files: int = 10000, declarations: Sequence[Any] | None = None) -> RemoteFileInventory:
+    """Read a bounded, symlink-free inventory of the declared files in a closed VM workspace.
+
+    Omitting declarations preserves the legacy full-workspace scan for callers
+    that need it. Lifecycle retrieval supplies its ArtifactInput declarations,
+    so unrelated runtime and build trees do not enter native-result inventory.
+    """
     from .access import _action, _execute, _request
     from .contracts.common import CommandOutcome
 
@@ -793,27 +1011,92 @@ def inventory_remote_workspace(connection: Any, *, role: str, workspace: str, ru
     if remaining <= 0:
         return RemoteFileInventory(connection.deployment_id, role, workspace, (), (),
             ("cleanup allowance exhausted before remote inventory",))
-    source = "\n".join((
-        "import hashlib,json,pathlib,sys",
-        "root=pathlib.Path(sys.argv[1]); bound=int(sys.argv[2])",
-        "root.is_dir() and not root.is_symlink() or sys.exit(2)",
-        "rows=[]",
-        "for path in sorted(root.rglob('*')):",
-        " if path.is_symlink(): sys.exit(3)",
-        " if path.is_file():",
-        "  rel=path.relative_to(root).as_posix()",
-        "  rel and not rel.startswith('/') and '..' not in pathlib.PurePosixPath(rel).parts or sys.exit(4)",
-        "  h=hashlib.sha256(); size=0",
-        "  with path.open('rb') as stream:",
-        "   while True:",
-        "    chunk=stream.read(1048576)",
-        "    if not chunk: break",
-        "    h.update(chunk); size+=len(chunk)",
-        "  rows.append({'path':rel,'size_bytes':size,'sha256':h.hexdigest()})",
-        "  len(rows)<=bound or sys.exit(5)",
-        "print(json.dumps({'files':rows},sort_keys=True,separators=(',',':')))",
-    ))
-    command = "python3 -c " + shlex.quote("exec(" + repr(source) + ")") + " " + shlex.quote(workspace) + " " + str(maximum_files)
+    args = [shlex.quote(workspace), str(maximum_files)]
+    if declarations is None:
+        source = "\n".join((
+            "import hashlib,json,pathlib,sys",
+            "root=pathlib.Path(sys.argv[1]); bound=int(sys.argv[2])",
+            "root.is_dir() and not root.is_symlink() or sys.exit(2)",
+            "rows=[]",
+            "for path in sorted(root.rglob('*')):",
+            " if path.is_symlink(): sys.exit(3)",
+            " if path.is_file():",
+            "  rel=path.relative_to(root).as_posix()",
+            "  rel and not rel.startswith('/') and '..' not in pathlib.PurePosixPath(rel).parts or sys.exit(4)",
+            "  h=hashlib.sha256(); size=0",
+            "  with path.open('rb') as stream:",
+            "   while True:",
+            "    chunk=stream.read(1048576)",
+            "    if not chunk: break",
+            "    h.update(chunk); size+=len(chunk)",
+            "  rows.append({'path':rel,'size_bytes':size,'sha256':h.hexdigest()})",
+            "  len(rows)<=bound or sys.exit(5)",
+            "print(json.dumps({'files':rows},sort_keys=True,separators=(',',':')))",
+        ))
+    else:
+        from .contracts.artifacts import ArtifactInput
+        specs = []
+        for declaration in declarations:
+            if not isinstance(declaration, ArtifactInput):
+                raise ValueError("declared inventory requires typed artifact inputs")
+            declared_role = str(getattr(declaration.producer, "value", declaration.producer))
+            if declared_role != role:
+                raise ValueError("declared inventory contains an artifact for another role")
+            if declaration.path is not None:
+                specs.append({"path": declaration.path})
+            else:
+                template = declaration.path_template
+                if template is None or template.count("{chunk_id}") != 1:
+                    raise ValueError("declared dynamic inventory requires one chunk_id template")
+                specs.append({"path_template": template})
+        if len(specs) > maximum_files:
+            raise ValueError("declared inventory exceeds its file bound")
+        source = "\n".join((
+            "import hashlib,json,pathlib,sys",
+            "root=pathlib.Path(sys.argv[1]); bound=int(sys.argv[2]); specs=json.loads(sys.argv[3])",
+            "root.is_dir() and not root.is_symlink() or sys.exit(2)",
+            "rows=[]; seen=set()",
+            "def checked(path):",
+            " relative=path.relative_to(root)",
+            " current=root",
+            " for part in relative.parts:",
+            "  current=current/part",
+            "  if current.is_symlink(): sys.exit(3)",
+            " return current",
+            "def add(path):",
+            " path=checked(path)",
+            " if not path.exists(): return",
+            " if not path.is_file(): sys.exit(4)",
+            " rel=path.relative_to(root).as_posix()",
+            " if rel in seen: return",
+            " seen.add(rel)",
+            " h=hashlib.sha256(); size=0",
+            " with path.open('rb') as stream:",
+            "  while True:",
+            "   chunk=stream.read(1048576)",
+            "   if not chunk: break",
+            "   h.update(chunk); size+=len(chunk)",
+            " rows.append({'path':rel,'size_bytes':size,'sha256':h.hexdigest()})",
+            " len(rows)<=bound or sys.exit(5)",
+            "for spec in specs:",
+            " if 'path' in spec:",
+            "  add(root/spec['path']); continue",
+            " template=spec['path_template']; relative=pathlib.PurePosixPath(template)",
+            " parent=checked(root/str(relative.parent))",
+            " name=relative.name; prefix,suffix=name.split('{chunk_id}')",
+            " if not parent.exists(): continue",
+            " if not parent.is_dir(): sys.exit(4)",
+            " for candidate in sorted(parent.iterdir()):",
+            "  item=candidate.name",
+            "  if not item.startswith(prefix) or not item.endswith(suffix): continue",
+            "  chunk=item[len(prefix):len(item)-len(suffix) if suffix else None]",
+            "  if not chunk or any(not (c.isalnum() or c in '._-') for c in chunk): continue",
+            "  add(candidate)",
+            "print(json.dumps({'files':rows},sort_keys=True,separators=(',',':')))",
+        ))
+        args.append(shlex.quote(json.dumps(specs, sort_keys=True, separators=(",", ":"))))
+    command = ("python3 -c " + shlex.quote("exec(" + repr(source) + ")")
+        + " " + " ".join(args))
     request = _request(f"f09-inventory-{connection.deployment_id}-{role}", vm,
         ["sh", "-c", command], min(connection.timeouts.transfer_seconds, remaining))
     result = _execute(runner, request)
@@ -850,7 +1133,28 @@ def aws_hooks(driver: AwsProviderDriver, deployment: ProviderDeploymentInput,
               expiry_request: ExpiryRequest, *, stages: RemoteStages,
               reservation: Any = None, claim_data: Any = None, on_protected=None):
     from .orchestration import ProviderHooks
-    state: dict[str, Any] = {"deployment": _deployment_with(deployment, reservation=reservation)}
+    hook_deployment = _deployment_with(deployment, reservation=reservation)
+    state: dict[str, Any] = {"deployment": hook_deployment}
+
+    def cleanup_identity():
+        """Return cleanup scope from the original hook inputs, never a result payload."""
+        from .contracts.common import Provider
+        from .providers.aws import AwsProviderError, _namespace
+        try:
+            original = hook_deployment
+            regions = driver._regions(original)
+            if (getattr(original.provider, "value", original.provider) != Provider.AWS.value
+                    or expiry_request.provider != Provider.AWS
+                    or expiry_request.run_id != original.run_id
+                    or expiry_request.deployment_id != original.deployment_id
+                    or expiry_request.resource_namespace != _namespace(original)
+                    or expiry_request.target_selector != driver._target_selector(original, regions)):
+                return None
+            return {"account_id": driver.settings.account_id, "regions": regions,
+                "run_id": original.run_id, "deployment_id": original.deployment_id}
+        except (AttributeError, AwsProviderError, KeyError, TypeError, ValueError):
+            return None
+
     def protect():
         evidence = driver.register_expiry(state["deployment"], expiry_request)
         state["deployment"] = _deployment_with(state["deployment"], expiry=evidence)
@@ -870,6 +1174,7 @@ def aws_hooks(driver: AwsProviderDriver, deployment: ProviderDeploymentInput,
         retrieve=lambda: stages.retrieve(state["deployment"], _last_result(state)),
         cleanup=lambda: driver.cleanup(state["deployment"]),
         cancel=stages.cancel,
+        aws_cleanup_identity=cleanup_identity,
     )
 
 

@@ -671,7 +671,10 @@ class _Runner:
             else:
                 measure = 60 if mode == ExperimentMode.SHORT_STUDY else 10
                 for index, unit in enumerate(units):
-                    probe = (65 if mode == ExperimentMode.SHORT_STUDY else 15) if unit.phase == BenchmarkPhase.IDLE_LATENCY else (70 if mode == ExperimentMode.SHORT_STUDY else 20)
+                    # Keep the five-second Sockperf warm-up before the nominal
+                    # measured window and leave an unmeasured tail for native
+                    # filter and clock-boundary uncertainty.
+                    probe = 70 if mode == ExperimentMode.SHORT_STUDY else 20
                     self._run_unit(unit, seconds=measure, probe_seconds=probe, tcp=unit.phase != BenchmarkPhase.IDLE_LATENCY,
                                    streams=self._streams(unit))
                     if index < len(units) - 1:
@@ -936,7 +939,7 @@ def run_measurement(observation: ResolvedObservation, context: MeasurementContex
     result = _Runner(validated, context, processes, clock).run()
     from .bootstrap import materialize_build_identity_artifacts
     build_records = materialize_build_identity_artifacts(Path(context.root), context.identity.deployment_id,
-        context.build_observations)
+        context.build_observations, include_controller_bundle=False)
     if build_records:
         result = replace(result, artifact_records=build_records)
     if not context.source_artifact_records or not context.build_observations:

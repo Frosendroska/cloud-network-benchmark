@@ -74,35 +74,42 @@ def test_materialized_jsonl_records_are_consumed_incrementally(tmp_path):
 
 def _materialize_complete_bundle(repository_root, tmp_path, frozen_clock, deterministic_token,
                                 fake_git_commits, request, *, config_name="exp-001-multi-provider.yaml",
-                                mode_override=None, provider="aws", frozen_n=False, shared_slot=False):
+                                mode_override=None, provider="aws", frozen_n=False, shared_slot=False,
+                                initialized_campaign=None, initialized_config_path=None, schedule_entry=None):
     from tests.unit.test_validation import NOW, make_input
 
-    config_path=repository_root/"configs/experiments"/config_name
-    config_data=yaml.safe_load(config_path.read_text())
-    if mode_override == "acceptance":
-        config_data["mode"]="acceptance"
-        config_data["benchmark"]["measured_seconds"]=10
-        config_data["admission"]["requires_common_n"]=False
-        config_data["admission"]["requires_schedule"]=False
-    if frozen_n:
-        config_data["benchmark"]["common_n"]={"state":"frozen","common_n":4,
-            "source_campaign_id":"prior-calibration-campaign","source_sha256":"d"*64,"plateau_found":True}
-    config_data["scheduled_start"]="2026-10-21T00:00:00Z"
-    config_path=repository_root/"configs/tests"/f"f08-{tmp_path.name}-{provider}.yaml"
-    request.addfinalizer(lambda: config_path.unlink(missing_ok=True))
-    config_path.write_text(yaml.safe_dump(config_data,sort_keys=False))
-    entry_id="f08-shared-short-study" if shared_slot else f"f08-{tmp_path.name}-{provider}"
-    row=f"{entry_id},{config_data['experiment_id']},{config_data['config_id']}"
-    schedule=ScheduleEntry(schema_version=2,entry_id=entry_id,config_id=config_data["config_id"],
-        experiment_id=config_data["experiment_id"],scheduled_start=datetime(2026,10,21,tzinfo=NOW.tzinfo),
-        window_label="morning",source_path="tests/fixtures/f08/schedule.csv",
-        source_sha256=hashlib.sha256(b"synthetic F08 schedule fixture").hexdigest(),
-        row_sha256=hashlib.sha256(row.encode()).hexdigest(),original_header="entry_id,experiment_id,config_id",
-        original_row=row,columns=["entry_id","experiment_id","config_id"],priority="P0")
-    initialized = initialize_campaign(config_path,
-        repository_root, tmp_path / "results", frozen_clock, deterministic_token,
-        StaticGitProvenance(fake_git_commits["implementation"]), StaticGitProvenance(fake_git_commits["design"]),
-        schedule_entry=schedule)
+    if initialized_campaign is None:
+        config_folder = "tests" if mode_override == "acceptance" else "experiments"
+        if mode_override == "acceptance" and config_name == "exp-001-multi-provider.yaml":
+            config_name = "exp-903-three-provider-smoke.yaml"
+        config_path=repository_root/"configs"/config_folder/config_name
+        config_data=yaml.safe_load(config_path.read_text())
+        if frozen_n:
+            config_data["benchmark"]["common_n"]={"state":"frozen","common_n":4,
+                "source_campaign_id":"prior-calibration-campaign","source_sha256":"d"*64,"plateau_found":True}
+        config_data["scheduled_start"]="2026-10-21T00:00:00Z"
+        config_path=repository_root/"configs/tests"/f"f08-{tmp_path.name}-{provider}.yaml"
+        request.addfinalizer(lambda: config_path.unlink(missing_ok=True))
+        config_path.write_text(yaml.safe_dump(config_data,sort_keys=False))
+        entry_id="f08-shared-short-study" if shared_slot else f"f08-{tmp_path.name}-{provider}"
+        row=f"{entry_id},{config_data['experiment_id']},{config_data['config_id']}"
+        schedule=ScheduleEntry(schema_version=2,entry_id=entry_id,config_id=config_data["config_id"],
+            experiment_id=config_data["experiment_id"],scheduled_start=datetime(2026,10,21,tzinfo=NOW.tzinfo),
+            window_label="morning",source_path="tests/fixtures/f08/schedule.csv",
+            source_sha256=hashlib.sha256(b"synthetic F08 schedule fixture").hexdigest(),
+            row_sha256=hashlib.sha256(row.encode()).hexdigest(),original_header="entry_id,experiment_id,config_id",
+            original_row=row,columns=["entry_id","experiment_id","config_id"],priority="P0")
+        initialized = initialize_campaign(config_path,
+            repository_root, tmp_path / "results", frozen_clock, deterministic_token,
+            StaticGitProvenance(fake_git_commits["implementation"]), StaticGitProvenance(fake_git_commits["design"]),
+            schedule_entry=schedule)
+    else:
+        if initialized_config_path is None or schedule_entry is None:
+            raise ValueError("reused F08 campaign requires its exact config path and schedule entry")
+        initialized = initialized_campaign
+        config_path = Path(initialized_config_path)
+        config_data = yaml.safe_load(config_path.read_text())
+        schedule = schedule_entry
     child_ref = next(item for item in initialized.children if item.provider == provider)
     child_path, child_root = Path(child_ref.manifest_path), Path(child_ref.result_path)
     child = json.loads(child_path.read_text())
@@ -227,7 +234,7 @@ def _materialize_complete_bundle(repository_root, tmp_path, frozen_clock, determ
             clock_mappings=[mapping_a, mapping_b] if not idle_phase else [mapping_a])
         timings.append(timing)
         if not day_unit and not chunk_unit:
-            sockperf_argv=["sockperf","under-load","-i","10.0.0.2","--full-rtt","--no-rdtsc","-m","64","--mps","1000","--reply-every","1","-p","11111","-t",str(duration+5 if idle_phase else duration+10 if not chunk_unit else duration),"--full-log"]
+            sockperf_argv=["sockperf","under-load","-i","10.0.0.2","--full-rtt","--no-rdtsc","-m","64","--mps","1000","--reply-every","1","-p","11111","-t",str(duration+10 if not chunk_unit else duration),"--full-log"]
             commands.append(command(unit.unit_id,"vm_a",sockperf_argv,start_offset))
             if builds:
                 sock_build=next(b for b in builds if b.tool=="sockperf")
@@ -529,7 +536,8 @@ def _materialize_complete_bundle(repository_root, tmp_path, frozen_clock, determ
     assert result.validation_status.data_validity == expected_validity, [(item.code,item.unit_id,item.artifact_id,item.message) for item in result.findings]
     assert result.metrics.value["execution"]["bundle_complete"] is (expected_validity=="valid")
     summary=summarize_validation(result)
-    assert "EXP-001" in summary
+    assert config_data["experiment_id"] in summary
+    assert value.identity.experiment_id in summary
     assert "Valid interval bounds (iperf3_server_log;" in summary
     assert validate_bundle(complete,evaluated_at=NOW).model_dump(mode="json")==result.model_dump(mode="json")
     assert evaluate_comparison([complete],[result])[run_id].validation_status.comparison_eligibility=="ineligible"

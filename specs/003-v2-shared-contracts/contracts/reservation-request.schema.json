@@ -166,10 +166,423 @@
       ],
       "title": "Provider",
       "type": "string"
+    },
+    "Scenario": {
+      "enum": [
+        "same_zone",
+        "cross_zone",
+        "placement_optimization",
+        "inter_region"
+      ],
+      "title": "Scenario",
+      "type": "string"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "timing_profile": {
+            "const": "azure_exp901_sweden_acceptance_v1"
+          }
+        },
+        "required": [
+          "timing_profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "config_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "context": {
+            "const": "failure_check"
+          },
+          "experiment_id": {
+            "const": "EXP-901"
+          },
+          "lifetime_cap_seconds": {
+            "const": 1800
+          },
+          "mode": {
+            "const": "acceptance"
+          },
+          "resolved_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "scenario": {
+            "const": "same_zone"
+          },
+          "selected_providers": {
+            "const": [
+              "azure"
+            ]
+          }
+        },
+        "required": [
+          "experiment_id",
+          "context",
+          "scenario",
+          "config_sha256",
+          "resolved_sha256"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workflow_profile": {
+            "const": "all_cloud_acceptance_v1"
+          }
+        },
+        "required": [
+          "workflow_profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "lifetime_cap_seconds": {
+            "const": 4200
+          },
+          "mode": {
+            "const": "acceptance"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workflow_profile": {
+            "const": "all_cloud_calibration_v1"
+          }
+        },
+        "required": [
+          "workflow_profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "lifetime_cap_seconds": {
+            "const": 5100
+          },
+          "mode": {
+            "const": "calibration"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workflow_profile": {
+            "const": "all_cloud_failure_acceptance_v1"
+          }
+        },
+        "required": [
+          "workflow_profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "lifetime_cap_seconds": {
+            "const": 3900
+          },
+          "mode": {
+            "const": "acceptance"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workflow_profile": {
+            "const": "diagnostic_day_26h_v1"
+          }
+        },
+        "required": [
+          "workflow_profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "config_id": {
+            "const": "exp-001-day"
+          },
+          "config_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "context": {
+            "const": "standard"
+          },
+          "experiment_id": {
+            "const": "EXP-001"
+          },
+          "lifetime_cap_seconds": {
+            "const": 93600
+          },
+          "mode": {
+            "const": "diagnostic_day"
+          },
+          "resolved_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "scenario": {
+            "const": "same_zone"
+          },
+          "schedule_entry_id": {
+            "properties": {
+              "value": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "value"
+            ]
+          },
+          "selected_providers": {
+            "const": [
+              "aws",
+              "azure",
+              "gcp"
+            ]
+          }
+        },
+        "required": [
+          "experiment_id",
+          "context",
+          "scenario",
+          "config_sha256",
+          "resolved_sha256",
+          "schedule_entry_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workflow_profile": {
+            "const": "diagnostic_day_27h_v1"
+          }
+        },
+        "required": [
+          "workflow_profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "config_id": {
+            "const": "exp-001-day"
+          },
+          "config_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "context": {
+            "const": "standard"
+          },
+          "experiment_id": {
+            "const": "EXP-001"
+          },
+          "lifetime_cap_seconds": {
+            "const": 97200
+          },
+          "mode": {
+            "const": "diagnostic_day"
+          },
+          "resolved_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "scenario": {
+            "const": "same_zone"
+          },
+          "schedule_entry_id": {
+            "properties": {
+              "value": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "value"
+            ]
+          },
+          "selected_providers": {
+            "const": [
+              "aws",
+              "azure",
+              "gcp"
+            ]
+          }
+        },
+        "required": [
+          "experiment_id",
+          "context",
+          "scenario",
+          "config_sha256",
+          "resolved_sha256",
+          "schedule_entry_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "not": {
+          "anyOf": [
+            {
+              "properties": {
+                "workflow_profile": {
+                  "const": "all_cloud_acceptance_v1"
+                }
+              },
+              "required": [
+                "workflow_profile"
+              ]
+            },
+            {
+              "properties": {
+                "workflow_profile": {
+                  "const": "all_cloud_failure_acceptance_v1"
+                }
+              },
+              "required": [
+                "workflow_profile"
+              ]
+            },
+            {
+              "properties": {
+                "timing_profile": {
+                  "const": "azure_exp901_sweden_acceptance_v1"
+                }
+              },
+              "required": [
+                "timing_profile"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "mode": {
+            "const": "acceptance"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "then": {
+        "properties": {
+          "lifetime_cap_seconds": {
+            "const": 1200
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "short_study"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "then": {
+        "properties": {
+          "lifetime_cap_seconds": {
+            "const": 1200
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "not": {
+          "anyOf": [
+            {
+              "properties": {
+                "workflow_profile": {
+                  "const": "all_cloud_calibration_v1"
+                }
+              },
+              "required": [
+                "workflow_profile"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "mode": {
+            "const": "calibration"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "then": {
+        "properties": {
+          "lifetime_cap_seconds": {
+            "const": 1800
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "not": {
+          "anyOf": [
+            {
+              "properties": {
+                "workflow_profile": {
+                  "const": "diagnostic_day_26h_v1"
+                }
+              },
+              "required": [
+                "workflow_profile"
+              ]
+            },
+            {
+              "properties": {
+                "workflow_profile": {
+                  "const": "diagnostic_day_27h_v1"
+                }
+              },
+              "required": [
+                "workflow_profile"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "mode": {
+            "const": "diagnostic_day"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "then": {
+        "properties": {
+          "lifetime_cap_seconds": {
+            "const": 87600
+          }
+        }
+      }
+    }
+  ],
   "properties": {
     "active_reserved_usd": {
       "$ref": "#/$defs/Evidence_float_"
@@ -184,8 +597,50 @@
       "title": "Config Id",
       "type": "string"
     },
+    "config_sha256": {
+      "anyOf": [
+        {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Config Sha256"
+    },
+    "context": {
+      "anyOf": [
+        {
+          "enum": [
+            "standard",
+            "failure_check",
+            "replacement"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Context"
+    },
     "estimated_cost_usd": {
       "$ref": "#/$defs/Evidence_float_"
+    },
+    "experiment_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Experiment Id"
     },
     "incurred_cost_usd": {
       "$ref": "#/$defs/Evidence_float_"
@@ -194,7 +649,12 @@
       "enum": [
         1200,
         1800,
-        87600
+        3900,
+        4200,
+        5100,
+        87600,
+        93600,
+        97200
       ],
       "title": "Lifetime Cap Seconds",
       "type": "integer"
@@ -215,6 +675,30 @@
       ],
       "title": "Priority",
       "type": "string"
+    },
+    "resolved_sha256": {
+      "anyOf": [
+        {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Resolved Sha256"
+    },
+    "scenario": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Scenario"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "schedule_entry_id": {
       "$ref": "#/$defs/Evidence_str_"
@@ -241,6 +725,38 @@
       "pattern": "^[a-f0-9]{64}$",
       "title": "Source Sha256",
       "type": "string"
+    },
+    "timing_profile": {
+      "anyOf": [
+        {
+          "const": "azure_exp901_sweden_acceptance_v1",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Timing Profile"
+    },
+    "workflow_profile": {
+      "anyOf": [
+        {
+          "enum": [
+            "all_cloud_acceptance_v1",
+            "all_cloud_calibration_v1",
+            "all_cloud_failure_acceptance_v1",
+            "diagnostic_day_26h_v1",
+            "diagnostic_day_27h_v1"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Workflow Profile"
     }
   },
   "required": [

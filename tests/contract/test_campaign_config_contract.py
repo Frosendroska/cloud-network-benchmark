@@ -6,6 +6,7 @@ import pytest
 import yaml
 
 from cloud_network_benchmark.config import load_campaign
+from cloud_network_benchmark.campaign_inputs import CONFIGS, _frozen_config
 from cloud_network_benchmark.contracts import CampaignConfiguration
 from cloud_network_benchmark.errors import ValidationError
 
@@ -119,7 +120,7 @@ def test_northern_locality_rejects_wrong_zone_identity_and_network(
         CampaignConfiguration.model_validate(data)
     item["zones"] = {"vm_a": zone, "vm_b": zone}
     data["experiment_id"] = wrong_experiment
-    with pytest.raises(ValueError, match="regions/zones do not match"):
+    with pytest.raises(ValueError, match="failure_check experiment identity must match its registered provider"):
         CampaignConfiguration.model_validate(data)
     data["experiment_id"] = {"aws":"EXP-900", "azure":"EXP-901", "gcp":"EXP-902"}[provider]
     item["network"]["address_spaces"][region] = "10.99.0.0/16" if provider != "gcp" else "10.99.1.0/24"
@@ -167,18 +168,59 @@ def test_northern_research_configs_resolve_through_normal_entrypoint(repository_
     assert {config.provider_configs[p].regions.vm_a for p in config.selected_providers} == {
         "eu-north-1", "swedencentral", "europe-north1"
     }
-    assert {config.provider_configs[p].regions.vm_b for p in config.selected_providers} == {
-        "eu-north-1", "swedencentral", "europe-north1"
-    }
     if config.scenario == "placement_optimization":
         assert config.provider_configs["gcp"].placement.collocated is True
         assert config.provider_configs["gcp"].placement.max_distance is None
 
 
+def test_paired_week_uses_the_same_northern_s1_s3_configs(repository_root: Path) -> None:
+    for slot in ("s1", "s3"):
+        config, _source, _provenance, _role = load_campaign(repository_root / CONFIGS[slot], repository_root)
+        assert config.scenario == ("same_zone" if slot == "s1" else "placement_optimization")
+        assert {config.provider_configs[p].regions.vm_a for p in config.selected_providers} == {
+            "eu-north-1", "swedencentral", "europe-north1"
+        }
+
+
 def test_northern_research_rejects_unregistered_scenario_and_zone(repository_root: Path) -> None:
     data = yaml.safe_load((repository_root / "configs/experiments/exp-001-multi-provider.yaml").read_text())
     data["scenario"] = "cross_zone"
-    data["provider_configs"]["aws"]["zones"] = {"vm_a": "eu-north-1a", "vm_b": "eu-north-1b"}
+    with pytest.raises(ValueError):
+        CampaignConfiguration.model_validate(data)
+
+
+def test_northern_s1_s3_acceptance_configs_resolve_without_fallback(repository_root: Path) -> None:
+    s1 = yaml.safe_load((repository_root / "configs/tests/exp-903-three-provider-smoke.yaml").read_text())
+    CampaignConfiguration.model_validate(s1)
+    s3 = yaml.safe_load((repository_root / "configs/experiments/exp-003-placement-optimization.yaml").read_text())
+    providers = {name: {"controller_cidr": "203.0.113.4/32"} for name in ("aws", "azure", "gcp")}
+    frozen = _frozen_config(s3, "s3_acceptance", {"providers": providers}, "V-S3")
+    config = CampaignConfiguration.model_validate(frozen)
+    assert config.mode == "acceptance" and config.scenario == "placement_optimization"
+    assert config.provider_configs["gcp"].zones.vm_a == "europe-north1-c"
+    assert config.provider_configs["gcp"].placement.collocated is True
+    assert config.provider_configs["gcp"].placement.max_distance is None
+
+
+def test_primary_study_rejects_silent_frankfurt_fallback(repository_root: Path) -> None:
+    data = yaml.safe_load((repository_root / "configs/experiments/exp-001-multi-provider.yaml").read_text())
+    aws = data["provider_configs"]["aws"]
+    aws["regions"] = {"vm_a": "eu-central-1", "vm_b": "eu-central-1"}
+    aws["zones"] = {"vm_a": "eu-central-1a", "vm_b": "eu-central-1a"}
+    aws["network"]["address_spaces"] = {"eu-central-1": "10.60.0.0/16"}
+    aws["network"]["subnets"] = {"eu-central-1": ["10.60.1.0/24"]}
+    with pytest.raises(ValueError, match="must use the exercised northern regions"):
+        CampaignConfiguration.model_validate(data)
+
+
+def test_northern_s3_rejects_wrong_shape_and_missing_provider_placement(repository_root: Path) -> None:
+    data = yaml.safe_load((repository_root / "configs/experiments/exp-003-placement-optimization.yaml").read_text())
+    data["provider_configs"]["aws"]["vm_shape"] = "m7i.2xlarge"
+    with pytest.raises(ValueError, match="VM shape"):
+        CampaignConfiguration.model_validate(data)
+    data = yaml.safe_load((repository_root / "configs/experiments/exp-003-placement-optimization.yaml").read_text())
+    data["provider_configs"]["azure"]["placement"]["kind"] = "none"
+    data["provider_configs"]["azure"]["placement"]["name"] = None
     with pytest.raises(ValueError):
         CampaignConfiguration.model_validate(data)
     data = yaml.safe_load((repository_root / "configs/experiments/exp-001-multi-provider.yaml").read_text())
