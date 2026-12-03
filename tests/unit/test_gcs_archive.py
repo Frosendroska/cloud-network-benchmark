@@ -166,6 +166,44 @@ def test_guest_parts_publish_generation_bound_manifest_and_completion(tmp_path):
     assert not list(staging.iterdir())
 
 
+def test_guest_pair_aggregate_inventory_fails_before_storage_access(tmp_path):
+    backend = FakeGCS()
+    stat_calls = []
+    original_stat = backend.stat
+    def counted_stat(key, *, timeout_seconds):
+        stat_calls.append(key)
+        return original_stat(key, timeout_seconds=timeout_seconds)
+    backend.stat = counted_stat
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    fetched = []
+    part_bytes = 60
+    part_sha = "a" * 64
+    part = {"path": "archive.tar.gz.part-00001", "size_bytes": part_bytes,
+        "sha256": part_sha}
+    guest_archives = [{"role": role, "manifest": {
+        "files": [{"path": f"{role}/native.csv", "size_bytes": 60,
+            "sha256": "b" * 64}],
+        "parts": [dict(part)], "raw_bytes": 60, "archive_bytes": part_bytes,
+        "archive_sha256": part_sha}}
+        for role in ("vm_a", "vm_b")]
+
+    with pytest.raises(ValueError, match="aggregate"):
+        publish_guest_archive_parts(guest_archives=guest_archives,
+            fetch_part=lambda *_args: fetched.append(True), staging_directory=staging,
+            backend=backend, bucket="approved-later", provider="gcp",
+            experiment_id="exp-001", run_id="run-aggregate",
+            closed_inventory={"items": []}, maximum_part_bytes=4096,
+            maximum_archive_bytes=100, minimum_controller_free_bytes=0,
+            controller_quota_free_bytes=8192, deadline=Deadline(), clock=lambda: 0.0)
+
+    assert part_bytes <= 100  # either guest inventory fits on its own
+    assert 2 * part_bytes > 100  # the source-bound VM A + VM B total does not
+    assert fetched == []
+    assert stat_calls == []
+    assert backend.objects == {}
+
+
 def test_guest_archive_second_part_readback_failure_retains_each_object_identity(tmp_path):
     backend = FakeGCS()
     archives, _closed = _guest_archive_pair(tmp_path)
@@ -1316,6 +1354,45 @@ def test_guest_archive_rejects_output_inside_source_and_projection_over_limit(tm
     with pytest.raises(ValueError, match="upper bound"):
         create_guest_archive(source, tmp_path / "too-large", maximum_part_bytes=4096,
             maximum_archive_bytes=1, minimum_free_bytes=0)
+
+
+def test_guest_archive_selected_inventory_ignores_unselected_build_symlink(tmp_path):
+    import hashlib
+    from cloud_network_benchmark.guest_archive import create_guest_archive
+
+    source = tmp_path / "workspace"
+    selected = source / "measurements" / "native.csv"
+    selected.parent.mkdir(parents=True)
+    selected.write_bytes(b"frozen native bytes\n")
+    build = source / "build"
+    build.mkdir()
+    (build / "runtime-link").symlink_to("/etc/passwd")
+    inventory = [{"path": "measurements/native.csv", "size_bytes": selected.stat().st_size,
+        "sha256": hashlib.sha256(selected.read_bytes()).hexdigest()}]
+
+    manifest = create_guest_archive(source, tmp_path / "archive",
+        maximum_part_bytes=4096, maximum_archive_bytes=2_000_000,
+        minimum_free_bytes=0, expected_inventory=inventory)
+
+    assert manifest["files"] == inventory
+
+
+def test_guest_archive_selected_inventory_rejects_symlink_in_selected_path(tmp_path):
+    import hashlib
+    from cloud_network_benchmark.guest_archive import create_guest_archive
+
+    source = tmp_path / "workspace"
+    source.mkdir()
+    outside = tmp_path / "outside.csv"
+    outside.write_bytes(b"must not follow\n")
+    (source / "selected.csv").symlink_to(outside)
+    inventory = [{"path": "selected.csv", "size_bytes": outside.stat().st_size,
+        "sha256": hashlib.sha256(outside.read_bytes()).hexdigest()}]
+
+    with pytest.raises(ValueError, match="symlink"):
+        create_guest_archive(source, tmp_path / "archive",
+            maximum_part_bytes=4096, maximum_archive_bytes=2_000_000,
+            minimum_free_bytes=0, expected_inventory=inventory)
 
 
 @pytest.mark.parametrize("corruption", ["missing_part", "generation", "content"])

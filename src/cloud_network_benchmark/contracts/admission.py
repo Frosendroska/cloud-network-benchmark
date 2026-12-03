@@ -24,7 +24,7 @@ from .common import (
     StructuredEvidence,
     utc_datetime,
 )
-from ..validation_profiles import PROFILE_SPECS
+from ..validation_profiles import DAY_26H_PROFILE, DAY_27H_PROFILE, DAY_PROFILES, PROFILE_SPECS
 
 
 class ScheduleEntry(StrictModel):
@@ -89,8 +89,10 @@ def _is_secret_field_name(value: str) -> bool:
 
 class AdmissionRequirements(StrictModel):
     priority: Literal["P0", "P1", "P2", "P3"]
-    lifetime_cap_seconds: Literal[1200, 1800, 3900, 4200, 5100, 87600]
-    workflow_profile: Optional[Literal["all_cloud_acceptance_v1", "all_cloud_calibration_v1", "all_cloud_failure_acceptance_v1"]] = Field(default=None, exclude_if=lambda value: value is None)
+    lifetime_cap_seconds: int = Field(strict=True, ge=1, le=97200)
+    week_workflow_lifetime_cap_seconds: Optional[int] = Field(default=None, strict=True,
+        ge=1200, le=21600, exclude_if=lambda value: value is None)
+    workflow_profile: Optional[Literal["all_cloud_acceptance_v1", "all_cloud_calibration_v1", "all_cloud_failure_acceptance_v1", "diagnostic_day_26h_v1", "diagnostic_day_27h_v1"]] = Field(default=None, exclude_if=lambda value: value is None)
     timing_profile: Optional[Literal["azure_exp901_sweden_acceptance_v1"]] = Field(
         default=None, exclude_if=lambda value: value is None)
     hard_budget_usd: Literal[300] = 300
@@ -131,8 +133,10 @@ class AdmissionRequirements(StrictModel):
             if spec is None or spec["mode"] != mode.value or timing_profile is not None:
                 raise ValueError("workflow profile is unsupported for this mode or timing profile")
             cap = spec["cap_seconds"]
+            if workflow_profile in DAY_PROFILES and scenario != Scenario.SAME_ZONE:
+                raise ValueError("DAY 26-hour profile requires same_zone")
         scheduled = (mode in {ExperimentMode.SHORT_STUDY, ExperimentMode.CALIBRATION, ExperimentMode.DIAGNOSTIC_DAY}
-            and workflow_profile is None)
+            and (workflow_profile is None or mode == ExperimentMode.DIAGNOSTIC_DAY))
         return {
             "priority": priority,
             "lifetime_cap_seconds": cap,
@@ -151,6 +155,17 @@ class AdmissionRequirements(StrictModel):
         return value
 
     @model_validator(mode="after")
+    def cap_is_registered_or_week_bound(self) -> "AdmissionRequirements":
+        registered = {1200, 1800, 87600} | {spec["cap_seconds"] for spec in PROFILE_SPECS.values()}
+        week_cap = self.week_workflow_lifetime_cap_seconds
+        if week_cap is not None:
+            if (not 1200 <= week_cap <= 21600 or self.lifetime_cap_seconds != week_cap):
+                raise ValueError("explicit WEEK lifetime must exactly bind a bounded short-study cap")
+        elif self.lifetime_cap_seconds not in registered:
+            raise ValueError("lifetime_cap_seconds must use a registered mode/profile lifetime or explicit WEEK cap")
+        return self
+
+    @model_validator(mode="after")
     def source_identity_nonblank(self) -> "AdmissionRequirements":
         if not self.cost_input_id.strip():
             raise ValueError("cost_input_id must be nonblank")
@@ -167,9 +182,12 @@ class ReservationRequest(StrictModel):
     selected_providers: list[Provider] = Field(min_length=1)
     mode: ExperimentMode
     priority: Literal["P0", "P1", "P2", "P3"]
-    lifetime_cap_seconds: Literal[1200, 1800, 3900, 4200, 5100, 87600]
+    lifetime_cap_seconds: Literal[1200, 1800, 3900, 4200, 5100, 87600, 93600, 97200]
+    lifetime_cap_seconds: int = Field(strict=True, ge=1, le=87600)
+    week_workflow_lifetime_cap_seconds: Optional[int] = Field(default=None, strict=True,
+        ge=1200, le=21600, exclude_if=lambda value: value is None)
     timing_profile: Optional[Literal["azure_exp901_sweden_acceptance_v1"]] = Field(default=None, exclude_if=lambda value: value is None)
-    workflow_profile: Optional[Literal["all_cloud_acceptance_v1", "all_cloud_calibration_v1", "all_cloud_failure_acceptance_v1"]] = Field(default=None, exclude_if=lambda value: value is None)
+    workflow_profile: Optional[Literal["all_cloud_acceptance_v1", "all_cloud_calibration_v1", "all_cloud_failure_acceptance_v1", "diagnostic_day_26h_v1", "diagnostic_day_27h_v1"]] = Field(default=None, exclude_if=lambda value: value is None)
     experiment_id: Optional[str] = Field(default=None, exclude_if=lambda value: value is None)
     context: Optional[Literal["standard", "failure_check", "replacement"]] = Field(default=None, exclude_if=lambda value: value is None)
     scenario: Optional[Scenario] = Field(default=None, exclude_if=lambda value: value is None)
@@ -205,6 +223,21 @@ class ReservationRequest(StrictModel):
             if spec is None or spec["mode"] != ExperimentMode(self.mode).value or self.timing_profile is not None:
                 raise ValueError("workflow profile is unsupported for this mode or timing profile")
             expected_cap = spec["cap_seconds"]
+            if self.workflow_profile in DAY_PROFILES:
+                if (self.config_id != "exp-001-day" or self.experiment_id != "EXP-001"
+                        or self.context != "standard" or self.scenario != Scenario.SAME_ZONE
+                        or set(self.selected_providers) != {Provider.AWS, Provider.AZURE, Provider.GCP}
+                        or self.config_sha256 is None or self.resolved_sha256 is None
+                        or self.schedule_entry_id.value is None):
+                    raise ValueError("DAY 26-hour profile requires the exact scheduled EXP-001 three-cloud scope and source hashes")
+        if self.week_workflow_lifetime_cap_seconds is not None:
+            if (ExperimentMode(self.mode) != ExperimentMode.SHORT_STUDY
+                    or self.workflow_profile is not None
+                    or self.week_workflow_lifetime_cap_seconds != self.lifetime_cap_seconds):
+                raise ValueError("week_workflow_lifetime_cap_seconds must exactly bind a short_study lifetime cap")
+            expected_cap = self.week_workflow_lifetime_cap_seconds
+        elif ExperimentMode(self.mode) == ExperimentMode.SHORT_STUDY and self.lifetime_cap_seconds != 1200:
+            raise ValueError("non-default short_study lifetime requires an explicit WEEK lifetime binding")
         if self.lifetime_cap_seconds != expected_cap:
             raise ValueError("lifetime_cap_seconds must match reservation mode")
         if self.schedule_entry_id.value is not None and not re.fullmatch(IDENTIFIER_PATTERN, self.schedule_entry_id.value):
@@ -231,8 +264,24 @@ class ReservationRequest(StrictModel):
                 "required": ["experiment_id", "context", "scenario", "config_sha256", "resolved_sha256"]}
         })
         for profile, spec in PROFILE_SPECS.items():
+            then = {"properties": {"mode": {"const": spec["mode"]},
+                    "lifetime_cap_seconds": {"const": spec["cap_seconds"]}}}
+            if profile in DAY_PROFILES:
+                then["properties"].update({
+                    "config_id": {"const": "exp-001-day"},
+                    "selected_providers": {"const": ["aws", "azure", "gcp"]},
+                    "experiment_id": {"const": "EXP-001"},
+                    "context": {"const": "standard"},
+                    "scenario": {"const": "same_zone"},
+                    "config_sha256": {"type": "string", "pattern": SHA256_PATTERN},
+                    "resolved_sha256": {"type": "string", "pattern": SHA256_PATTERN},
+                    "schedule_entry_id": {"properties": {"value": {"type": "string", "minLength": 1}},
+                        "required": ["value"]},
+                })
+                then["required"] = ["experiment_id", "context", "scenario", "config_sha256",
+                    "resolved_sha256", "schedule_entry_id"]
             schema["allOf"].append({"if": {"properties": {"workflow_profile": {"const": profile}}, "required": ["workflow_profile"]},
-                "then": {"properties": {"mode": {"const": spec["mode"]}, "lifetime_cap_seconds": {"const": spec["cap_seconds"]}}}})
+                "then": then})
         for mode, cap in (("acceptance", 1200), ("short_study", 1200),
                           ("calibration", 1800), ("diagnostic_day", 87600)):
             condition = {"properties": {"mode": {"const": mode}}, "required": ["mode"]}
@@ -240,7 +289,8 @@ class ReservationRequest(StrictModel):
                 condition["not"] = {"properties": {"timing_profile": {
                     "const": "azure_exp901_sweden_acceptance_v1"}}, "required": ["timing_profile"]}
             profiles = {"acceptance": ("all_cloud_acceptance_v1", "all_cloud_failure_acceptance_v1"),
-                        "calibration": ("all_cloud_calibration_v1",)}.get(mode, ())
+                        "calibration": ("all_cloud_calibration_v1",),
+                        "diagnostic_day": tuple(sorted(DAY_PROFILES))}.get(mode, ())
             if profiles:
                 existing = condition.get("not")
                 profile_guards = [{"properties": {"workflow_profile": {"const": profile}}, "required": ["workflow_profile"]}
@@ -258,7 +308,7 @@ class ReservationEvidence(StrictModel):
     campaign_id: str = Field(pattern=IDENTIFIER_PATTERN)
     timing_profile: Optional[Literal["azure_exp901_sweden_acceptance_v1"]] = Field(
         default=None, exclude_if=lambda value: value is None)
-    workflow_profile: Optional[Literal["all_cloud_acceptance_v1", "all_cloud_calibration_v1", "all_cloud_failure_acceptance_v1"]] = Field(default=None, exclude_if=lambda value: value is None)
+    workflow_profile: Optional[Literal["all_cloud_acceptance_v1", "all_cloud_calibration_v1", "all_cloud_failure_acceptance_v1", "diagnostic_day_26h_v1", "diagnostic_day_27h_v1"]] = Field(default=None, exclude_if=lambda value: value is None)
     reservation_id: Evidence[str]
     state: Literal["not_evaluated", "reserved", "rejected", "released"]
     reserved_cost_usd: Evidence[float]

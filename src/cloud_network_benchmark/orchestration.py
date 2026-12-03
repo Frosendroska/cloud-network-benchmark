@@ -6,6 +6,7 @@ adapt the merged AWS, Azure and GCP drivers to ``ProviderHooks``.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -105,6 +106,7 @@ class ProviderLifecycleResult:
     interrupted: bool = False
     creation_may_have_started: bool = False
     stage_times: dict[str, dict[str, datetime]] = field(default_factory=dict)
+    stage_diagnostics: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -117,6 +119,7 @@ class LifecycleResult:
     admission_status: str = "not_evaluated"
     admission_reasons: tuple[str, ...] = ()
     reservation_evidence: Any = None
+    registration_gate_started_monotonic: float | None = None
 
 
 class SavedProviderRecovery(StrictModel):
@@ -130,6 +133,7 @@ class SavedProviderRecovery(StrictModel):
     cleanup_timing_status: str | None = Field(default=None, exclude_if=lambda value: value is None)
     cleanup_timing_failure: str | None = Field(default=None, exclude_if=lambda value: value is None)
     archive_status: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
+    guest_free_space_evidence: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SavedLifecycleRecovery(StrictModel):
@@ -203,6 +207,26 @@ def consume_retry_attempt(recovery_path: Path, artifact_id: str) -> bool:
         return SavedLifecycleRecovery.model_validate({**recovery.model_dump(),
             "retry_consumed_ids": [*recovery.retry_consumed_ids, artifact_id]}), True
     return _mutate_recovery_journal(recovery_path, update)
+
+
+def update_provider_guest_free_space(recovery_path: Path, provider: str,
+        evidence: Mapping[str, Any]) -> None:
+    """Persist the DAY27 pre-F03 guest storage witness in the recovery journal."""
+    if provider not in {"aws", "azure", "gcp"} or not isinstance(evidence, Mapping):
+        raise ValueError("guest free-space recovery evidence identity is invalid")
+    if evidence.get("status") not in {"passed", "failed"} or evidence.get("required_free_bytes") != 17_381_195_776:
+        raise ValueError("guest free-space recovery evidence does not match the fixed DAY27 floor")
+    roles = evidence.get("roles")
+    if not isinstance(roles, list) or not roles or any(row.get("role") not in {"vm_a", "vm_b"} for row in roles):
+        raise ValueError("guest free-space recovery evidence requires exact VM role rows")
+    def update(recovery: SavedLifecycleRecovery):
+        matches = [item for item in recovery.providers if item.provider == provider]
+        if len(matches) != 1:
+            raise ValueError("provider recovery record is missing or ambiguous")
+        rows = [({**item.model_dump(), "guest_free_space_evidence": dict(evidence)}
+            if item.provider == provider else item.model_dump()) for item in recovery.providers]
+        return SavedLifecycleRecovery.model_validate({**recovery.model_dump(), "providers": rows}), None
+    _mutate_recovery_journal(recovery_path, update)
 
 
 def update_provider_recovery(recovery_path: Path, provider: str, stage: str, status: str, *,
@@ -753,16 +777,23 @@ def _call(provider: str, stage: str, action: Callable[[], Any], result: Provider
           verify: Callable[[Any], None] | None = None,
           aws_cleanup_identity: Callable[[], Mapping[str, Any] | None] | None = None,
           cleanup_window: list[datetime] | None = None) -> bool:
+    callback_entered = False
+    callback_returned = False
     try:
         if before is not None:
             try:
                 before()
-            except BaseException:
+            except BaseException as exc:
                 if stage != "cleanup":
+                    if stage == "claim":
+                        result.stage_diagnostics[stage] = _claim_stage_diagnostic(
+                            exc, callback_entered=False)
                     raise
         if stage == "create":
             result.creation_may_have_started = True
+        callback_entered = True
         value = action()
+        callback_returned = True
         result.values[stage] = value
         outcome_window = (cleanup_window[0], cleanup_window[1]) if cleanup_window is not None and len(cleanup_window) == 2 else None
         if provider == "aws" and stage == "cleanup":
@@ -786,8 +817,17 @@ def _call(provider: str, stage: str, action: Callable[[], Any], result: Provider
         if after is not None:
             after(value, succeeded)
         if succeeded:
+            if stage == "claim":
+                result.stage_diagnostics[stage] = {
+                    "stage": "claim", "origin": "claim_callback_result",
+                    "exception_type": None, "reason_codes": [], "callback_entered": True}
             return True
         failure = f"{provider} {stage} failed ({reason})"
+        if stage == "claim":
+            result.stage_diagnostics[stage] = {
+                "stage": "claim", "origin": "claim_callback_denied",
+                "exception_type": None, "reason_codes": _safe_reason_codes(
+                    getattr(value, "reason_codes", ())), "callback_entered": True}
     except BaseException as exc:
         result.interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
         if stage == "create":
@@ -798,11 +838,49 @@ def _call(provider: str, stage: str, action: Callable[[], Any], result: Provider
             except BaseException:
                 pass
         failure = f"{provider} {stage} failed ({type(exc).__name__})"
+        if stage == "claim":
+            result.stage_diagnostics[stage] = _claim_stage_diagnostic(
+                exc, callback_entered=callback_entered, callback_returned=callback_returned)
     if result.primary_failure is None:
         result.primary_failure = failure
     else:
         result.secondary_failures.append(failure)
     return False
+
+
+_CLAIM_DIAGNOSTIC_ATTR = "_cnb_claim_stage_diagnostic"
+_SAFE_REASON_CODE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_SAFE_EXCEPTION_TYPE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+
+
+def _safe_reason_codes(values: Any) -> list[str]:
+    if not isinstance(values, (tuple, list)):
+        return []
+    return [value for value in values[:8]
+        if isinstance(value, str) and _SAFE_REASON_CODE.fullmatch(value)]
+
+
+def _safe_exception_type(value: Any) -> str:
+    return value if isinstance(value, str) and _SAFE_EXCEPTION_TYPE.fullmatch(value) else "OtherException"
+
+
+def _claim_stage_diagnostic(exc: BaseException, *, callback_entered: bool,
+                            callback_returned: bool = False) -> dict[str, Any]:
+    marker = getattr(exc, _CLAIM_DIAGNOSTIC_ATTR, None)
+    if isinstance(marker, Mapping):
+        origin = marker.get("origin")
+        if origin not in {"cap_window_denied", "stage_fit_denied", "stage_admission_exception"}:
+            origin = "before_stage_exception"
+        return {"stage": "claim", "origin": origin,
+            "exception_type": _safe_exception_type(marker.get("exception_type")
+                if origin == "stage_admission_exception" else type(exc).__name__),
+            "reason_codes": _safe_reason_codes(marker.get("reason_codes", ())),
+            "callback_entered": False}
+    return {"stage": "claim",
+        "origin": ("claim_processing_exception_after_entry" if callback_returned else
+            "claim_callback_exception" if callback_entered else "before_stage_exception"),
+        "exception_type": _safe_exception_type(type(exc).__name__), "reason_codes": [],
+        "callback_entered": callback_entered}
 
 
 def _stage_budget_name(stage: str) -> str:
@@ -846,15 +924,28 @@ def _before_stage(context: LifecycleContext, clock: Any, provider: str, stage: s
         now = time.monotonic()
     limit = context.provider_trigger_monotonic or context.cap_deadline_monotonic
     if now < context.cap_started_monotonic or now >= limit:
-        raise TimeoutError(f"{provider} {stage} no longer fits the original cap/provider trigger")
+        exc = TimeoutError(f"{provider} {stage} no longer fits the original cap/provider trigger")
+        if stage == "claim":
+            setattr(exc, _CLAIM_DIAGNOSTIC_ATTR, {"origin": "cap_window_denied"})
+        raise exc
     phase = _stage_budget_name(stage)
     if phase in context.stage_remainders:
         context.require_fit(phase, 0, now_monotonic=now)
     if hooks.stage_admission is not None:
-        decision = hooks.stage_admission(phase)
+        try:
+            decision = hooks.stage_admission(phase)
+        except BaseException as exc:
+            if stage == "claim":
+                setattr(exc, _CLAIM_DIAGNOSTIC_ATTR, {
+                    "origin": "stage_admission_exception", "exception_type": type(exc).__name__})
+            raise
         if getattr(decision, "eligible", None) is not True:
             reasons = tuple(getattr(decision, "reason_codes", ()))
-            raise TimeoutError(f"{provider} {stage} denied by F11 stage fit: {','.join(reasons) or 'unknown'}")
+            exc = TimeoutError(f"{provider} {stage} denied by F11 stage fit: {','.join(reasons) or 'unknown'}")
+            if stage == "claim":
+                setattr(exc, _CLAIM_DIAGNOSTIC_ATTR, {
+                    "origin": "stage_fit_denied", "reason_codes": _safe_reason_codes(reasons)})
+            raise exc
 
 
 @contextmanager
@@ -1236,6 +1327,7 @@ def run_lifecycle(*, ledger: Any, reservation_request: Any, admission_plan: Any,
                  for provider, hooks in workflows.items()}
     result = execute_provider_workflows(workflows, context=context, clock=clock, max_workers=max_workers,
                                         recovery_path=recovery_path)
+    result.registration_gate_started_monotonic = registration_started_monotonic
     result.admission_status = decision.status
     result.reservation_evidence = decision.evidence
     return result

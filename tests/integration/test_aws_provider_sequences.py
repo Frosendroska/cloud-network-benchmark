@@ -587,7 +587,12 @@ def test_terraform_output_failure_attempts_destroy_and_retains_output_failure(tm
 
 
 @pytest.mark.parametrize("scenario", ["same_zone", "cross_zone", "placement_optimization", "inter_region"])
-def test_scenario_apply_output_materializes_exact_roles_and_private_state(tmp_path, scenario):
+@pytest.mark.parametrize("profiled", [True, False], ids=["profiled", "short-study"])
+def test_scenario_apply_output_materializes_exact_roles_and_private_state(tmp_path, scenario, profiled, monkeypatch):
+    import cloud_network_benchmark.providers.aws as aws_module
+
+    mono = [10000.0]
+    monkeypatch.setattr(aws_module, "time", SimpleNamespace(monotonic=lambda: mono[0]))
     deployment, settings = make_inter_region_attempt(tmp_path, scenario)
     original_reservation = deployment.reservation.value.model_copy(update={
         "expires_at": Evidence[datetime](value=NOW + timedelta(seconds=4000))})
@@ -595,8 +600,8 @@ def test_scenario_apply_output_materializes_exact_roles_and_private_state(tmp_pa
         "reservation": Evidence[ReservationEvidence](value=original_reservation)})
     settings = settings.model_copy(update={
         "complete_workflow_remaining_seconds": 3535,
-        "workflow_profile": "cloud_acceptance_v1",
-        "workflow_cap_started_monotonic": max(0.0, time.monotonic() - 1.0),
+        "workflow_profile": "cloud_acceptance_v1" if profiled else None,
+        "workflow_cap_started_monotonic": mono[0] - 1.0 if profiled else None,
         "registration_allowance_seconds": 900,
         "provision_allowance_seconds": 900,
         "post_registration_workflow_seconds": 2635,
@@ -699,6 +704,7 @@ def test_scenario_apply_output_materializes_exact_roles_and_private_state(tmp_pa
         "cap_started_at": deployment.reservation.value.cap_started_at.value.isoformat(), "cap_expires_at": deployment.reservation.value.expires_at.value.isoformat(), "expiry_trigger": expiry.expires_at.value.isoformat(),
     })
     driver._confirm_automation = lambda region, *_args: sequence.append(f"expiry-confirm-{region}")
+    driver.sleeper = lambda seconds: mono.__setitem__(0, mono[0] + seconds)
     driver._verify_observed_instance = lambda expected, *_args: {
         **expected, "launch_time": (NOW - timedelta(seconds=5)).isoformat().replace("+00:00", "Z")}
     result = driver.provision(deployment)
@@ -711,6 +717,9 @@ def test_scenario_apply_output_materializes_exact_roles_and_private_state(tmp_pa
         assert runner.console_reads == {"i-vm-a": 2, "i-vm-b": 1}
     assert driver._identity_pair_deadline is not None
     assert driver._identity_precreate_deadline is not None
+    assert driver._identity_pair_deadline <= driver._identity_precreate_deadline
+    if not profiled:
+        assert driver._identity_pair_deadline == driver._identity_precreate_deadline
     assert sequence[:len(regions)] == [f"expiry-confirm-{region}" for region in regions]
     assert sequence.index("aws-pair-apply") > len(regions) - 1
     assert str(result.scenario) == scenario

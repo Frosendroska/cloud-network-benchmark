@@ -13,6 +13,8 @@ from typing import BinaryIO, Callable, Mapping, Optional, Protocol, Sequence
 
 from .contracts import CommandOutcome, CommandRequest, CommandResult
 
+_EVENT_RECHECK_SECONDS = 0.1
+
 
 class MeasurementClock(Protocol):
     def monotonic(self) -> float: ...
@@ -113,7 +115,8 @@ class LocalMeasurementProcesses:
             thread.start()
         try:
             observer_record = self._observer_record(request, proc.pid, stdout_path=stdout_path,
-                proc_root=self.proc_root, finalization_grace_seconds=self.finalization_grace_seconds) if self.observer_callback else None
+                proc_root=self.proc_root, finalization_grace_seconds=self.finalization_grace_seconds,
+                started_at=started_at, started_monotonic=started_mono) if self.observer_callback else None
         except BaseException as start_error:
             try:
                 self.stop(handle, started_mono + request.timeout_seconds)
@@ -146,7 +149,8 @@ class LocalMeasurementProcesses:
         if handle.observer_record is not None and handle.observer_callback is not None:
             try:
                 handle.observer_callback({"event": "completed", "exit_code": handle.process.returncode,
-                    **handle.observer_record})
+                    "finished_at": self.clock.utc_now().astimezone(timezone.utc).isoformat(),
+                    "finished_monotonic": self.clock.monotonic(), **handle.observer_record})
             except BaseException as exc:
                 handle.observer_errors.append(f"observer progress update failed: {type(exc).__name__}")
         event = ProcessEvent(handle, "exit", "", self.clock.monotonic(), self.clock.utc_now())
@@ -160,7 +164,8 @@ class LocalMeasurementProcesses:
 
     @staticmethod
     def _observer_record(request: CommandRequest, pid: int, *, stdout_path: Path,
-                         proc_root: Path = Path("/proc"),
+                         proc_root: Path = Path("/proc"), started_at: datetime,
+                         started_monotonic: float,
                          finalization_grace_seconds: float | None = None) -> Mapping[str, object] | None:
         """Capture actual client processes and the paths already owned by F03."""
         if not request.argv:
@@ -204,6 +209,8 @@ class LocalMeasurementProcesses:
             raise RuntimeError("actual measurement observer finalization grace is unavailable")
         return {"kind": kind, "pid": pid, "boot_id": boot_id, "start_ticks": ticks,
                 "path": relative, "action_id": action_id, "unit_id": action_id[len(prefix):],
+                "argv": list(request.argv), "started_at": started_at.astimezone(timezone.utc).isoformat(),
+                "started_monotonic": started_monotonic,
                 "timeout_seconds": request.timeout_seconds, "requested_seconds": duration,
                 "finalization_grace_seconds": float(finalization_grace_seconds),
                 "streaming_output": kind == "tcp_client" and "--json-stream" in request.argv
@@ -247,7 +254,10 @@ class LocalMeasurementProcesses:
         if timeout <= 0:
             return None
         try:
-            return self._events.get(timeout=timeout)
+            # A child exit event is queued before its watcher thread returns.
+            # If poll() sees that thread still alive, the next poll must not
+            # sleep through the entire guest deadline with no further event.
+            return self._events.get(timeout=min(timeout, _EVENT_RECHECK_SECONDS))
         except queue.Empty:
             return None
 

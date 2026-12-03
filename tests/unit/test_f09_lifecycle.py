@@ -9,6 +9,7 @@ import pytest
 
 from cloud_network_benchmark.orchestration import (
     LifecycleContext,
+    ProviderLifecycleResult,
     cleanup_lifecycle,
     ProviderHooks,
     ProviderStageOutcome,
@@ -21,6 +22,7 @@ from cloud_network_benchmark.orchestration import (
     _stage_budget_name,
     update_provider_recovery,
     _typed_outcome,
+    _call,
 )
 from cloud_network_benchmark.admission import WorkflowAllowance
 from tests.fixtures.f09.helpers import FakeClock, Trace
@@ -89,6 +91,80 @@ def test_all_protection_is_verified_before_any_claim_or_create():
     assert all(stage == "protect" for _, stage in trace.events[:first_claim])
     assert len([1 for _, stage in trace.events if stage == "create"]) == 3
     assert result.completed
+
+
+@pytest.mark.parametrize("failure_mode,expected_origin,callback_entered", [
+    ("cap", "cap_window_denied", False),
+    ("fit", "stage_fit_denied", False),
+    ("admission_exception", "stage_admission_exception", False),
+    ("callback_exception", "claim_callback_exception", True),
+])
+def test_claim_stage_diagnostics_distinguish_gate_from_callback_and_cleanup(
+        failure_mode, expected_origin, callback_entered):
+    from types import SimpleNamespace
+    trace = Trace()
+    clock = FakeClock()
+    calls = {"admission": 0, "claim": 0}
+    base = hooks("aws", trace)
+
+    def stage_admission(_phase):
+        calls["admission"] += 1
+        if calls["admission"] == 1:
+            return SimpleNamespace(eligible=True, reason_codes=())
+        if failure_mode == "fit":
+            return SimpleNamespace(eligible=False, reason_codes=("workflow_time_insufficient",))
+        if failure_mode == "admission_exception":
+            raise TimeoutError("private diagnostic text must not be retained")
+        return SimpleNamespace(eligible=True, reason_codes=())
+
+    def protect():
+        trace.add("aws", "protect")
+        if failure_mode == "cap":
+            clock.monotonic = 1000
+        return ProviderStageOutcome("protect", True, {"synthetic": True})
+
+    def claim():
+        calls["claim"] += 1
+        trace.add("aws", "claim")
+        if failure_mode == "callback_exception":
+            raise TimeoutError("private callback text must not be retained")
+        return ProviderStageOutcome("claim", True, {"synthetic": True})
+
+    workflow = ProviderHooks(**{**base.__dict__, "protect": protect, "claim": claim,
+        "stage_admission": stage_admission})
+    result = execute_provider_workflows({"aws": workflow},
+        context=LifecycleContext("session-claim-diagnostic", 100, 1000, 1200,
+            provider_trigger_monotonic=1000), clock=clock)
+
+    item = result.provider_results["aws"]
+    diagnostic = item.stage_diagnostics["claim"]
+    assert item.execution_state == "failed"
+    assert item.cleanup_state == "succeeded"
+    assert diagnostic == {"stage": "claim", "origin": expected_origin,
+        "exception_type": "TimeoutError", "reason_codes": (
+            ["workflow_time_insufficient"] if failure_mode == "fit" else []),
+        "callback_entered": callback_entered}
+    assert calls["claim"] == int(callback_entered)
+    assert ("aws", "cleanup") in trace.events
+    assert "private" not in json.dumps(diagnostic)
+
+
+def test_claim_processing_exception_after_callback_return_is_not_misattributed():
+    result = ProviderLifecycleResult("aws")
+    callback_calls = []
+
+    def after(_value, _succeeded):
+        raise RuntimeError("private post-callback text")
+
+    succeeded = _call("aws", "claim", lambda: (callback_calls.append("entered") or
+        ProviderStageOutcome("claim", True, {"synthetic": True})), result, after=after)
+
+    assert not succeeded
+    assert callback_calls == ["entered"]
+    assert result.stage_diagnostics["claim"] == {"stage": "claim",
+        "origin": "claim_processing_exception_after_entry", "exception_type": "RuntimeError",
+        "reason_codes": [], "callback_entered": True}
+    assert "private" not in json.dumps(result.stage_diagnostics)
 
 
 def test_failed_protection_blocks_all_creation_and_cleans_safety_liabilities():

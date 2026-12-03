@@ -621,6 +621,17 @@ def test_cli_has_explicit_draft_and_execute_activation_arguments(capsys):
     assert json.loads(capsys.readouterr().out)["status"] == DRAFT_STATUS
 
 
+def test_campaign_draft_help_describes_week_and_acceptance_calibration_modes(capsys):
+    from cloud_network_benchmark.campaign_cli import main
+
+    with pytest.raises(SystemExit) as result:
+        main(["draft", "--help"])
+    assert result.value.code == 0
+    output = " ".join(capsys.readouterr().out.split())
+    assert "one complete WEEK plan" in output
+    assert "one acceptance and one calibration plan" in output
+
+
 def test_consumed_draft_cannot_be_replayed(tmp_path):
     from cloud_network_benchmark.campaign_draft import create_draft_bundle
 

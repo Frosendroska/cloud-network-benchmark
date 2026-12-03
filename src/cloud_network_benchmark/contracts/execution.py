@@ -132,6 +132,10 @@ class CommandRunner(Protocol):
 
 
 class SubprocessCommandRunner:
+    # SSH requests are independent processes and may run concurrently for the
+    # two VM roles during bounded bootstrap preparation.
+    supports_concurrent_commands = True
+
     def run_bounded_copy(self, request: CommandRequest, destination: Path,
                          maximum_payload_bytes: int) -> CommandResult:
         """Stream binary SSH stdout to an exclusive file without reading past its cap.

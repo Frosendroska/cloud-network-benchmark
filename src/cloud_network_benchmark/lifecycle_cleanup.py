@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import re
 import stat
 from pathlib import Path
 import time
@@ -489,7 +490,8 @@ def _gcp_precreation_selector(record: Any, saved: SavedProviderCleanupSettings,
 
 
 def _result_is_absent(provider: Provider, result: Any, absent_ids: list[str], *,
-                      gcp_precreation_selector: str | None = None) -> bool:
+                      gcp_precreation_selector: str | None = None,
+                      azure_saved: SavedProviderCleanupSettings | None = None) -> bool:
     from .contracts.common import CleanupState
     state = getattr(result, "cleanup_state", None)
     if state not in {CleanupState.SUCCEEDED, CleanupState.NOT_REQUIRED}:
@@ -517,10 +519,73 @@ def _result_is_absent(provider: Provider, result: Any, absent_ids: list[str], *,
     # that trace as compatible with absence only when its ID was recorded in
     # the saved recovery journal. Unexpected resource identities remain a
     # cleanup blocker.
-    return (result.cleanup_state == CleanupState.SUCCEEDED and result.launch_blocked is False
-        and isinstance(result.resources, list)
-        and all(item.get("type") == "Microsoft.Automation/automationAccounts"
-            and item.get("id") in absent_ids for item in result.resources))
+    if (result.cleanup_state != CleanupState.SUCCEEDED or result.launch_blocked is not False
+            or not isinstance(result.failures, list) or result.failures
+            or not isinstance(result.resources, list)):
+        return False
+    allowed_automation_resources = None
+    if azure_saved is not None:
+        allowed_automation_resources = _azure_owned_expiry_resource_ids(azure_saved, result)
+        if allowed_automation_resources is None:
+            return False
+    for item in result.resources:
+        if not isinstance(item, dict) or item.get("id") not in absent_ids:
+            return False
+        if item.get("type") == "Microsoft.Automation/automationAccounts":
+            continue
+        # Older Azure cleanup results retain the exact pre-teardown Automation
+        # runbook in their inventory. The strict driver only returns success
+        # after deleting that child and proving its owned account absent. When
+        # replaying saved results, admit only the name derived from this exact
+        # deployment and its exact owned account parent.
+        if (allowed_automation_resources is None
+                or item.get("type") != "Microsoft.Automation/automationAccounts/runbooks"
+                or item.get("id") not in allowed_automation_resources):
+            return False
+    return True
+
+
+def _azure_owned_expiry_resource_ids(saved: SavedProviderCleanupSettings,
+                                     result: Any) -> list[str] | None:
+    """Return exact saved-deployment Automation inventory IDs, or reject it."""
+    if (saved.provider != Provider.AZURE or not isinstance(result.resources, list)
+            or getattr(getattr(result, "identity", None), "run_id", None) != saved.deployment.run_id
+            or getattr(getattr(result, "identity", None), "deployment_id", None) != saved.deployment.deployment_id
+            or getattr(getattr(result, "identity", None), "provider", None) != saved.provider):
+        return None
+    from . import azure_provider
+    from .azure_provider import AzureRuntimeOptions
+    try:
+        options = AzureRuntimeOptions.model_validate(saved.settings)
+        name = azure_provider._slug(saved.deployment)
+    except (TypeError, ValueError):
+        return None
+    account = (f"/subscriptions/{options.subscription_id}/resourceGroups/{name}"
+        f"/providers/Microsoft.Automation/automationAccounts/{name}-auto")
+    runbook = f"{account}/runbooks/{name}-deallocate"
+    expected = {
+        account.lower(): "Microsoft.Automation/automationAccounts",
+        runbook.lower(): "Microsoft.Automation/automationAccounts/runbooks",
+    }
+    observed: list[str] = []
+    for item in result.resources:
+        if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                or item.get("id", "").lower() not in expected
+                or item.get("type") != expected[item["id"].lower()]
+                or item.get("state") != "present"
+                or not isinstance(item.get("source"), str) or not item["source"].strip()
+                or not isinstance(item.get("observed_at"), str)):
+            return None
+        try:
+            observed_at = datetime.fromisoformat(item["observed_at"].replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if observed_at.tzinfo is None or observed_at.utcoffset() is None:
+            return None
+        observed.append(item["id"])
+    if len({item.lower() for item in observed}) != len(observed):
+        return None
+    return observed
 
 
 def reconcile_saved_cleanup_result(record: Any, result: Any, *, recovery: Any,
@@ -581,6 +646,10 @@ def reconcile_saved_cleanup_result(record: Any, result: Any, *, recovery: Any,
             # VM/Automation absence check, resource inventory, and RBAC inventory
             # succeeds. `_validate_request` above binds these IDs to that attempt.
             absent_ids = [item for item in saved.expiry_request.target_selector.split(";") if item]
+        if result is not None:
+            owned_expiry_ids = _azure_owned_expiry_resource_ids(saved, result)
+            if owned_expiry_ids is not None:
+                absent_ids.extend(owned_expiry_ids)
     if saved.provider == Provider.AZURE:
         identity = getattr(result, "identity", None)
         if (identity is None or identity.run_id != saved.deployment.run_id
@@ -606,7 +675,8 @@ def reconcile_saved_cleanup_result(record: Any, result: Any, *, recovery: Any,
             absent_ids.extend(_nested_resource_ids(inventory.get("safety_targets",{})))
     absent_ids = list(dict.fromkeys(item for item in absent_ids if isinstance(item, str) and item.strip()))
     verified_absent = result is not None and not gcp_identity_mismatch and _result_is_absent(saved.provider, result, absent_ids,
-        gcp_precreation_selector=(gcp_precreation_selector if saved.provider == Provider.GCP else None))
+        gcp_precreation_selector=(gcp_precreation_selector if saved.provider == Provider.GCP else None),
+        azure_saved=(saved if saved.provider == Provider.AZURE else None))
     at = utc_now()
     typed = result.model_dump(mode="json") if result is not None and hasattr(result, "model_dump") else None
     receipt = {"schema_version": 1, "provider": str(saved.provider),
@@ -663,6 +733,46 @@ def replay_saved_cleanup_receipt(record: Any, *, recovery: Any, ledger: Any,
     if (Path(ledger.path).resolve() != Path(recovery.ledger_path).resolve()
             or ledger.scope_id != recovery.ledger_scope_id):
         return False
+    if saved.provider == Provider.AZURE:
+        auxiliary_spec = saved.settings.get("azure_auxiliary_cleanup")
+        if isinstance(auxiliary_spec, dict):
+            from .azure_provider import (find_unknown_shared_group_absence_reconciliation,
+                validate_unknown_shared_group_absence_reconciliation)
+            shared_receipt_path = find_unknown_shared_group_absence_reconciliation(auxiliary_spec)
+            if shared_receipt_path is not None:
+                receipt = validate_unknown_shared_group_absence_reconciliation(
+                    auxiliary_spec, shared_receipt_path)
+                owner = next((item for item in auxiliary_spec["owners"]
+                    if item.get("deployment_id") == saved.deployment.deployment_id
+                    and item.get("run_id") == saved.deployment.run_id
+                    and item.get("config_sha256") == saved.deployment.config_sha256), None)
+                if owner is None or receipt["spec_sha256"] != hashlib.sha256(json.dumps(
+                        {key: value for key, value in auxiliary_spec.items() if key != "state_root"},
+                        sort_keys=True, separators=(",", ":")).encode()).hexdigest():
+                    raise ValueError("Azure shared reconciliation does not bind this exact saved owner")
+                expected_vm_ids = set(owner["vm_ids"])
+                selected_vm_ids = set(saved.expiry_request.target_selector.split(";"))
+                if not expected_vm_ids or selected_vm_ids != expected_vm_ids:
+                    raise ValueError("Azure shared reconciliation owner differs from its original expiry selector")
+                digest = hashlib.sha256(shared_receipt_path.read_bytes()).hexdigest()
+                event = Reconciliation(event_id=(f"cleanup-{recovery.reservation_id}-azure-{digest[:16]}"),
+                    reservation_id=recovery.reservation_id, provider=record.provider,
+                    source_sha256=digest, incurred_usd=None, actual=False,
+                    cleanup_verified_absent=True, billable_resources_present=False,
+                    cleanup_status_reported=True, failure=None,
+                    occurred_at=datetime.fromisoformat(receipt["reconciled_at_utc"]),
+                    billing_final=False, billing_amount_kind="cumulative",
+                    released_funding_by_bucket={}, source_path=str(shared_receipt_path),
+                    absence_evidence_id=f"azure-shared-absence-{digest[:16]}",
+                    absent_resource_ids=tuple(sorted(expected_vm_ids | set(owner["nic_ids"])
+                        | {owner["resource_group_id"], auxiliary_spec["resource_group_id"],
+                            auxiliary_spec["watcher_id"]})))
+                try:
+                    ledger.reconcile(event)
+                except BaseException as exc:
+                    raise RuntimeError("original F11 Azure shared-cleanup receipt reconciliation failed") from exc
+                return ledger.inspect().get("reservations", {}).get(recovery.reservation_id, {}).get(
+                    "provider_cleanup", {}).get(record.provider) is True
     for receipt_path in sorted(directory.glob(f"{recovery.reservation_id}-{record.provider}-cleanup-*.json")):
         if receipt_path.is_symlink():
             continue
@@ -670,14 +780,19 @@ def replay_saved_cleanup_receipt(record: Any, *, recovery: Any, ledger: Any,
             raw = receipt_path.read_bytes()
             receipt = json.loads(raw)
             digest = hashlib.sha256(raw).hexdigest()
+            false_azure_candidate = (saved.provider == Provider.AZURE
+                and receipt.get("absence_proved") is False
+                and receipt.get("absent_resource_ids") == [])
             if (receipt_path.name != f"{recovery.reservation_id}-{record.provider}-cleanup-{digest[:16]}.json"
                     or receipt.get("provider") != record.provider
                     or receipt.get("reservation_id") != recovery.reservation_id
                     or receipt.get("deployment_id") != record.deployment_id
-                    or receipt.get("absence_proved") is not True
-                    or not receipt.get("absent_resource_ids")):
+                    or (receipt.get("absence_proved") is not True and not false_azure_candidate)
+                    or (receipt.get("absence_proved") is True and not receipt.get("absent_resource_ids"))):
                 continue
-            from .contracts.common import Provider
+            if (receipt_path.parent.resolve() != directory.resolve()
+                    or stat.S_IMODE(receipt_path.stat().st_mode) & 0o077):
+                continue
             if saved.provider == Provider.AWS:
                 from .providers.aws import AwsCleanupResult
                 result = AwsCleanupResult.model_validate(receipt["cleanup_result"])
@@ -716,10 +831,71 @@ def replay_saved_cleanup_receipt(record: Any, *, recovery: Any, ledger: Any,
                         or result.identity.deployment_id != saved.deployment.deployment_id
                         or result.identity.provider != str(saved.provider)):
                     continue
-                if not set(saved.expiry_request.target_selector.split(";")) <= set(receipt["absent_resource_ids"]):
+                selected_ids = set(saved.expiry_request.target_selector.split(";"))
+                owned_expiry_ids = _azure_owned_expiry_resource_ids(saved, result)
+                if owned_expiry_ids is None:
                     continue
+                if false_azure_candidate:
+                    # Preserve the original false receipt byte-for-byte. The
+                    # new receipt names it by hash and records only identities
+                    # derived from the immutable saved request and cleanup
+                    # result's exact owned Automation inventory.
+                    if (not owned_expiry_ids or receipt.get("absence_identity_kind") != "provider_resource_ids"
+                            or not _result_is_absent(saved.provider, result,
+                                sorted(selected_ids | set(owned_expiry_ids)), azure_saved=saved)):
+                        continue
+                    source_link = {"name": receipt_path.name, "sha256": digest}
+                    correction = {"schema_version": 1, "provider": record.provider,
+                        "reservation_id": recovery.reservation_id,
+                        "deployment_id": record.deployment_id,
+                        "occurred_at": receipt.get("occurred_at"),
+                        "cleanup_result": result.model_dump(mode="json"),
+                        "absence_proved": True,
+                        "absence_identity_kind": "source_bound_azure_cleanup_result",
+                        "absent_resource_ids": sorted(selected_ids | set(owned_expiry_ids)),
+                        "replayed_from": source_link}
+                    correction_raw = (json.dumps(correction, sort_keys=True, indent=2) + "\n").encode()
+                    correction_digest = hashlib.sha256(correction_raw).hexdigest()
+                    correction_path = directory / (
+                        f"{recovery.reservation_id}-{record.provider}-cleanup-{correction_digest[:16]}.json")
+                    correction_path, correction_raw = _private_receipt(correction_path, correction)
+                    receipt_path, raw, receipt, digest = (correction_path, correction_raw,
+                        correction, correction_digest)
+                elif not selected_ids <= set(receipt["absent_resource_ids"]):
+                    continue
+                if not (selected_ids | set(owned_expiry_ids)) <= set(receipt["absent_resource_ids"]):
+                    continue
+                replayed_from = receipt.get("replayed_from")
+                if replayed_from is not None:
+                    if (receipt.get("absence_identity_kind") != "source_bound_azure_cleanup_result"
+                            or not isinstance(replayed_from, dict) or set(replayed_from) != {"name", "sha256"}
+                            or not isinstance(replayed_from.get("name"), str)
+                            or Path(replayed_from["name"]).name != replayed_from["name"]
+                            or not re.fullmatch(r"[a-f0-9]{64}", str(replayed_from.get("sha256", "")))):
+                        continue
+                    source_path = directory / replayed_from["name"]
+                    if source_path.is_symlink() or not source_path.is_file():
+                        continue
+                    source_raw = source_path.read_bytes()
+                    try:
+                        source_receipt = json.loads(source_raw)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if (hashlib.sha256(source_raw).hexdigest() != replayed_from["sha256"]
+                            or source_path.name != (f"{recovery.reservation_id}-{record.provider}-cleanup-"
+                                f"{replayed_from['sha256'][:16]}.json")
+                            or source_receipt.get("absence_proved") is not False
+                            or source_receipt.get("absent_resource_ids") != []
+                            or source_receipt.get("absence_identity_kind") != "provider_resource_ids"
+                            or source_receipt.get("cleanup_result") != receipt.get("cleanup_result")
+                            or source_receipt.get("occurred_at") != receipt.get("occurred_at")
+                            or source_receipt.get("provider") != record.provider
+                            or source_receipt.get("reservation_id") != recovery.reservation_id
+                            or source_receipt.get("deployment_id") != record.deployment_id):
+                        continue
             if not _result_is_absent(saved.provider, result, receipt["absent_resource_ids"],
-                    gcp_precreation_selector=(precreation_selector if saved.provider == Provider.GCP else None)):
+                    gcp_precreation_selector=(precreation_selector if saved.provider == Provider.GCP else None),
+                    azure_saved=(saved if saved.provider == Provider.AZURE else None)):
                 continue
             if (receipt_path.parent.resolve() != directory.resolve()
                     or stat.S_IMODE(receipt_path.stat().st_mode) & 0o077):

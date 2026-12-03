@@ -4,10 +4,44 @@ from __future__ import annotations
 import json
 import hashlib
 import math
+import os
 import re
-from datetime import datetime, timezone
+import shutil
+import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
+
+
+def _bind_actual_week_reservation_expiry(runtime: dict[str, Any], reservation: Any) -> None:
+    """Require the real F11 expiry to fit the frozen slot before provider setup."""
+    authority_ref = runtime.get("week_plan_authority")
+    if not isinstance(authority_ref, dict):
+        return
+    from .week_plan_authority import entry_cleanup_horizon
+    path = Path(str(authority_ref.get("path", ""))).absolute()
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != authority_ref.get("sha256"):
+        raise ValueError("WEEK authority changed before provider workflow construction")
+    authority = json.loads(raw)
+    entry_id = authority_ref.get("entry_id")
+    entry = next((row for row in authority.get("campaign_entries", [])
+        if isinstance(row, dict) and row.get("entry_id") == entry_id), None)
+    if entry is None:
+        raise ValueError("WEEK reservation is outside the frozen original campaign")
+    cap = authority_ref.get("workflow_lifetime_cap_seconds")
+    if type(cap) is not int or cap <= 0 or entry.get("workflow_lifetime_cap_seconds") != cap:
+        raise ValueError("WEEK reservation lifetime differs from its frozen authority")
+    started = reservation.cap_started_at.value
+    expiry = reservation.expires_at.value
+    launch_at = datetime.fromisoformat(entry["launch_at"].replace("Z", "+00:00"))
+    if (started.tzinfo is None or expiry.tzinfo is None or started < launch_at
+            or expiry - started != timedelta(seconds=cap)):
+        raise ValueError("actual F11 reservation does not preserve the approved cap from its real start")
+    horizon = entry_cleanup_horizon(authority, str(entry_id))
+    if expiry > horizon:
+        raise ValueError("actual F11 reservation expiry exceeds the original WEEK slot cleanup horizon")
+    authority_ref["financial_end_utc"] = expiry.isoformat()
 
 
 def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -86,6 +120,58 @@ def _source_path(root: Path, value: Any, label: str, *, must_exist: bool = True)
     return path
 
 
+def _validate_archive_staging_readiness(archive_sink: dict[str, Any]) -> None:
+    """Fail before admission unless the configured one-part staging root is usable."""
+    staging = Path(archive_sink["staging_directory"]).absolute()
+    maximum_part = archive_sink["maximum_staging_bytes"]
+    minimum_free = archive_sink["minimum_controller_free_bytes"]
+    quota_free = archive_sink["controller_quota_free_bytes"]
+    if (type(maximum_part) is not int or maximum_part <= 0
+            or type(minimum_free) is not int or minimum_free < 0
+            or type(quota_free) is not int or quota_free < 0):
+        raise ValueError("archive staging readiness requires the original integer byte bounds")
+    required_free = maximum_part + minimum_free
+    if quota_free < required_free:
+        raise OSError("controller staging quota is below the original part and headroom bound")
+    try:
+        if (staging.is_symlink() or not staging.is_dir()
+                or staging.resolve(strict=True) != staging):
+            raise ValueError("configured controller one-part staging directory is unavailable or traverses a symlink")
+        if shutil.disk_usage(staging).free < required_free:
+            raise OSError("controller staging free space is below the original part and headroom bound")
+        descriptor = None
+        probe_name = None
+        try:
+            descriptor, probe_name = tempfile.mkstemp(prefix=".cnb-staging-preflight-", dir=staging)
+            probe = b"cnb staging readiness\n"
+            if os.write(descriptor, probe) != len(probe):
+                raise OSError("controller staging readiness probe was only partially written")
+            os.fsync(descriptor)
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            if os.read(descriptor, len(probe)) != probe:
+                raise OSError("controller staging readiness probe did not read back exactly")
+            os.close(descriptor)
+            descriptor = None
+            os.unlink(probe_name)
+            probe_name = None
+            directory_descriptor = os.open(staging, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory_descriptor)
+            finally:
+                os.close(directory_descriptor)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            if probe_name is not None:
+                os.unlink(probe_name)
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, ValueError) and str(exc).startswith("configured controller"):
+            raise
+        if isinstance(exc, OSError) and "original part and headroom bound" in str(exc):
+            raise
+        raise OSError(f"controller archive staging readiness failed: {type(exc).__name__}") from exc
+
+
 def _read_review_decision(path: Path) -> dict[str, Any]:
     """Read the provider review and verify its exact referenced source bytes."""
     value = json.loads(path.read_text(encoding="utf-8"))
@@ -100,7 +186,8 @@ def _read_review_decision(path: Path) -> dict[str, Any]:
 
 
 def load_runtime_config(path: Path, *, selected_providers: set[str] | None = None,
-                       allow_missing_approval_evidence: bool = False) -> dict[str, Any]:
+                       allow_missing_approval_evidence: bool = False,
+                       week_source_transition_ref: dict[str, str] | None = None) -> dict[str, Any]:
     """Load only the bounded F09 runtime vocabulary and resolve local references.
 
     This parser does not create credentials or grant admission. F11 still
@@ -118,10 +205,32 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
         "copy_retry_seconds", "access", "providers", "approval_refs"}
     optional_runtime_keys = {key for key in ("archive_sink", "post_measurement_barrier",
         "measurement_start_barrier", "observer", "workflow_profile", "dispatch_window_utc",
-        "provider_registration_timeout_seconds", "plan_review_admission_path", "azure_auxiliary_cleanup") if isinstance(raw, dict) and key in raw}
+        "provider_registration_timeout_seconds", "plan_review_admission_path", "azure_auxiliary_cleanup",
+        "calibration_plan_authority_source", "calibration_manual_review_fallback",
+        "day_plan_authority_source", "day_manual_review_fallback", "day_checkpoint", "guest_free_space_preflight",
+        "week_source_transition")
+        if isinstance(raw, dict) and key in raw}
     root = _keys(raw, root_keys | optional_runtime_keys, "runtime config")
     if type(root["schema_version"]) is not int or root["schema_version"] != 1:
         raise ValueError("runtime configuration schema_version must be integer 1")
+    transition_ref = root.get("week_source_transition")
+    if week_source_transition_ref is not None:
+        if transition_ref is not None:
+            raise ValueError("WEEK transition must be supplied either in runtime bytes or in the command, not both")
+        transition_ref = week_source_transition_ref
+    if transition_ref is not None:
+        transition_ref = _keys(transition_ref, {"path", "sha256"}, "week_source_transition")
+        transition_path = _source_path(path.parent, transition_ref["path"],
+            "week_source_transition.path")
+        if hashlib.sha256(transition_path.read_bytes()).hexdigest() != transition_ref["sha256"]:
+            raise ValueError("WEEK source-transition plan changed")
+        from .week_plan_authority import current_implementation_source_sha256
+        from .week_source_transition import validate_transition_plan
+        source_root = Path(__file__).resolve().parents[2]
+        validate_transition_plan(transition_path,
+            executing_source_sha256=current_implementation_source_sha256(source_root))
+        root["week_source_transition"] = {"path": str(transition_path),
+            "sha256": transition_ref["sha256"]}
     root["initialized_campaign_manifest"] = _source_path(path.parent,
         root["initialized_campaign_manifest"], "initialized_campaign_manifest")
     ledger = _keys(root["ledger"], {"path", "scope_id", "initialize_if_missing"}, "ledger")
@@ -132,6 +241,38 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
         raise ValueError("ledger.initialize_if_missing must be boolean")
     if type(root["copy_retry_seconds"]) not in {int, float} or not math.isfinite(root["copy_retry_seconds"]) or root["copy_retry_seconds"] <= 0:
         raise ValueError("copy_retry_seconds must be positive and finite")
+    if "calibration_plan_authority_source" in root:
+        from .calibration_plan_authority import validate_instruction_source
+        source = _keys(root["calibration_plan_authority_source"], {"path", "sha256"},
+            "CAL plan authority Source")
+        source["path"] = str(_source_path(path.parent, source["path"],
+            "calibration_plan_authority_source.path"))
+        validate_instruction_source(source)
+        if root.get("calibration_manual_review_fallback") is not False:
+            raise ValueError("source-bound CAL requires manual plan review fallback to be explicitly disabled")
+    elif root.get("calibration_manual_review_fallback") is not None:
+        raise ValueError("CAL manual-review fallback marker requires the pinned Source 02")
+    if "day_plan_authority_source" in root:
+        from .financial_controls import Source, validate_day_directive_source
+        source = _keys(root["day_plan_authority_source"], {"path", "sha256"},
+            "DAY plan authority Source")
+        source["path"] = str(_source_path(path.parent, source["path"],
+            "day_plan_authority_source.path"))
+        validate_day_directive_source(Source(**source))
+        if (root.get("workflow_profile") not in {"diagnostic_day_26h_v1", "diagnostic_day_27h_v1"}
+                or root.get("day_manual_review_fallback") is not False):
+            raise ValueError("source-bound DAY plan authority requires the exact 26-hour profile and disabled manual fallback")
+    elif root.get("day_manual_review_fallback") is not None:
+        raise ValueError("DAY manual-review fallback marker requires the pinned direct source")
+    if "guest_free_space_preflight" in root:
+        preflight = _keys(root["guest_free_space_preflight"],
+            {"minimum_free_bytes", "command_timeout_seconds"}, "guest free-space preflight")
+        if (root.get("workflow_profile") != "diagnostic_day_27h_v1"
+                or preflight["minimum_free_bytes"] != 17_381_195_776
+                or preflight["command_timeout_seconds"] != 30):
+            raise ValueError("guest free-space preflight is restricted to the exact DAY27 floor and timeout")
+    elif root.get("workflow_profile") == "diagnostic_day_27h_v1":
+        raise ValueError("diagnostic_day_27h_v1 requires guest free-space preflight")
     if "archive_sink" in root:
         sink_value = root["archive_sink"]
         sink_keys = {"bucket", "maximum_staging_bytes", "maximum_archive_bytes",
@@ -142,8 +283,7 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
             "expected_service_account_email"}
         if isinstance(sink_value, dict) and "replay_quota_refresh" in sink_value:
             sink_keys.add("replay_quota_refresh")
-        sink = _keys(sink_value, sink_keys,
-            "archive_sink")
+        sink = _keys(sink_value, sink_keys, "archive_sink")
         from .gcs_archive import valid_archive_identity, valid_archive_source, valid_bucket_name
         if (not valid_bucket_name(sink["bucket"])
                 or not isinstance(sink["expected_source_principal"], str)
@@ -170,15 +310,15 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
             sink["controller_quota_evidence_path"], sink["controller_quota_evidence_sha256"])
         if "replay_quota_refresh" in sink:
             from .replay_quota import validate_replay_quota_scope
-            scope = validate_replay_quota_scope(sink["replay_quota_refresh"])
-            for raw_path in scope["filesystem_paths"]:
+            quota_scope = validate_replay_quota_scope(sink["replay_quota_refresh"])
+            for raw_path in quota_scope["filesystem_paths"]:
                 candidate = Path(raw_path)
                 if any(part.is_symlink() for part in (candidate, *candidate.parents)):
-                    raise ValueError("replay quota filesystem_paths cannot traverse symlinks")
-            mount = Path(scope["mountpoint"])
+                    raise ValueError("replay quota filesystem paths cannot traverse symlinks")
+            mount = Path(quota_scope["mountpoint"])
             if any(part.is_symlink() for part in (mount, *mount.parents)):
                 raise ValueError("replay quota mountpoint cannot traverse symlinks")
-            sink["replay_quota_refresh"] = scope
+            sink["replay_quota_refresh"] = quota_scope
     if "observer" in root:
         observer = _keys(root["observer"], {"stage_id", "campaign_id", "entry_id", "workspace",
             "state_path", "journal_path", "prepared_stage_path", "bindings_path", "launch_receipt_root"},
@@ -190,6 +330,39 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
             observer[field] = _source_path(path.parent, observer[field], f"observer.{field}", must_exist=False)
         if observer["workspace"] != root["access"]["bootstrap"]["workspace"]:
             raise ValueError("observer workspace must match the source-bound guest workspace")
+    from .validation_profiles import DAY_27H_PROFILE
+    checkpoint = root.get("day_checkpoint")
+    if checkpoint is not None:
+        checkpoint = _keys(checkpoint, {"enabled", "destination_root", "cadence_seconds",
+            "maximum_checkpoint_bytes", "maximum_source_bytes", "maximum_transfer_seconds",
+            "maximum_io_bytes_per_second", "maximum_attempts"}, "DAY checkpoint runtime")
+        if root.get("workflow_profile") != DAY_27H_PROFILE:
+            raise ValueError("off-VM DAY checkpoints require diagnostic_day_27h_v1")
+        if checkpoint["enabled"] is not True:
+            raise ValueError("diagnostic_day_27h_v1 requires enabled off-VM checkpoints")
+        if not isinstance(checkpoint["destination_root"], str):
+            raise ValueError("DAY checkpoint destination must be an absolute private stage path")
+        destination = Path(checkpoint["destination_root"])
+        if (not destination.is_absolute() or ".." in destination.parts
+                or destination.as_posix() != checkpoint["destination_root"]
+                or destination.is_symlink() or not destination.is_dir()
+                or any(parent.is_symlink() for parent in destination.parents)):
+            raise ValueError("DAY checkpoint destination must be an existing non-symlink private path")
+        observer = root.get("observer")
+        if not isinstance(observer, dict) or destination != Path(observer["state_path"]).parent / "day-checkpoints":
+            raise ValueError("DAY checkpoint destination must be inside the exact private per-run stage scratch")
+        if (checkpoint["cadence_seconds"] != 900
+                or checkpoint["maximum_checkpoint_bytes"] != 134217728
+                or checkpoint["maximum_source_bytes"] != 2147483648
+                or checkpoint["maximum_transfer_seconds"] != 90
+                or checkpoint["maximum_attempts"] != 110
+                or type(checkpoint["maximum_io_bytes_per_second"]) not in {int, float}
+                or not math.isfinite(checkpoint["maximum_io_bytes_per_second"])
+                or checkpoint["maximum_io_bytes_per_second"] <= 0):
+            raise ValueError("DAY checkpoint profile requires the complete fixed cadence/byte/time/attempt bounds and a positive measured I/O ceiling")
+        checkpoint["destination_root"] = destination
+    elif root.get("workflow_profile") == DAY_27H_PROFILE:
+        raise ValueError("diagnostic_day_27h_v1 requires source-bound off-VM checkpoint settings")
     if "post_measurement_barrier" in root:
         barrier = _keys(root["post_measurement_barrier"],
             {"schema_version", "barrier_id", "barrier_root", "expected_participants"},
@@ -221,7 +394,7 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
         if (type(auxiliary["schema_version"]) is not int or auxiliary["schema_version"] != 1
                 or not isinstance(auxiliary["cohort_id"], str) or not auxiliary["cohort_id"]
                 or not isinstance(auxiliary["state_root"], str) or not Path(auxiliary["state_root"]).is_absolute()
-                or auxiliary["profile"] not in {"normal_pair", "calibration_self"}
+                or auxiliary["profile"] not in {"normal_pair", "calibration_self", "diagnostic_day_27h"}
                 or not isinstance(auxiliary["card_path"], str)
                 or not isinstance(auxiliary["cohort_manifest_path"], str)):
             raise ValueError("Azure auxiliary cleanup runtime binding is malformed")
@@ -234,9 +407,14 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
     if "measurement_start_barrier" in root:
         raw_barrier = root["measurement_start_barrier"]
         ready_policy = isinstance(raw_barrier, dict) and raw_barrier.get("start_policy") == "all_ready"
+        independent_policy = (isinstance(raw_barrier, dict)
+            and raw_barrier.get("start_policy") == "independent_ready")
         barrier_keys = {"schema_version", "barrier_id", "barrier_root", "expected_participants",
             "start_policy", "execution_window", "ready_window_seconds"} if ready_policy else {
             "schema_version", "barrier_id", "barrier_root", "expected_participants", "start_utc"}
+        if independent_policy and isinstance(raw_barrier, dict):
+            barrier_keys = {"schema_version", "barrier_id", "barrier_root", "expected_participants",
+                "start_policy", "execution_window", "dispatch_window_utc"}
         if ready_policy and isinstance(raw_barrier, dict) and "dispatch_window_utc" in raw_barrier:
             barrier_keys.add("dispatch_window_utc")
         barrier = _keys(raw_barrier, barrier_keys, "measurement start barrier")
@@ -244,9 +422,20 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
         calibration_entry = (root.get("workflow_profile") == "all_cloud_calibration_v1"
             or (isinstance(root.get("observer"), dict)
                 and root["observer"].get("entry_id") == "CAL-S1"))
-        expected_count = 3 if calibration_entry else 6
+        day_entry = (root.get("workflow_profile") in {"diagnostic_day_26h_v1", "diagnostic_day_27h_v1"}
+            or (isinstance(root.get("observer"), dict)
+                and root["observer"].get("entry_id") == "DAY"))
+        expected_count = 3 if calibration_entry or day_entry else 6
+        if independent_policy and not (
+                calibration_entry and root.get("workflow_profile") == "all_cloud_calibration_v1"
+                and isinstance(root.get("calibration_plan_authority_source"), dict)
+                and root.get("calibration_manual_review_fallback") is False
+                or day_entry and root.get("workflow_profile") in {"diagnostic_day_26h_v1", "diagnostic_day_27h_v1"}
+                and isinstance(root.get("day_plan_authority_source"), dict)
+                and root.get("day_manual_review_fallback") is False):
+            raise ValueError("independent-ready start requires source-bound CAL or DAY plan authority")
         start = None
-        if not ready_policy:
+        if not ready_policy and not independent_policy:
             try:
                 start = datetime.fromisoformat(str(barrier["start_utc"]).replace("Z", "+00:00"))
             except ValueError as exc:
@@ -254,13 +443,16 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
         if (type(barrier["schema_version"]) is not int or barrier["schema_version"] != 1
                 or not isinstance(barrier["barrier_id"], str) or not barrier["barrier_id"]
                 or not isinstance(barrier["barrier_root"], str) or not Path(barrier["barrier_root"]).is_absolute()
-                or (not ready_policy and (start.tzinfo is None or start.utcoffset() is None or start.utcoffset().total_seconds() != 0))
+                or (not ready_policy and not independent_policy and (start.tzinfo is None or start.utcoffset() is None or start.utcoffset().total_seconds() != 0))
                 or not isinstance(participants, list) or len(participants) != expected_count):
             raise ValueError("measurement start barrier participant set or timing policy is invalid")
         if ready_policy and (root.get("workflow_profile") not in {"all_cloud_acceptance_v1", "all_cloud_calibration_v1"}
                 or barrier["ready_window_seconds"] != 600 or barrier["start_policy"] != "all_ready"):
             raise ValueError("ready-triggered measurement barriers require the fixed validation profile window")
-        if ready_policy:
+        if independent_policy and root.get("workflow_profile") not in {
+                "all_cloud_calibration_v1", "diagnostic_day_26h_v1", "diagnostic_day_27h_v1"}:
+            raise ValueError("independent-ready measurement start is limited to source-bound CAL or DAY")
+        if ready_policy or independent_policy:
             window = _keys(barrier["execution_window"], {"not_before_utc", "not_after_utc"},
                 "measurement start execution window")
             try:
@@ -274,6 +466,8 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
                     or window_end.utcoffset().total_seconds() != 0
                     or window_end <= window_start):
                 raise ValueError("ready-triggered barrier execution window is invalid")
+            if independent_policy and "dispatch_window_utc" not in barrier:
+                raise ValueError("independent-ready start must bind its dispatch window")
             has_runtime_dispatch = "dispatch_window_utc" in root
             has_barrier_dispatch = "dispatch_window_utc" in barrier
             if has_runtime_dispatch != has_barrier_dispatch:
@@ -301,7 +495,8 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
                 barrier["dispatch_window_utc"] = dict(root["dispatch_window_utc"])
         elif "dispatch_window_utc" in root or "dispatch_window_utc" in barrier:
             raise ValueError("dispatch_window_utc is allowed only for ready-triggered validation profiles")
-        expected_entries = {"CAL-S1"} if calibration_entry else {"V-S1", "V-S3"}
+        expected_entries = ({"DAY"} if day_entry else
+            {"CAL-S1"} if calibration_entry else {"V-S1", "V-S3"})
         expected_pairs = {(entry, provider) for entry in expected_entries for provider in {"aws", "azure", "gcp"}}
         identities = set()
         pairs = set()
@@ -354,14 +549,17 @@ def load_runtime_config(path: Path, *, selected_providers: set[str] | None = Non
     workflow_profile = root.get("workflow_profile")
     auxiliary = root.get("azure_auxiliary_cleanup")
     if auxiliary is not None:
-        if "azure" not in providers or workflow_profile not in {"all_cloud_acceptance_v1", "all_cloud_calibration_v1"}:
-            raise ValueError("Azure auxiliary cleanup is restricted to the registered normal or calibration profile")
-        expected_aux_profile = ("normal_pair" if workflow_profile == "all_cloud_acceptance_v1"
-            else "calibration_self")
+        if "azure" not in providers or workflow_profile not in {
+                "all_cloud_acceptance_v1", "all_cloud_calibration_v1", "diagnostic_day_27h_v1"}:
+            raise ValueError("Azure auxiliary cleanup is restricted to the registered normal, calibration, or checkpointed DAY profile")
+        expected_aux_profile = ("normal_pair" if workflow_profile == "all_cloud_acceptance_v1" else
+            "calibration_self" if workflow_profile == "all_cloud_calibration_v1" else
+            "diagnostic_day_27h")
         if auxiliary["profile"] != expected_aux_profile:
             raise ValueError("Azure auxiliary cleanup scope differs from the selected workflow profile")
         if (expected_aux_profile == "normal_pair" and "post_measurement_barrier" not in root
-                or expected_aux_profile == "calibration_self" and "measurement_start_barrier" not in root):
+                or expected_aux_profile in {"calibration_self", "diagnostic_day_27h"}
+                    and "measurement_start_barrier" not in root):
             raise ValueError("Azure auxiliary cleanup requires the exact source-bound cohort barrier")
     from .validation_profiles import PROFILE_SPECS, validate_profile_allowance
     if workflow_profile is not None:
@@ -512,9 +710,10 @@ def _validate_azure_auxiliary_owners(auxiliary: dict[str, Any], runtime: dict[st
         owner_key(owner)
     if len({(row["entry_id"], row["run_id"], row["deployment_id"]) for row in normalized}) != expected_count:
         raise ValueError("Azure auxiliary cleanup owners must be unique")
-    expected_entries = {"V-S1", "V-S3"} if auxiliary["profile"] == "normal_pair" else {"CAL-S1"}
+    expected_entries = ({"V-S1", "V-S3"} if auxiliary["profile"] == "normal_pair" else
+        {"CAL-S1"} if auxiliary["profile"] == "calibration_self" else {"DAY"})
     if {row["entry_id"] for row in normalized} != expected_entries:
-        raise ValueError("Azure auxiliary cleanup owners are outside normal pair or calibration scope")
+        raise ValueError("Azure auxiliary cleanup owners are outside normal pair, calibration, or exact DAY scope")
     participants = (runtime.get("post_measurement_barrier", {}).get("expected_participants", [])
         if auxiliary["profile"] == "normal_pair" else runtime.get("measurement_start_barrier", {}).get("expected_participants", []))
     expected_runs = {(row.get("entry_id"), row.get("run_id")) for row in participants
@@ -651,6 +850,7 @@ def build_admission_request(*, campaign: Any, parent: Any, children: dict[str, A
     from .contracts.admission import ReservationRequest
     from .contracts.common import Evidence, Provider
     from .contracts.deployment import ProviderDeploymentInput
+    from .validation_profiles import DAY_26H_PROFILE
 
     providers = {Provider(item.provider).value: item for item in campaign.observations}
     child_ids = {provider: child.run_id for provider, child in children.items()}
@@ -708,19 +908,22 @@ def build_admission_request(*, campaign: Any, parent: Any, children: dict[str, A
             isinstance(record, dict) and record.get("cleanup_open")
             and record.get("session") != controller_session_id
             for record in reservations.values())
+    profile_source_bound = (campaign.admission.timing_profile is not None
+        or campaign.admission.workflow_profile in {DAY_26H_PROFILE, "diagnostic_day_27h_v1"})
     request = ReservationRequest(schema_version=2, campaign_id=parent.campaign_id,
         config_id=campaign.config_id,
         schedule_entry_id=(Evidence[str](value=schedule.entry_id) if schedule else
             Evidence[str](unavailable_reason="acceptance has no schedule row")),
         selected_providers=[Provider(name) for name in child_ids], mode=campaign.mode,
         priority=campaign.admission.priority, lifetime_cap_seconds=campaign.admission.lifetime_cap_seconds,
+        week_workflow_lifetime_cap_seconds=campaign.admission.week_workflow_lifetime_cap_seconds,
         timing_profile=campaign.admission.timing_profile,
         workflow_profile=campaign.admission.workflow_profile,
-        experiment_id=campaign.experiment_id if campaign.admission.timing_profile else None,
-        context=campaign.context if campaign.admission.timing_profile else None,
-        scenario=campaign.scenario if campaign.admission.timing_profile else None,
-        config_sha256=campaign.config_source.sha256 if campaign.admission.timing_profile else None,
-        resolved_sha256=campaign.resolved_sha256 if campaign.admission.timing_profile else None,
+        experiment_id=campaign.experiment_id if profile_source_bound else None,
+        context=campaign.context if profile_source_bound else None,
+        scenario=campaign.scenario if profile_source_bound else None,
+        config_sha256=campaign.config_source.sha256 if profile_source_bound else None,
+        resolved_sha256=campaign.resolved_sha256 if profile_source_bound else None,
         estimated_cost_usd=Evidence[float](value=float(estimated)), source_path=costs.source_path,
         source_sha256=costs.payload_sha256,
         incurred_cost_usd=Evidence[float](unavailable_reason="F11 ledger derives current incurred charges"),
@@ -782,6 +985,14 @@ def build_admission_request(*, campaign: Any, parent: Any, children: dict[str, A
     return request, plan
 
 
+def _effective_financial_runtime(runtime: dict[str, Any]) -> dict[str, Any]:
+    """Remove independently source-bound metadata injected after frozen runtime load."""
+    return {k: v for k, v in runtime.items()
+        if k not in {"approval_evidence", "runtime_source", "sleep", "acceptance_plan_authority",
+            "calibration_plan_authority", "day_plan_authority", "week_plan_authority",
+            "week_source_transition"}}
+
+
 def _financial_runtime_binding(runtime, children):
     """Bind actual executable/template bytes, effective settings and initialized revision.
 
@@ -826,8 +1037,7 @@ def _financial_runtime_binding(runtime, children):
                 or hashlib.sha256(bundle_path.read_bytes()).hexdigest() != bundle.sha256):
             raise ValueError("prebuilt tool bundle changed after runtime admission validation")
         sources[str(bundle_path)] = bundle.sha256
-    effective_runtime = {k: v for k, v in runtime.items()
-        if k not in {"approval_evidence", "runtime_source", "sleep"}}
+    effective_runtime = _effective_financial_runtime(runtime)
     effective_auxiliary = effective_runtime.get("azure_auxiliary_cleanup")
     if isinstance(effective_auxiliary, dict):
         effective_auxiliary = dict(effective_auxiliary)
@@ -835,12 +1045,33 @@ def _financial_runtime_binding(runtime, children):
         effective_auxiliary.setdefault("card_path", authorization.get("card_path"))
         effective_auxiliary.setdefault("cohort_manifest_path", authorization.get("cohort_manifest_path"))
         effective_runtime["azure_auxiliary_cleanup"] = effective_auxiliary
-    return {"implementation_revision": RepositoryGitProvenance().commit(root).value,
+    binding = {"implementation_revision": RepositoryGitProvenance().commit(root).value,
         "initialized_revisions": sorted({c.config_provenance.implementation_git_commit.value or ""
                                          for c in children.values()}),
         "runtime_source": source,
         "effective_runtime_sha256": digest(effective_runtime),
         "sources": [{"path": p, "sha256": h} for p, h in sorted(sources.items())]}
+    transition_ref = runtime.get("week_source_transition")
+    if transition_ref is not None:
+        from .week_plan_authority import current_implementation_source_sha256
+        from .week_source_transition import execution_source_binding, validate_transition_plan
+        transition_path = Path(transition_ref["path"])
+        current_source = current_implementation_source_sha256(root)
+        transition_plan = validate_transition_plan(transition_path,
+            executing_source_sha256=current_source)
+        source_identity = execution_source_binding(binding, transition_plan=transition_plan)
+        original = transition_plan["original"]
+        initialized_commit = original.get("initialized_commit", original["implementation_commit"])
+        if (source_identity["execution_revision"] != binding["implementation_revision"]
+                or source_identity["initialized_revisions"] != [
+                    initialized_commit]):
+            raise ValueError("WEEK transition execution/init revisions differ from the approved original and current source")
+        binding["execution_source_transition"] = {"path": str(transition_path),
+            "sha256": transition_ref["sha256"], "plan_sha256": transition_plan["plan_sha256"],
+            "execution_source_sha256": current_source,
+            "execution_revision": binding["implementation_revision"],
+            "initialized_revision": source_identity["initialized_revisions"][0]}
+    return binding
 
 
 def build_aws_provider_workflows(*, campaign: Any, parent: Any, children: dict[str, Any],
@@ -983,6 +1214,8 @@ def build_runtime(*, campaign: Any, parent: Any, children: dict[str, Any],
     if any(child.execution_state != "initialized" or child.mode != campaign.mode
             for child in children.values()):
         raise ValueError("the production runtime requires matching unlaunched initialized children")
+    if runtime.get("archive_sink") is not None:
+        _validate_archive_staging_readiness(runtime["archive_sink"])
     ledger = BudgetLedger(runtime["ledger"]["path"], scope_id=runtime["ledger"]["scope_id"],
         utc_now=clock.utc_now, monotonic_now=clock.monotonic,
         controller_session_id=controller_session_id)
@@ -995,20 +1228,93 @@ def build_runtime(*, campaign: Any, parent: Any, children: dict[str, Any],
     if pending_plan.execution_scope == "paid_request" and not callable(getattr(runner, "run_bounded_copy", None)):
         from .financial_controls import FinancialError
         raise FinancialError("financial_transfer_transport_unavailable")
+    replacement_bundle = None
+    replacement_card_source = pending_plan.prerequisites.get("paid_authorization", {})
+    if (runtime.get("workflow_profile") == "all_cloud_calibration_v1"
+            and isinstance(replacement_card_source, Mapping)):
+        from .financial_controls import FinancialAuthorization, Source
+        card_source = Source(path=replacement_card_source.get("source_path"),
+            sha256=replacement_card_source.get("source_sha256"))
+        card = FinancialAuthorization.model_validate(card_source.json())
+        decision = card.cal_replacement_decision
+        if decision is not None:
+            runtime_authority = Source.model_validate(
+                runtime.get("calibration_plan_authority_source", {}))
+            if (runtime_authority != decision.source
+                    or runtime.get("calibration_manual_review_fallback") is not False
+                    or runtime.get("measurement_start_barrier", {}).get("start_policy") != "independent_ready"
+                    or decision.stage_id != runtime.get("observer", {}).get("stage_id")
+                    or decision.run_ids != {provider: child.run_id
+                        for provider, child in children.items()}
+                    or decision.normalized_cost_sha256 != costs.payload_sha256
+                    or card.price.path != costs.source_path
+                    or card.price.sha256 != costs.payload_sha256):
+                raise ValueError("CAL replacement card differs from the exact runtime stage, children, cost, or Source 02")
+            replacement_bundle = {"source": decision.source.model_dump(mode="json"),
+                "expected_closed_ledger": {"revision": decision.closed_ledger_revision,
+                    "sha256": decision.closed_ledger_sha256},
+                "prior_reservation_id": decision.predecessor_reservation_id,
+                "financial_authorization_sha256": card_source.sha256,
+                "normalized_cost_sha256": costs.payload_sha256}
     if not ledger.path.exists():
+        if replacement_bundle is not None:
+            raise ValueError("CAL replacement requires the existing closed ledger and cannot initialize a new ledger")
         if runtime["ledger"]["initialize_if_missing"] is not True:
             raise ValueError("ledger is missing and runtime configuration forbids initialization")
         ledger.initialize(costs)
+    if replacement_bundle is not None:
+        # The typed card and current dated quote are already bound by the
+        # canonical paid-plan snapshot above. Derive only the ledger API's
+        # minimal review envelope from those same validated cost bytes.
+        review = {"evidence_id": f"cal-replacement-cost-{replacement_bundle['normalized_cost_sha256']}",
+            "source_path": costs.source_path, "source_sha256": costs.payload_sha256,
+            "reviewed_payload_sha256": costs.payload_sha256,
+            "scope_id": ledger.scope_id, "status": "reviewed"}
+        ledger.reconcile_cost_source(costs, review,
+            cal_replacement_financial_decision=replacement_bundle,
+            financial_plans=[(pending_plan, pending_request)])
     request, plan = build_admission_request(campaign=campaign, parent=parent, children=children,
         costs=costs, runtime=runtime, ledger_state=ledger.inspect(),
         controller_session_id=controller_session_id)
 
     cleanup_references: dict[str, str] = {}
     def workflow_factory(reservation: Any):
+        _bind_actual_week_reservation_expiry(runtime, reservation)
+        week_mode = runtime.get("week_plan_authority") is not None
+        machine_authority = (runtime.get("week_plan_authority")
+            or runtime.get("day_plan_authority")
+            or runtime.get("calibration_plan_authority")
+            or runtime.get("acceptance_plan_authority"))
+        if machine_authority is not None:
+            machine_authority = {**machine_authority,
+                "private_root": str(Path(private_root).resolve(strict=True))}
+            if week_mode:
+                runtime["week_plan_authority"] = machine_authority
+            if week_mode:
+                machine_authority["reservation_id"] = reservation.reservation_id.value
+                machine_authority["reservation_expires_at"] = reservation.expires_at.value.isoformat()
+                machine_authority["financial_end_utc"] = reservation.expires_at.value.isoformat()
+            else:
+                machine_authority["reservation_expires_at"] = reservation.expires_at.value.isoformat()
+            if machine_authority.get("authority_type") in {
+                    "cal-replacement-saved-plan-v1", "day-diagnostic-saved-plan-v1"}:
+                machine_authority["authority_ref"] = {**machine_authority["authority_ref"],
+                    "reservation_expires_at": reservation.expires_at.value.isoformat()}
         actual_stages = stages
         if actual_stages is None:
             from .lifecycle_remote import build_provider_remote_stages
             observer_callback = _observer_progress_callback(runtime.get("observer"))
+            checkpoint_callback = None
+            checkpoint_settings = runtime.get("day_checkpoint")
+            if checkpoint_settings is not None and checkpoint_settings.get("enabled"):
+                from .day_checkpoint_runtime import build_day_checkpoint_callback
+                from .lifecycle_remote import acquire_day_checkpoint_sources
+                def acquire_checkpoint(**kwargs):
+                    kwargs["context"].update({"runner": runner, "clock": clock,
+                        "workspace": runtime["access"]["bootstrap"].workspace})
+                    return acquire_day_checkpoint_sources(**kwargs)
+                checkpoint_callback = build_day_checkpoint_callback(checkpoint_settings,
+                    acquire=acquire_checkpoint, monotonic=clock.monotonic, utc_now=clock.utc_now)
             actual_stages = {}
             for provider, child in children.items():
                 actual_stages[provider] = build_provider_remote_stages(provider=provider,
@@ -1018,11 +1324,14 @@ def build_runtime(*, campaign: Any, parent: Any, children: dict[str, Any],
                     recovery_path=Path(private_root) / "lifecycle-recovery.json",
                     archive_sink=runtime.get("archive_sink"),
                     observer_progress_callback=observer_callback,
+                    day_checkpoint_callback=checkpoint_callback,
                     sleep=runtime.get("sleep", __import__("time").sleep))
         workflows = build_provider_workflows(campaign=campaign, parent=parent,
             children=children, costs=costs, runtime=runtime, reservation=reservation,
             ledger=ledger, runner=runner, clock=clock, stages=actual_stages,
-            private_root=private_root, cleanup_references=cleanup_references)
+            private_root=private_root, cleanup_references=cleanup_references,
+            acceptance_plan_authority=(None if week_mode else machine_authority),
+            week_plan_authority=(machine_authority if week_mode else None))
 
         # A normal provider cleanup must close the same F11 liability that a
         # cleanup-only restart would reconcile. Keep this in the production
@@ -1086,11 +1395,104 @@ def build_runtime(*, campaign: Any, parent: Any, children: dict[str, Any],
         "recovery_path": Path(private_root) / "lifecycle-recovery.json"}
 
 
+
+def _provider_machine_authority(authority: dict[str, Any] | None, provider: str) -> dict[str, Any] | None:
+    """Bind the opt-in authority to one of the exact paired acceptance children."""
+    if authority is None:
+        return None
+    if authority.get("authority_type") in {
+            "cal-replacement-saved-plan-v1", "day-diagnostic-saved-plan-v1"}:
+        from .calibration_plan_authority import (
+            _digest, validate_instruction_source, validate_day_instruction_source,
+            AUTHORITY_TYPE, DAY_AUTHORITY_TYPE)
+        day_mode = authority.get("authority_type") == DAY_AUTHORITY_TYPE
+        expected_type = DAY_AUTHORITY_TYPE if day_mode else AUTHORITY_TYPE
+        expected_entry = "DAY" if day_mode else "CAL-S1"
+        reference = authority.get("authority_ref")
+        path = Path(reference.get("path", "")) if isinstance(reference, dict) else Path("")
+        if (provider not in {"aws", "azure", "gcp"} or not isinstance(reference, dict)
+                or _digest(path) != reference.get("sha256")):
+            raise ValueError("CAL machine authority is missing or changed before provider setup")
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("CAL machine authority is unreadable before provider setup") from exc
+        (validate_day_instruction_source if day_mode else validate_instruction_source)(
+            payload.get("source_ref"))
+        provider_roots = payload.get("providers", {}).get(provider, {})
+        expected = {"aws": {"safety", "pair"}, "azure": {"expiry", "pair"},
+            "gcp": {"protection", "pair"}}[provider]
+        if (payload.get("authority_type") != expected_type
+                or payload.get("entry_id") != expected_entry
+                or not isinstance(provider_roots, dict)
+                or set(provider_roots.get("roots", {})) != expected):
+            raise ValueError("CAL machine authority does not bind this provider's exact root set")
+        return {**payload, "authority_type": expected_type,
+            "authority_ref": {**reference, "path": str(path)},
+            "entry_id": expected_entry,
+            # These values are bound only after the one F11 admission and must
+            # survive per-provider authority derivation for plan checks.
+            "private_root": authority.get("private_root"),
+            "reservation_expires_at": authority.get("reservation_expires_at")}
+    if provider not in {"aws", "azure", "gcp"}:
+        raise ValueError("machine saved-plan authority does not permit this provider")
+    if authority.get("entry_id") not in {"V-S1", "V-S3"}:
+        raise ValueError("machine saved-plan authority does not permit this acceptance entry")
+    reference = authority.get("authority_ref")
+    path = Path(reference.get("path", "")) if isinstance(reference, dict) else Path("")
+    if (not isinstance(reference, dict) or path.is_symlink() or not path.is_file()
+            or hashlib.sha256(path.read_bytes()).hexdigest() != reference.get("sha256")):
+        raise ValueError("acceptance machine authority is missing or changed before provider setup")
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("acceptance machine authority is unreadable before provider setup") from exc
+    entries = document.get("entries") if isinstance(document, dict) else None
+    if (not isinstance(entries, dict) or set(entries) != {"V-S1", "V-S3"}
+            or any(not isinstance(row, dict) or set(row.get("providers", {})) != {"aws", "azure", "gcp"}
+                for row in entries.values())
+            or provider not in entries[authority["entry_id"]]["providers"]):
+        raise ValueError("acceptance machine authority does not bind both parents and all six providers")
+    return authority
+
+
+def _provider_week_authority(authority: dict[str, Any] | None, provider: str) -> dict[str, Any] | None:
+    """Validate the frozen full-campaign authority before deriving a provider plan gate."""
+    if authority is None:
+        return None
+    from .week_plan_authority import AUTHORITY_TYPE
+    reference = authority.get("path")
+    path = Path(reference) if isinstance(reference, str) else Path("")
+    if (provider not in {"aws", "azure", "gcp"}
+            or authority.get("authority_type") not in {None, AUTHORITY_TYPE}
+            or path.is_symlink() or not path.is_file()
+            or hashlib.sha256(path.read_bytes()).hexdigest() != authority.get("sha256")):
+        raise ValueError("WEEK machine authority is missing or changed before provider setup")
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("WEEK machine authority is unreadable before provider setup") from exc
+    entry_id = authority.get("entry_id")
+    entry = next((row for row in document.get("campaign_entries", [])
+        if isinstance(row, dict) and row.get("entry_id") == entry_id), None)
+    lifetime_cap = document.get("workflow_lifetime_cap_seconds")
+    if (document.get("authority_type") != AUTHORITY_TYPE or document.get("approval_status") != "approved"
+            or entry is None or provider not in entry.get("providers", [])
+            or type(lifetime_cap) is not int or lifetime_cap != authority.get("workflow_lifetime_cap_seconds")
+            or entry.get("workflow_lifetime_cap_seconds") != lifetime_cap
+            or authority.get("stage_id") != document.get("stage_id")
+            or authority.get("draft_sha256") != document.get("draft_sha256")
+            or authority.get("campaign_scope_sha256") != document.get("campaign_scope_sha256")):
+        raise ValueError("WEEK machine authority does not admit this original provider entry")
+    return {**authority, "authority_type": AUTHORITY_TYPE}
+
 def build_provider_workflows(*, campaign: Any, parent: Any, children: dict[str, Any],
         costs: Any, runtime: dict[str, Any], reservation: Any, ledger: Any,
         runner: Any, clock: Any, stages: dict[str, Any] | None, private_root: Path,
         cleanup_references: dict[str, str] | None = None,
-        cleanup_only: bool = False) -> dict[str, Any]:
+        cleanup_only: bool = False,
+        acceptance_plan_authority: dict[str, Any] | None = None,
+        week_plan_authority: dict[str, Any] | None = None) -> dict[str, Any]:
     """Bind every selected provider to one accepted F11 reservation and claim barrier."""
     from datetime import timedelta
     from math import ceil
@@ -1128,6 +1530,10 @@ def build_provider_workflows(*, campaign: Any, parent: Any, children: dict[str, 
     requests = {}
     options_by_provider = {}
     for provider, child in children.items():
+        provider_authority = _provider_machine_authority(acceptance_plan_authority, provider)
+        provider_week_authority = _provider_week_authority(week_plan_authority, provider)
+        week_registration_timeout = (min(600, ceil(runtime["allowance"].registration_seconds))
+            if provider_week_authority is not None else None)
         if child.mode != campaign.mode or child.execution_state != "initialized":
             raise ValueError("default provider factory requires matching unlaunched initialized children")
         row = runtime["providers"][provider]
@@ -1192,7 +1598,9 @@ def build_provider_workflows(*, campaign: Any, parent: Any, children: dict[str, 
                     if runtime.get("workflow_profile") else None,
                 "registration_allowance_seconds": ceil(runtime["allowance"].registration_seconds),
                 "provision_allowance_seconds": ceil(runtime["allowance"].provision_seconds),
-                "registration_timeout_seconds": runtime.get("provider_registration_timeout_seconds", ceil(runtime["allowance"].registration_seconds))}
+                "registration_timeout_seconds": runtime.get("provider_registration_timeout_seconds",
+                    week_registration_timeout if week_registration_timeout is not None
+                    else ceil(runtime["allowance"].registration_seconds))}
             if observation.admission.requires_primary_review:
                 review = row["sources"].get("primary_review_path")
                 if review is None: raise ValueError("AWS scenario requires source-bound primary review")
@@ -1202,6 +1610,8 @@ def build_provider_workflows(*, campaign: Any, parent: Any, children: dict[str, 
                 expiry_role_permissions_boundary_arn=config.get("expiry_role_permissions_boundary_arn"),
                 plan_review_timeout_seconds=_plan_review_timeout_seconds(config, runtime.get("workflow_profile")),
                 plan_review_admission_path=runtime.get("plan_review_admission_path"),
+                acceptance_plan_authority=provider_authority,
+                week_plan_authority=provider_week_authority,
                 cleanup_routine_seconds=600 if runtime.get("workflow_profile") else None,
                 cleanup_absence_seconds=60 if runtime.get("workflow_profile") else None)
             driver = AwsProviderDriver(runner, settings, clock=clock.utc_now)
@@ -1239,9 +1649,12 @@ def build_provider_workflows(*, campaign: Any, parent: Any, children: dict[str, 
                 if review is None: raise ValueError("GCP scenario requires source-bound primary review")
                 settings_args["primary_review_decision"] = StructuredEvidence(value=_read_review_decision(review))
             settings = GcpRuntimeSettings(**settings_args,
-                registration_timeout_seconds=runtime.get("provider_registration_timeout_seconds", 180),
+                registration_timeout_seconds=runtime.get("provider_registration_timeout_seconds",
+                    week_registration_timeout if week_registration_timeout is not None else 180),
                 plan_review_timeout_seconds=_plan_review_timeout_seconds(config, runtime.get("workflow_profile")),
-                plan_review_admission_path=runtime.get("plan_review_admission_path"))
+                plan_review_admission_path=runtime.get("plan_review_admission_path"),
+                acceptance_plan_authority=provider_authority,
+                week_plan_authority=provider_week_authority)
             driver = GcpProviderDriver(runner, settings, clock=clock.utc_now,
                 monotonic_clock=clock.monotonic)
             trigger = reservation.expires_at.value - timedelta(seconds=provider_lead_seconds(
@@ -1307,6 +1720,8 @@ def build_provider_workflows(*, campaign: Any, parent: Any, children: dict[str, 
                 command_timeout_seconds=config["command_timeout_seconds"], expiry_cost_input=price,
                 plan_review_timeout_seconds=_plan_review_timeout_seconds(config, runtime.get("workflow_profile")),
                 plan_review_admission_path=runtime.get("plan_review_admission_path"),
+                acceptance_plan_authority=provider_authority,
+                week_plan_authority=provider_week_authority,
                 azure_auxiliary_cleanup=_azure_auxiliary_for_child(runtime, child, deployment))
             name, ids = azure_provider._validate_request(deployment, options,
                 reservation.cap_started_at.value, None, check_live_clock=False)

@@ -22,10 +22,6 @@ MAX_RECORD_BYTES = 4096
 PREFIX = b"CNB_ACQ_V1 "
 
 
-class IncompleteAcquisitionTail(ValueError):
-    """A verified source prefix ended at an explicitly incomplete terminal tail."""
-
-
 def _canonical_version_text(value: str) -> str:
     """Match bootstrap's full-banner representation; remove only framing whitespace."""
     return value.strip()
@@ -265,9 +261,9 @@ def _iperf_windows(records: Iterator[ParsedRecord], source: AcquisitionSource,
     if interval_count == 0:
         raise ValueError("iperf receiver interval evidence is missing")
     if native is not None and native.get("receiver_complete") is not True:
-        raise IncompleteAcquisitionTail("native iperf receiver JSONL has an unknown session tail")
+        raise ValueError("native iperf receiver JSONL has an unknown session tail")
     if native is not None and native.get("native_tail"):
-        raise IncompleteAcquisitionTail("native iperf receiver JSONL has an unknown truncated tail")
+        raise ValueError("native iperf receiver JSONL has an unknown truncated tail")
     if native is not None and native.get("filtered_tail"):
         filtered = native["filtered_tail"]
         bounds = ", ".join(f"stream {stream} [{item['start_us']}, {item['end_us']}) us "
@@ -275,9 +271,9 @@ def _iperf_windows(records: Iterator[ParsedRecord], source: AcquisitionSource,
         raise ValueError("native iperf reporter filtered the final all-stream zero-byte interval(s) "
             f"({bounds}); duration remains unsupported")
     if native is not None and native.get("client_tail"):
-        raise IncompleteAcquisitionTail("A-side diagnostic iperf client JSONL has an unknown truncated final event")
+        raise ValueError("A-side diagnostic iperf client JSONL has an unknown truncated final event")
     if native is not None and native.get("client_complete") is not True:
-        raise IncompleteAcquisitionTail("A-side iperf client JSONL ended without a complete end event")
+        raise ValueError("A-side iperf client JSONL ended without a complete end event")
 
 
 def _validate_anchor(record: ParsedRecord, source: AcquisitionSource) -> None:
@@ -511,7 +507,7 @@ def _expected_build_identity(tool: str) -> tuple[str, str, str, str]:
                 "a35a1daf310551b9f675af4fb7d95a6a10389fda4c7605d70a21554be0773f8e")
     return ("2acfcfe94e928e74542c9f107e02aa6dd4748a79",
             "tool_patches/iperf-3.17.1-acquisition.patch",
-            "11b96daadb4a1f17dc24376bb3d0d7feec330efeedc550b1979b1566e9b81661",
+            "0289cff268d6baba375d519d4643afc92f4f54fc482b64455ec6588d49556fa7",
             "d6b4d2c7b20157c5b7fbd2de66f22bd3428958b5f2e28899151b6e22745886fe")
 
 
@@ -546,7 +542,9 @@ def _parse_build_identity(raw: bytes) -> dict[str, object]:
 
 def iter_source_windows(child_root: Path, source: AcquisitionSource,
                         artifact_records: Sequence[ArtifactRecord], commands: Sequence[CommandEvidence],
-                        build_evidence: Sequence[object], clock_mappings: Sequence[ClockMapping] = ()) -> Iterator[SourceWindow]:
+                        build_evidence: Sequence[object], clock_mappings: Sequence[ClockMapping] = (),
+                        *, sealed_prefix_receipts: Sequence[object] = (),
+                        run_identity: Mapping[str, object] | None = None) -> Iterator[SourceWindow]:
     """Verify source references and stream raw-derived windows; never trust declared totals."""
     by_id: dict[str, list[ArtifactRecord]] = {}
     for item in artifact_records:
@@ -558,13 +556,21 @@ def iter_source_windows(child_root: Path, source: AcquisitionSource,
             raise ValueError(f"artifact reference {artifact_id!r} does not resolve uniquely")
         return matches[0]
 
+    def verify(record: ArtifactRecord) -> None:
+        if sealed_prefix_receipts:
+            from .day_checkpoint_replay import verify_artifact_or_prefix
+            verify_artifact_or_prefix(record, child_root, receipts=sealed_prefix_receipts,
+                commands=commands, identity=run_identity or {})
+        else:
+            record.verify_materialized_file(child_root)
+
     log = one(source.log_artifact_id)
     if log.path != source.log_path or log.producer != source.producer or log.deployment_id == "":
         raise ValueError("acquisition log artifact identity does not match source")
     native = [one(item) for item in source.native_artifact_ids]
     if log.kind != f"{source.tool}-observation-stderr":
         raise ValueError("acquisition log has an unexpected artifact kind")
-    log.verify_materialized_file(child_root)
+    verify(log)
     command = [item for item in commands if item.result.get("action_id") == source.command_action_id
                or item.request.get("action_id") == source.command_action_id]
     if len(command) != 1 or command[0].deployment_id != log.deployment_id:
@@ -599,7 +605,7 @@ def iter_source_windows(child_root: Path, source: AcquisitionSource,
                 raise ValueError("iperf3 source references an unsupported native artifact")
         if source.tool == "sockperf" and item.unit_id not in {None, command[0].unit_id}:
             raise ValueError("Sockperf native artifact must match its producing measurement unit")
-        item.verify_materialized_file(child_root)
+        verify(item)
     native_metadata: Mapping[str, object] | None = None
     if source.tool == "iperf3":
         if native_client is None:
@@ -734,21 +740,35 @@ def iter_source_windows(child_root: Path, source: AcquisitionSource,
         _preflight_iperf_source(iperf_records, source, native_metadata, outcome)
     yield from _iperf_windows(iperf_records(), source, native_metadata)
     if outcome not in {None, "succeeded"}:
-        raise IncompleteAcquisitionTail(
-            f"acquisition producer command outcome {outcome!r} leaves an unknown tail")
+        raise ValueError(f"acquisition producer command outcome {outcome!r} leaves an unknown tail")
 
 
 def bind_acquisition_sources(*, child_root: Path, run_identity: object, commands: Sequence[CommandEvidence],
                              build_evidence: Sequence[object], source_artifact_records: Sequence[ArtifactRecord],
                              receiver_command_evidence: Sequence[CommandEvidence] = (),
-                             clock_mappings: Sequence[ClockMapping] = ()) -> tuple[AcquisitionSource, ...]:
+                             clock_mappings: Sequence[ClockMapping] = (),
+                             sealed_prefix_receipts: Sequence[object] = ()) -> tuple[AcquisitionSource, ...]:
     """Construct references only from materialized records already present in the run context."""
     deployment_id = getattr(run_identity, "deployment_id", None)
     if not isinstance(deployment_id, str):
         raise ValueError("run identity lacks deployment_id")
+    def verify(record: ArtifactRecord) -> None:
+        if sealed_prefix_receipts:
+            from .day_checkpoint_replay import verify_artifact_or_prefix
+            verify_artifact_or_prefix(record, child_root, receipts=sealed_prefix_receipts,
+                commands=(*commands, *receiver_command_evidence), identity={
+                    "run_id": getattr(run_identity, "run_id", None),
+                    "deployment_id": deployment_id,
+                    "provider": str(getattr(getattr(run_identity, "provider", None), "value",
+                        getattr(run_identity, "provider", "")))})
+        else:
+            record.verify_materialized_file(child_root)
+
     candidates = [record for record in source_artifact_records if record.deployment_id == deployment_id
                   and record.kind in {"sockperf-observation-stderr", "iperf3-observation-stderr"}
-                  and record.closed and record.retrieval_state == "verified"]
+                  and ((record.closed and record.retrieval_state == "verified")
+                       or any(item.artifact_id == record.artifact_id and item.path == record.path
+                           for item in sealed_prefix_receipts))]
     result: list[AcquisitionSource] = []
     all_commands = (*commands, *receiver_command_evidence)
     for record in candidates:
@@ -759,7 +779,7 @@ def bind_acquisition_sources(*, child_root: Path, run_identity: object, commands
         if not build or not getattr(build, "observation_capability", None):
             continue
         try:
-            record.verify_materialized_file(child_root)
+            verify(record)
         except (OSError, ValueError):
             # A corrupt candidate cannot invalidate a different independently
             # materialized source from another unit or receiver session.
@@ -812,7 +832,7 @@ def bind_acquisition_sources(*, child_root: Path, run_identity: object, commands
             if len(matching) != 1 or len(native) != 1:
                 continue
             try:
-                native[0].verify_materialized_file(child_root)
+                verify(native[0])
             except (OSError, ValueError):
                 # A corrupt unit-local native file only makes this candidate
                 # unavailable. It must not erase independent units below.
@@ -835,7 +855,7 @@ def bind_acquisition_sources(*, child_root: Path, run_identity: object, commands
             matching_clients: list[ArtifactRecord] = []
             for item in native_clients:
                 try:
-                    item.verify_materialized_file(child_root)
+                    verify(item)
                 except (OSError, ValueError):
                     continue
                 if _native_iperf_cookie(resolve_artifact_path(child_root, item.path), cookie):
@@ -859,7 +879,7 @@ def bind_acquisition_sources(*, child_root: Path, run_identity: object, commands
                 matching_servers = []
                 for item in server_candidates:
                     try:
-                        item.verify_materialized_file(child_root)
+                        verify(item)
                         metadata = _native_iperf_metadata(client_path, cookie,
                             resolve_artifact_path(child_root, item.path))
                     except (OSError, ValueError):

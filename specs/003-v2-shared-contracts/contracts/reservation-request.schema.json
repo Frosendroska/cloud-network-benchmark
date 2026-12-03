@@ -300,6 +300,142 @@
     },
     {
       "if": {
+        "properties": {
+          "workflow_profile": {
+            "const": "diagnostic_day_26h_v1"
+          }
+        },
+        "required": [
+          "workflow_profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "config_id": {
+            "const": "exp-001-day"
+          },
+          "config_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "context": {
+            "const": "standard"
+          },
+          "experiment_id": {
+            "const": "EXP-001"
+          },
+          "lifetime_cap_seconds": {
+            "const": 93600
+          },
+          "mode": {
+            "const": "diagnostic_day"
+          },
+          "resolved_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "scenario": {
+            "const": "same_zone"
+          },
+          "schedule_entry_id": {
+            "properties": {
+              "value": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "value"
+            ]
+          },
+          "selected_providers": {
+            "const": [
+              "aws",
+              "azure",
+              "gcp"
+            ]
+          }
+        },
+        "required": [
+          "experiment_id",
+          "context",
+          "scenario",
+          "config_sha256",
+          "resolved_sha256",
+          "schedule_entry_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workflow_profile": {
+            "const": "diagnostic_day_27h_v1"
+          }
+        },
+        "required": [
+          "workflow_profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "config_id": {
+            "const": "exp-001-day"
+          },
+          "config_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "context": {
+            "const": "standard"
+          },
+          "experiment_id": {
+            "const": "EXP-001"
+          },
+          "lifetime_cap_seconds": {
+            "const": 97200
+          },
+          "mode": {
+            "const": "diagnostic_day"
+          },
+          "resolved_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "scenario": {
+            "const": "same_zone"
+          },
+          "schedule_entry_id": {
+            "properties": {
+              "value": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "value"
+            ]
+          },
+          "selected_providers": {
+            "const": [
+              "aws",
+              "azure",
+              "gcp"
+            ]
+          }
+        },
+        "required": [
+          "experiment_id",
+          "context",
+          "scenario",
+          "config_sha256",
+          "resolved_sha256",
+          "schedule_entry_id"
+        ]
+      }
+    },
+    {
+      "if": {
         "not": {
           "anyOf": [
             {
@@ -405,6 +541,30 @@
     },
     {
       "if": {
+        "not": {
+          "anyOf": [
+            {
+              "properties": {
+                "workflow_profile": {
+                  "const": "diagnostic_day_26h_v1"
+                }
+              },
+              "required": [
+                "workflow_profile"
+              ]
+            },
+            {
+              "properties": {
+                "workflow_profile": {
+                  "const": "diagnostic_day_27h_v1"
+                }
+              },
+              "required": [
+                "workflow_profile"
+              ]
+            }
+          ]
+        },
         "properties": {
           "mode": {
             "const": "diagnostic_day"
@@ -492,7 +652,9 @@
         3900,
         4200,
         5100,
-        87600
+        87600,
+        93600,
+        97200
       ],
       "title": "Lifetime Cap Seconds",
       "type": "integer"
@@ -583,7 +745,9 @@
           "enum": [
             "all_cloud_acceptance_v1",
             "all_cloud_calibration_v1",
-            "all_cloud_failure_acceptance_v1"
+            "all_cloud_failure_acceptance_v1",
+            "diagnostic_day_26h_v1",
+            "diagnostic_day_27h_v1"
           ],
           "type": "string"
         },

@@ -99,6 +99,8 @@ class AzureRuntimeOptions(StrictModel):
     # transient and never replaces the original cap binding above.
     workflow_stage_deadline_monotonic: Optional[float] = Field(default=None, exclude=True)
     bounded_recovery_deadline_utc: Optional[datetime] = Field(default=None, exclude=True)
+    week_cleanup_deadline_monotonic: Optional[float] = Field(default=None, exclude=True)
+    week_cleanup_deadline_utc: Optional[datetime] = Field(default=None, exclude=True)
     admission_evidence: dict[str, Any]
     retry_end_at: datetime
     poll_seconds: int = Field(ge=1, le=300)
@@ -106,9 +108,11 @@ class AzureRuntimeOptions(StrictModel):
     expiry_cost_input: dict[str, Any]
     plan_review_timeout_seconds: int = Field(default=0, ge=0, le=600)
     plan_review_admission_path: Optional[Path] = Field(default=None, exclude_if=lambda value: value is None)
+    acceptance_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
+    week_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
     timing_profile: Optional[Literal["azure_exp901_sweden_acceptance_v1"]] = Field(
         default=None, exclude_if=lambda value: value is None)
-    workflow_profile: Optional[Literal["all_cloud_acceptance_v1", "all_cloud_calibration_v1", "all_cloud_failure_acceptance_v1"]] = Field(
+    workflow_profile: Optional[Literal["all_cloud_acceptance_v1", "all_cloud_calibration_v1", "all_cloud_failure_acceptance_v1", "diagnostic_day_26h_v1", "diagnostic_day_27h_v1"]] = Field(
         default=None, exclude_if=lambda value: value is None)
     cleanup_timing_path: Optional[Path] = Field(default=None, exclude_if=lambda value: value is None)
     cleanup_timing_active: bool = Field(default=False, exclude_if=lambda value: value is False)
@@ -318,9 +322,34 @@ def _validate_request(d: ProviderDeploymentInput, o: AzureRuntimeOptions, now: d
     if d.reservation.value.timing_profile != profile:
         raise ValueError("Azure reservation timing profile differs from deployment")
     workflow_profile=d.admission.workflow_profile
-    mode_cap=int(AdmissionRequirements.expected_for(d.mode,d.scenario,profile,workflow_profile)["lifetime_cap_seconds"])
-    if d.admission.lifetime_cap_seconds != mode_cap:
-        raise ValueError("admitted lifetime cap does not match the selected mode")
+    if o.week_plan_authority is not None:
+        week_ref = o.week_plan_authority
+        authority_path = Path(week_ref.get("path", ""))
+        try:
+            authority_bytes = authority_path.read_bytes()
+            authority_doc = json.loads(authority_bytes)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("approved WEEK authority is unavailable during Azure cap validation") from exc
+        authority_entry_id = week_ref.get("entry_id")
+        week_entry = next((row for row in authority_doc.get("campaign_entries", [])
+            if isinstance(row, dict) and row.get("entry_id") == authority_entry_id), None)
+        week_cap = week_ref.get("workflow_lifetime_cap_seconds")
+        if (authority_path.is_symlink()
+                or hashlib.sha256(authority_bytes).hexdigest() != week_ref.get("sha256")
+                or authority_doc.get("authority_type") != "paired-week-full-campaign-v2"
+                or authority_doc.get("approval_status") != "approved"
+                or authority_doc.get("workflow_lifetime_cap_seconds") != week_cap
+                or week_entry is None or week_entry.get("workflow_lifetime_cap_seconds") != week_cap
+                or "azure" not in week_entry.get("providers", [])
+                or week_entry.get("run_ids", {}).get("azure") != d.run_id
+                or type(week_cap) is not int or not 1200 <= week_cap <= 21600
+                or d.admission.lifetime_cap_seconds != week_cap):
+            raise ValueError("admitted WEEK cap does not match its exact approved original entry")
+        mode_cap = week_cap
+    else:
+        mode_cap=int(AdmissionRequirements.expected_for(d.mode,d.scenario,profile,workflow_profile)["lifetime_cap_seconds"])
+        if d.admission.lifetime_cap_seconds != mode_cap:
+            raise ValueError("admitted lifetime cap does not match the selected mode")
     if profile:
         from .admission import AZURE_EXP901_ALLOWANCE, AZURE_EXP901_PROVIDER_LEAD_SECONDS
         expected_allowance = {**AZURE_EXP901_ALLOWANCE,
@@ -923,6 +952,136 @@ def _workspace(o: AzureRuntimeOptions, d: ProviderDeploymentInput) -> tuple[Path
     return root, journal
 
 
+def _week_cleanup_window(deployment: ProviderDeploymentInput, options: AzureRuntimeOptions,
+                        journal: Path, state: dict[str, Any], *,
+                        invocation_start: float, invocation_utc: datetime,
+                        invocation_seconds: float, original_cap_deadline: float,
+                        clock: Callable[[], float]) -> tuple[float, datetime]:
+    """Persist and reuse the first normal-WEEK cleanup window in recovery.json."""
+    reservation = deployment.reservation.value
+    cap_expires_at = reservation.expires_at.value.astimezone(UTC)
+    identity = {"run_id": deployment.run_id, "deployment_id": deployment.deployment_id,
+        "reservation_id": reservation.reservation_id.value,
+        "config_sha256": deployment.config_sha256,
+        "cap_started_at": reservation.cap_started_at.value.isoformat(),
+        "cap_expires_at": cap_expires_at.isoformat(),
+        "original_deadline_monotonic": float(original_cap_deadline),
+        "cleanup_timeout_seconds": float(invocation_seconds),
+        "clock_identity": _clock_identity()}
+    if (state.get("run_id") != identity["run_id"]
+            or state.get("deployment_id") != identity["deployment_id"]
+            or state.get("reservation_id") != identity["reservation_id"]
+            or state.get("config_sha256") != identity["config_sha256"]
+            or state.get("cap_started_at") != identity["cap_started_at"]
+            or state.get("original_deadline_monotonic") != identity["original_deadline_monotonic"]):
+        raise ValueError("WEEK cleanup journal differs from its original deployment or cap")
+    window = state.get("week_cleanup_window")
+    if window is None:
+        prior_cleanup_failed = any(isinstance(item, dict) and item.get("category") == "azure_cleanup"
+            for item in state.get("failures", []))
+        prior_destroy_started = any(isinstance(item, dict)
+            and item.get("request", {}).get("action_type") in {
+                "pair_recovery_init", "pair_destroy", "expiry_recovery_init", "expiry_destroy"}
+            for item in state.get("actions", []))
+        if prior_cleanup_failed or prior_destroy_started:
+            # A pre-fix recovery journal has no durable first-window anchor.
+            # Never grant it a new extended cleanup window.
+            return float(invocation_start), invocation_utc.astimezone(UTC)
+        remaining = min(float(invocation_seconds),
+            float(original_cap_deadline) - float(invocation_start),
+            (cap_expires_at - invocation_utc.astimezone(UTC)).total_seconds())
+        deadline_monotonic = float(invocation_start) + max(0.0, remaining)
+        deadline_utc = min(invocation_utc.astimezone(UTC)
+            + timedelta(seconds=max(0.0, remaining)), cap_expires_at)
+        window = {"schema_version": 1, **identity,
+            "started_monotonic": float(invocation_start),
+            "started_utc": invocation_utc.astimezone(UTC).isoformat(),
+            "deadline_monotonic": deadline_monotonic,
+            "deadline_utc": deadline_utc.isoformat(),
+            "last_monotonic": float(invocation_start),
+            "last_utc": invocation_utc.astimezone(UTC).isoformat()}
+    else:
+        if not isinstance(window, dict) or window.get("schema_version") != 1:
+            raise ValueError("saved WEEK cleanup window is malformed")
+        expected = {key: value for key, value in identity.items() if key != "clock_identity"}
+        expected["schema_version"] = 1
+        if any(window.get(key) != value for key, value in expected.items()):
+            raise ValueError("saved WEEK cleanup window belongs to another attempt or original cap")
+        if window.get("sha256") != _profile_timing_digest(window):
+            raise ValueError("saved WEEK cleanup window checksum is invalid")
+        try:
+            started = float(window["started_monotonic"])
+            deadline_monotonic = float(window["deadline_monotonic"])
+            last_monotonic = float(window["last_monotonic"])
+            started_utc = datetime.fromisoformat(window["started_utc"])
+            deadline_utc = datetime.fromisoformat(window["deadline_utc"])
+            last_utc = datetime.fromisoformat(window["last_utc"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("saved WEEK cleanup window has invalid clock anchors") from exc
+        if (not all(isfinite(value) for value in (started, deadline_monotonic, last_monotonic))
+                or any(value.tzinfo is None or value.utcoffset() is None
+                    for value in (started_utc, deadline_utc, last_utc))):
+            raise ValueError("saved WEEK cleanup window has invalid clock anchors")
+        now_monotonic = float(clock())
+        now_utc = invocation_utc.astimezone(UTC)
+        if (window.get("clock_movement_detected") is True
+                or window.get("clock_identity") != identity["clock_identity"]
+                or now_monotonic < last_monotonic or now_utc < last_utc
+                or now_monotonic < started or now_utc < started_utc.astimezone(UTC)):
+            window["clock_movement_detected"] = True
+            window["deadline_monotonic"] = min(deadline_monotonic, now_monotonic)
+            window["deadline_utc"] = min(deadline_utc.astimezone(UTC), now_utc).isoformat()
+            window["sha256"] = _profile_timing_digest(window)
+            state["week_cleanup_window"] = window
+            _atomic_private(journal, state)
+            return float(window["deadline_monotonic"]), datetime.fromisoformat(window["deadline_utc"]).astimezone(UTC)
+        expected_deadline = started + max(0.0, min(float(invocation_seconds),
+            float(original_cap_deadline) - started,
+            (cap_expires_at - started_utc.astimezone(UTC)).total_seconds()))
+        expected_deadline_utc = min(started_utc.astimezone(UTC)
+            + timedelta(seconds=max(0.0, expected_deadline - started)), cap_expires_at)
+        if (abs(deadline_monotonic - expected_deadline) > 1e-6
+                or deadline_utc.astimezone(UTC) != expected_deadline_utc):
+            raise ValueError("saved WEEK cleanup window no longer matches its original bounded allowance")
+        window["last_monotonic"] = now_monotonic
+        window["last_utc"] = now_utc.isoformat()
+    window["sha256"] = _profile_timing_digest(window)
+    state["week_cleanup_window"] = window
+    _atomic_private(journal, state)
+    now_monotonic = float(clock())
+    now_utc = invocation_utc.astimezone(UTC)
+    utc_mapped_deadline = now_monotonic + max(0.0,
+        (datetime.fromisoformat(window["deadline_utc"]) - now_utc).total_seconds())
+    return min(float(window["deadline_monotonic"]), utc_mapped_deadline,
+        float(original_cap_deadline)), datetime.fromisoformat(window["deadline_utc"]).astimezone(UTC)
+
+
+def _finish_week_cleanup_window(journal: Path, *, clock: Callable[[], float],
+                                utc_now: Callable[[], datetime]) -> None:
+    """Persist the latest failed-cleanup clock sample without moving its cutoff."""
+    if not journal.is_file() or journal.is_symlink():
+        return
+    state = json.loads(journal.read_text(encoding="utf-8"))
+    window = state.get("week_cleanup_window")
+    if not isinstance(window, dict) or window.get("sha256") != _profile_timing_digest(window):
+        raise ValueError("WEEK cleanup window was lost or corrupted during cleanup")
+    now_monotonic = float(clock())
+    now_utc = utc_now().astimezone(UTC)
+    last_monotonic = float(window["last_monotonic"])
+    last_utc = datetime.fromisoformat(window["last_utc"])
+    if now_monotonic < last_monotonic or now_utc < last_utc:
+        window["clock_movement_detected"] = True
+        window["deadline_monotonic"] = min(float(window["deadline_monotonic"]), now_monotonic)
+        window["deadline_utc"] = min(datetime.fromisoformat(window["deadline_utc"]).astimezone(UTC),
+            now_utc).isoformat()
+    else:
+        window["last_monotonic"] = now_monotonic
+        window["last_utc"] = now_utc.isoformat()
+    window["sha256"] = _profile_timing_digest(window)
+    state["week_cleanup_window"] = window
+    _atomic_private(journal, state)
+
+
 def build_pair_inputs(deployment: ProviderDeploymentInput, options: AzureRuntimeOptions) -> dict[str, Any]:
     """Pure, strict scenario mapping for the Azure pair root."""
     reservation = deployment.reservation.value
@@ -1162,6 +1321,12 @@ def _command(runner: CommandRunner, options: AzureRuntimeOptions, root: Path, ar
         utc_remaining = (options.bounded_recovery_deadline_utc
             - _utc_from_clock(clock)().astimezone(UTC)).total_seconds()
         remaining = min(remaining, utc_remaining)
+    if options.week_cleanup_deadline_monotonic is not None:
+        remaining = min(remaining, options.week_cleanup_deadline_monotonic - clock())
+    if options.week_cleanup_deadline_utc is not None:
+        utc_remaining = (options.week_cleanup_deadline_utc
+            - _utc_from_clock(clock)().astimezone(UTC)).total_seconds()
+        remaining = min(remaining, utc_remaining)
     if options.cleanup_timing_active and options.cleanup_timing_phase == "routine":
         try:
             timing = json.loads(options.cleanup_timing_path.read_text(encoding="utf-8"))
@@ -1204,8 +1369,12 @@ def _command(runner: CommandRunner, options: AzureRuntimeOptions, root: Path, ar
     bounded_terraform_destroy = ("terraform" in argv[:1] and "destroy" in argv
         and action.endswith("_destroy") and options.cleanup_timing_active
         and options.cleanup_timing_phase in {"routine", "emergency"})
+    bounded_week_terraform_destroy = ("terraform" in argv[:1] and "destroy" in argv
+        and action.endswith("_destroy") and options.week_plan_authority is not None
+        and options.week_cleanup_deadline_monotonic is not None
+        and options.week_cleanup_deadline_utc is not None)
     req = CommandRequest(action_id=action_id or f"azure-{uuid.uuid4()}", action_type=action, argv=argv,
-        cwd=str(Path(__file__).resolve().parents[2]), timeout_seconds=(remaining if reviewed_apply or bounded_terraform_destroy else min(
+        cwd=str(Path(__file__).resolve().parents[2]), timeout_seconds=(remaining if reviewed_apply or bounded_terraform_destroy or bounded_week_terraform_destroy else min(
             options.command_timeout_seconds, 180.0 if options.timing_profile else options.command_timeout_seconds, remaining)),
         environment=environment, environment_classification="contains_secret_references", redactions=[options.authentication_reference, options.ssh_public_key, str(options.attempt_root)])
     def execute(req: CommandRequest) -> CommandResult:
@@ -1240,7 +1409,8 @@ def _command(runner: CommandRunner, options: AzureRuntimeOptions, root: Path, ar
         result = reviewed_apply(req, execute, review_seconds=options.plan_review_timeout_seconds,
             command_timeout_seconds=int(options.command_timeout_seconds),
             apply_timeout_seconds=apply_timeout_seconds, before_apply=before_apply,
-            review_admission_path=options.plan_review_admission_path)
+            review_admission_path=options.plan_review_admission_path,
+            machine_authority=(options.week_plan_authority or options.acceptance_plan_authority))
     else:
         result = execute(req)
     method_values=[argv[i+1] for i,value in enumerate(argv[:-1]) if value=="--method"]
@@ -1291,13 +1461,16 @@ def _command(runner: CommandRunner, options: AzureRuntimeOptions, root: Path, ar
                 and _is_exact_missing_attempt_resource_group(result,account_parts["group"]))))
     exact_resource_absence = (expected_missing_resource_id is not None
             and expected_missing_resource_url is not None
-            and action in {"azure_auxiliary_watcher_absence", "azure_auxiliary_group_only_leaf_absence"}
+            and action in {"azure_auxiliary_watcher_absence", "azure_auxiliary_group_only_leaf_absence",
+                "azure_owned_expiry_role_definition_absence"}
         and argv[:2] == ["az", "rest"] and method_values == ["GET"]
         and url_values == [expected_missing_resource_url] and output_values == ["json"]
         and subscription_values == [options.subscription_id]
         and not any(flag in argv for flag in ("--body", "--headers", "--query", "--resource"))
         and (_is_exact_watcher_resource_404(result, expected_missing_resource_id)
             if action in {"azure_auxiliary_watcher_absence", "azure_auxiliary_group_only_leaf_absence"}
+            else _is_exact_owned_role_definition_absence(result, expected_missing_resource_id)
+            if action == "azure_owned_expiry_role_definition_absence"
             else _is_exact_resource_404(result, expected_missing_resource_id)))
     watcher_child_collections = {
         "azure_auxiliary_group_only_flowLogs_inventory": "flowLogs",
@@ -1352,6 +1525,210 @@ def _role_assignments_at_scope(runner: CommandRunner, options: AzureRuntimeOptio
         if item["scope"].rstrip("/").lower() != scope.rstrip("/").lower():
             raise RuntimeError("role assignment inventory contains an inherited or foreign scope")
     return result, assignments
+
+
+def _remaining_cleanup_budget_seconds(options: AzureRuntimeOptions, clock: Callable[[], float]) -> float:
+    """Read the existing cleanup caps before waiting between two absence observations."""
+    deadline = min(options.cap_deadline_monotonic,
+        options.workflow_stage_deadline_monotonic
+        if options.workflow_stage_deadline_monotonic is not None else options.cap_deadline_monotonic)
+    remaining = deadline - clock()
+    if options.bounded_recovery_deadline_utc is not None:
+        remaining = min(remaining, (options.bounded_recovery_deadline_utc
+            - _utc_from_clock(clock)().astimezone(UTC)).total_seconds())
+    timer_key = timer_utc_key = None
+    if options.cleanup_timing_active and options.cleanup_timing_phase == "routine":
+        timer_key, timer_utc_key = "routine_deadline_monotonic", "routine_deadline_utc"
+    elif options.cleanup_timing_active and options.cleanup_timing_phase == "absence":
+        timer_key, timer_utc_key = "fresh_absence_deadline_monotonic", "fresh_absence_deadline_utc"
+    if timer_key is not None:
+        try:
+            timing = json.loads(options.cleanup_timing_path.read_text(encoding="utf-8"))
+            monotonic_deadline = timing.get(timer_key)
+            utc_deadline = timing.get(timer_utc_key)
+            if not isinstance(monotonic_deadline, (int, float)) or not isinstance(utc_deadline, str):
+                return 0.0
+            remaining = min(remaining, float(monotonic_deadline) - clock(),
+                (datetime.fromisoformat(utc_deadline)
+                    - _utc_from_clock(clock)().astimezone(UTC)).total_seconds())
+        except (OSError, ValueError, TypeError):
+            return 0.0
+    return remaining
+
+
+def _delete_owned_expiry_roles_before_terraform(runner: CommandRunner, options: AzureRuntimeOptions,
+        root: Path, deployment: ProviderDeploymentInput, state: dict[str, Any], clock: Callable[[], float],
+        actions: list[dict[str, Any]]) -> None:
+    """Remove only the exact expiry role binding/definition after pair resources are gone.
+
+    Terraform state is intentionally retained. The following Terraform destroy refreshes these
+    exact 404s out of state instead of asking AzureRM to poll a role-definition deletion.
+    """
+    expiry = state.get("expiry", {})
+    assignment_id = expiry.get("role_assignment_id")
+    definition_id = expiry.get("role_definition_id")
+    principal_id = expiry.get("principal_id")
+    group = f"/subscriptions/{options.subscription_id}/resourceGroups/{_slug(deployment)}"
+    expected_assignment = group + "/providers/Microsoft.Authorization/roleAssignments/"
+    expected_definition = (f"/subscriptions/{options.subscription_id}"
+        "/providers/Microsoft.Authorization/roleDefinitions/")
+    if not all(isinstance(value, str) and value.strip() for value in
+            (assignment_id, definition_id, principal_id)):
+        raise RuntimeError("exact expiry role identities are incomplete; refusing direct cleanup")
+    if (not assignment_id.lower().startswith(expected_assignment.lower())
+            or not _is_uuid_segment(assignment_id[len(expected_assignment):])
+            or not definition_id.lower().startswith(expected_definition.lower())
+            or not _is_uuid_segment(definition_id[len(expected_definition):])
+            or not _is_uuid_segment(principal_id)):
+        raise RuntimeError("exact expiry role identities are outside the owned subscription/group")
+    role_guid = definition_id[len(expected_definition):]
+    scoped_definition_id = group + "/providers/Microsoft.Authorization/roleDefinitions/" + role_guid
+    scoped_role_url = f"https://management.azure.com{scoped_definition_id}?api-version=2022-04-01"
+
+    _, assignments = _role_assignments_at_scope(runner, options, root, group,
+        "expiry_pre_destroy_role_assignment_inventory", clock)
+    if len(assignments) > 1:
+        raise RuntimeError("expiry role assignment inventory contains an unexpected direct assignment")
+    if assignments:
+        assignment = assignments[0]
+        if (assignment["id"].lower() != assignment_id.lower()
+                or assignment["principalId"].lower() != principal_id.lower()
+                or assignment["scope"].rstrip("/").lower() != group.lower()
+                or assignment["roleDefinitionId"].lower() != definition_id.lower()):
+            raise RuntimeError("expiry role assignment inventory differs from the exact registered identity")
+
+    role_name = _slug(deployment) + "-deallocate-only"
+    role_inventory = _command(runner, options, root,
+        ["az", "role", "definition", "list", "--name", role_name, "--output", "json"],
+        "expiry_pre_destroy_role_definition_inventory", clock)
+    if role_inventory.stderr.strip() or not role_inventory.stdout.strip():
+        raise RuntimeError("expiry role definition inventory is blank or incomplete")
+    try:
+        definitions = json.loads(role_inventory.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("expiry role definition inventory is malformed") from exc
+    if not isinstance(definitions, list) or len(definitions) > 1:
+        raise RuntimeError("expiry role definition inventory is ambiguous")
+    role_url = f"https://management.azure.com{definition_id}?api-version=2022-04-01"
+    if definitions:
+        role = definitions[0]
+        nested_properties = isinstance(role.get("properties"), dict) if isinstance(role, dict) else False
+        role_properties = role.get("properties") if nested_properties else role
+        permissions = role_properties.get("permissions") if isinstance(role_properties, dict) else None
+        listed_role_type = (role.get("roleType") if isinstance(role, dict) else None)
+        if listed_role_type is None and isinstance(role_properties, dict):
+            listed_role_type = role_properties.get("roleType")
+        nested_type = role_properties.get("type") if nested_properties and isinstance(role_properties, dict) else None
+        resource_type = role.get("type") if isinstance(role, dict) else None
+        if (not isinstance(role, dict) or not isinstance(role_properties, dict)
+                or not isinstance(role.get("id"), str) or role.get("id", "").lower() != definition_id.lower()
+                or role_properties.get("roleName") != role_name
+                or listed_role_type not in (None, "CustomRole")
+                or (nested_properties and nested_type != "CustomRole")
+                or resource_type not in (None, "Microsoft.Authorization/roleDefinitions")
+                or [str(item).rstrip("/").lower() for item in role_properties.get("assignableScopes", [])]
+                    != [group.lower()]
+                or not isinstance(permissions, list) or len(permissions) != 1
+                or sorted(permissions[0].get("actions", [])) != sorted(ROLE_ACTIONS)
+                or permissions[0].get("notActions", []) or permissions[0].get("dataActions", [])
+                or permissions[0].get("notDataActions", [])):
+            raise RuntimeError("expiry role definition inventory differs from the exact deallocate-only role")
+        readback = _command(runner, options, root, _azure_rest("GET", scoped_role_url),
+            "expiry_pre_delete_role_definition_readback", clock)
+        try:
+            actual = json.loads(readback.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("exact expiry role definition readback is malformed") from exc
+        actual_properties = actual.get("properties") if isinstance(actual, dict) else None
+        actual_permissions = actual_properties.get("permissions") if isinstance(actual_properties, dict) else None
+        actual_scopes = actual_properties.get("assignableScopes") if isinstance(actual_properties, dict) else None
+        if (not isinstance(actual, dict) or not isinstance(actual_properties, dict)
+                or not isinstance(actual.get("id"), str) or actual.get("id", "").lower() != definition_id.lower()
+                or actual_properties.get("roleName") != role_name
+                or actual_properties.get("type") != "CustomRole"
+                or not isinstance(actual_scopes, list)
+                or [str(item).rstrip("/").lower() for item in actual_scopes] != [group.lower()]
+                or not isinstance(actual_permissions, list) or len(actual_permissions) != 1
+                or sorted(actual_permissions[0].get("actions", [])) != sorted(ROLE_ACTIONS)
+                or actual_permissions[0].get("notActions", []) or actual_permissions[0].get("dataActions", [])
+                or actual_permissions[0].get("notDataActions", [])):
+            raise RuntimeError("exact expiry role definition readback differs from its registered permissions")
+        actions.append(_safe_cleanup_action(options, readback))
+    else:
+        # A prior exact cleanup may already have removed the role; the exact GET is still
+        # required because a name-filtered list alone is not a resource-identity proof.
+        absence = _command(runner, options, root, _azure_rest("GET", scoped_role_url),
+            "azure_owned_expiry_role_definition_absence", clock,
+            expected_missing_resource_id=definition_id, expected_missing_resource_url=scoped_role_url)
+        actions.append(_safe_cleanup_action(options, absence))
+        if absence.outcome != "failed" or not _is_exact_owned_role_definition_absence(absence, definition_id):
+            raise RuntimeError("missing role definition inventory lacks exact typed absence proof")
+    if assignments:
+        deleted = _command(runner, options, root,
+            ["az", "role", "assignment", "delete", "--ids", assignment_id],
+            "expiry_owned_role_assignment_delete", clock)
+        actions.append(_safe_cleanup_action(options, deleted))
+        for observation in range(20):
+            _, remaining_assignments = _role_assignments_at_scope(runner, options, root, group,
+                "expiry_post_delete_role_assignment_inventory" if observation == 0 else
+                    f"expiry_post_delete_role_assignment_inventory_retry_{observation + 1}", clock)
+            if not remaining_assignments:
+                break
+            if (len(remaining_assignments) != 1
+                    or remaining_assignments[0]["id"].lower() != assignment_id.lower()
+                    or remaining_assignments[0]["principalId"].lower() != principal_id.lower()
+                    or remaining_assignments[0]["scope"].rstrip("/").lower() != group.lower()
+                    or remaining_assignments[0]["roleDefinitionId"].lower() != definition_id.lower()):
+                raise RuntimeError("post-delete assignment inventory contains a foreign or changed row")
+            if observation == 19:
+                raise RuntimeError("exact role assignment remained after bounded read-only convergence checks")
+            remaining_budget = _remaining_cleanup_budget_seconds(options, clock)
+            if remaining_budget <= 0:
+                raise TimeoutError("original reservation deadline elapsed during role assignment absence proof")
+            time.sleep(min(10.0, max(0.0, remaining_budget - 0.001)))
+    if definitions:
+        deleted = _command(runner, options, root, _azure_rest("DELETE", scoped_role_url),
+            "expiry_owned_role_definition_delete", clock)
+        actions.append(_safe_cleanup_action(options, deleted))
+        for observation in range(20):
+            all_absent = True
+            for read_url in (role_url, scoped_role_url):
+                readback = _command(runner, options, root, _azure_rest("GET", read_url),
+                    "azure_owned_expiry_role_definition_absence", clock,
+                    expected_missing_resource_id=definition_id, expected_missing_resource_url=read_url)
+                actions.append(_safe_cleanup_action(options, readback))
+                if readback.outcome == "failed":
+                    if not _is_exact_owned_role_definition_absence(readback, definition_id):
+                        raise RuntimeError("expiry role absence read returned an unbound or unknown 404")
+                    continue
+                try:
+                    actual = json.loads(readback.stdout)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError("role definition remained with malformed scoped readback") from exc
+                properties = actual.get("properties") if isinstance(actual, dict) else None
+                if not isinstance(properties, dict):
+                    raise RuntimeError("role definition remained with malformed scoped properties")
+                actual_permissions = properties.get("permissions")
+                actual_scopes = properties.get("assignableScopes")
+                if (not isinstance(actual, dict) or not isinstance(actual.get("id"), str)
+                        or actual.get("id", "").lower() != definition_id.lower()
+                        or properties.get("roleName") != role_name or properties.get("type") != "CustomRole"
+                        or not isinstance(actual_scopes, list)
+                        or [str(item).rstrip("/").lower() for item in actual_scopes] != [group.lower()]
+                        or not isinstance(actual_permissions, list) or len(actual_permissions) != 1
+                        or sorted(actual_permissions[0].get("actions", [])) != sorted(ROLE_ACTIONS)
+                        or actual_permissions[0].get("notActions", []) or actual_permissions[0].get("dataActions", [])
+                        or actual_permissions[0].get("notDataActions", [])):
+                    raise RuntimeError("post-delete role readback is not the exact owned custom role")
+                all_absent = False
+            if all_absent:
+                break
+            if observation == 19:
+                raise RuntimeError("exact custom role remained after bounded dual-scope absence checks")
+            remaining_budget = _remaining_cleanup_budget_seconds(options, clock)
+            if remaining_budget <= 0:
+                raise TimeoutError("original reservation deadline elapsed during role definition absence proof")
+            time.sleep(min(10.0, max(0.0, remaining_budget - 0.001)))
 
 
 def _prove_vm_absent(runner: CommandRunner, options: AzureRuntimeOptions, root: Path,
@@ -1709,19 +2086,42 @@ def _verify_profile_absence(deployment: ProviderDeploymentInput, options: AzureR
         or (principal and str(row.get("properties", {}).get("principalId", "")).lower() == str(principal).lower())]
     if owned_assignments:
         raise RuntimeError("independent Azure role-assignment inventory found attempt-owned assignments")
-    definitions, evidence = _read_arm_collection(runner, options, root,
-        f"/subscriptions/{options.subscription_id}/providers/Microsoft.Authorization/roleDefinitions?%24filter=type%20eq%20%27CustomRole%27&api-version=2022-04-01",
-        "profile_absence_role_definitions", clock, ("id",))
-    actions.extend(evidence)
-    for row in definitions:
-        properties=row.get("properties")
-        if not isinstance(properties,dict) or not isinstance(properties.get("roleName"),str) or not properties["roleName"].strip():
-            raise RuntimeError("independent Azure role-definition inventory lacks role ownership fields")
     definition_id = expiry.get("role_definition_id")
     definition_name = name + "-deallocate-only"
-    if any((definition_id and row["id"].lower() == str(definition_id).lower())
-            or str(row.get("properties", {}).get("roleName", "")) == definition_name for row in definitions):
-        raise RuntimeError("independent Azure role-definition inventory found the attempt custom role")
+    definition_endpoint=(f"/subscriptions/{options.subscription_id}/providers/Microsoft.Authorization/roleDefinitions"
+        "?%24filter=type%20eq%20%27CustomRole%27&api-version=2022-04-01")
+    inventory_action="profile_absence_role_definitions"
+    while True:
+        definitions, evidence = _read_arm_collection(runner, options, root,
+            definition_endpoint, inventory_action, clock, ("id",))
+        actions.extend(evidence)
+        for row in definitions:
+            properties=row.get("properties")
+            if not isinstance(properties,dict) or not isinstance(properties.get("roleName"),str) or not properties["roleName"].strip():
+                raise RuntimeError("independent Azure role-definition inventory lacks role ownership fields")
+        owned_rows=[row for row in definitions if (isinstance(definition_id,str)
+            and row["id"].lower()==definition_id.lower())
+            or row.get("properties",{}).get("roleName")==definition_name]
+        if not owned_rows:
+            break
+        if (len(owned_rows)!=1 or not isinstance(definition_id,str)
+                or owned_rows[0]["id"].lower()!=definition_id.lower()
+                or owned_rows[0]["properties"].get("roleName")!=definition_name):
+            raise RuntimeError("independent Azure role-definition inventory found the attempt custom role with a foreign or changed identity")
+        # ARM can briefly return the exact role just deleted by the bounded
+        # cleanup path. Retry complete, read-only inventories only while the
+        # original fresh-absence and invocation/cap bounds still have time.
+        # Never reissue a DELETE or rewrite either saved timing anchor.
+        if not (options.cleanup_timing_active and options.cleanup_timing_phase=="absence"):
+            raise RuntimeError("independent Azure role-definition inventory found the attempt custom role")
+        remaining=_remaining_cleanup_budget_seconds(options,clock)
+        if remaining<=0.1:
+            raise TimeoutError("independent Azure role-definition inventory found the attempt custom role at the original fresh-absence deadline")
+        time.sleep(min(1.0,remaining-0.1))
+        if _remaining_cleanup_budget_seconds(options,clock)<=0.1:
+            raise TimeoutError("independent Azure role-definition inventory found the attempt custom role when the original fresh-absence deadline elapsed")
+        retry_number=(int(inventory_action.rsplit("_",1)[-1]) if "_retry_" in inventory_action else 0)+1
+        inventory_action=f"profile_absence_role_definitions_retry_{retry_number}"
     account = expiry.get("automation_account_id")
     if account:
         expected_account=(f"/subscriptions/{options.subscription_id}/resourceGroups/{name}"
@@ -1938,7 +2338,7 @@ def _cleanup_shared_network_watcher(deployment: ProviderDeploymentInput, options
             expected_missing_resource_id=watcher_id,
             expected_missing_resource_url=leaf_url)
         actions.append(_safe_cleanup_action(options, absence))
-        if not _is_exact_resource_404(absence, watcher_id):
+        if not _is_exact_watcher_resource_404(absence, watcher_id):
             cohort.record_outcome(claim_id, action="leaf_delete", identity=watcher_id,
                 outcome="unknown", evidence_sha256=hashlib.sha256(canonical(_safe_cleanup_action(options, absence))).hexdigest(),
                 now_monotonic=clock(),
@@ -2060,12 +2460,43 @@ def _finish_shared_watcher_group(spec: dict[str, Any], options: AzureRuntimeOpti
         cohort.wait_complete(deadline_monotonic=peer_deadline,
             bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic, clock=clock)
         return
-    authorization_payload(spec, utc_now().astimezone(UTC))
-    grouped, ev = _read_arm_collection(runner, options, root,
-        f"{group_id}/resources?api-version=2021-04-01", "azure_auxiliary_group_final_inventory", clock, ("id", "type"))
-    actions.extend(ev)
-    if grouped:
-        raise RuntimeError("NetworkWatcherRG is not empty after exact watcher absence")
+    operation_started = float(clock())
+    operation_started_utc = utc_now().astimezone(UTC)
+    authorization = authorization_payload(spec, operation_started_utc)
+    card_end = datetime.fromisoformat(authorization["not_after_utc"].replace("Z", "+00:00")).astimezone(UTC)
+    card_deadline = operation_started + (card_end - operation_started_utc).total_seconds()
+    if bounded_recovery_deadline_monotonic is None:
+        # Ordinary cleanup is bounded by both original owners and the original
+        # cohort deadlines.
+        deadlines = [float(peer_deadline), float(cohort.earliest_deadline()), card_deadline]
+    else:
+        # Late recovery may proceed only under its already-persisted cap. The
+        # original owner/cohort deadlines remain historical evidence; treating
+        # them as active caps here would make every authorized late recovery
+        # fail immediately. _bind_azure_cleanup_cohort_deadline has already
+        # pinned the persisted minimum and clipped the stage deadline.
+        deadlines = [float(bounded_recovery_deadline_monotonic), card_deadline]
+    if options.workflow_stage_deadline_monotonic is not None:
+        deadlines.append(float(options.workflow_stage_deadline_monotonic))
+    group_inventory_deadline = min(deadlines)
+    watcher_id = spec["watcher_id"].lower()
+    while True:
+        if float(clock()) >= group_inventory_deadline:
+            raise TimeoutError("stale NetworkWatcherRG leaf inventory exceeded the original operation cap")
+        grouped, ev = _read_arm_collection(runner, options, root,
+            f"{group_id}/resources?api-version=2021-04-01", "azure_auxiliary_group_final_inventory", clock, ("id", "type"))
+        actions.extend(ev)
+        if not grouped:
+            break
+        exact_stale_leaf = (len(grouped) == 1
+            and str(grouped[0].get("id", "")).lower() == watcher_id
+            and str(grouped[0].get("type", "")).lower() == "microsoft.network/networkwatchers")
+        if not exact_stale_leaf:
+            raise RuntimeError("NetworkWatcherRG is not empty after exact watcher absence")
+        remaining = group_inventory_deadline - float(clock())
+        if remaining <= 0:
+            raise TimeoutError("stale NetworkWatcherRG leaf inventory exceeded the original operation cap")
+        time.sleep(min(0.25, remaining))
     global_resources, ev = _read_arm_collection(runner, options, root,
         f"/subscriptions/{options.subscription_id}/resources?api-version=2021-04-01",
         "azure_auxiliary_group_final_subscription_inventory", clock, ("id", "type"))
@@ -2098,16 +2529,74 @@ def _finish_shared_watcher_group(spec: dict[str, Any], options: AzureRuntimeOpti
         _azure_rest("DELETE", group_url),
         "azure_auxiliary_group_delete", clock)
     actions.append(_safe_cleanup_action(options, deleted))
-    absent = _command(runner, options, root,
-        ["az", "group", "exists", "--name", "NetworkWatcherRG", "--output", "json"],
-        "azure_auxiliary_group_absence", clock)
-    actions.append(_safe_cleanup_action(options, absent))
-    if absent.stderr.strip() or absent.stdout.strip().lower() != "false":
-        cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="unknown",
-            evidence_sha256=hashlib.sha256(canonical(_safe_cleanup_action(options, absent))).hexdigest(),
-            now_monotonic=clock(),
-            bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
-        raise RuntimeError("NetworkWatcherRG deletion is not confirmed absent")
+    absence_argv = ["az", "group", "exists", "--name", "NetworkWatcherRG", "--output", "json"]
+    absent = None
+    # Reserve one existing poll interval inside the original bound so a final
+    # unknown outcome can be durably recorded before the cleanup deadline.
+    readback_deadline = group_inventory_deadline - 0.25
+    readback_options = options.model_copy(update={
+        "workflow_stage_deadline_monotonic": min(
+            float(options.workflow_stage_deadline_monotonic)
+            if options.workflow_stage_deadline_monotonic is not None else group_inventory_deadline,
+            readback_deadline)})
+    while True:
+        if float(clock()) >= readback_deadline:
+            evidence = _safe_cleanup_action(options, absent) if absent is not None else _safe_cleanup_action(options, deleted)
+            cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="unknown",
+                evidence_sha256=hashlib.sha256(canonical(evidence)).hexdigest(),
+                now_monotonic=clock(),
+                bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
+            raise TimeoutError("NetworkWatcherRG absence readback exceeded the original operation cap")
+        absence_action_id = f"azure-{uuid.uuid4()}"
+        try:
+            absent = _command(runner, readback_options, root, absence_argv,
+                "azure_auxiliary_group_absence", clock, action_id=absence_action_id)
+        except (RuntimeError, TimeoutError):
+            # _command journals a dispatched failed result before raising. Bind
+            # the cohort's unknown outcome to that exact row when available.
+            evidence = None
+            try:
+                for row in reversed(_journal_actions(root / "recovery.json")):
+                    request = row.get("request") if isinstance(row, dict) else None
+                    if (isinstance(request, dict)
+                            and request.get("action_id") == absence_action_id
+                            and request.get("action_type") == "azure_auxiliary_group_absence"):
+                        evidence = row
+                        break
+            except (OSError, ValueError, TypeError):
+                evidence = None
+            if evidence is None:
+                evidence = _safe_cleanup_action(options, absent) if absent is not None else _safe_cleanup_action(options, deleted)
+            cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="unknown",
+                evidence_sha256=hashlib.sha256(canonical(evidence)).hexdigest(),
+                now_monotonic=clock(),
+                bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
+            raise RuntimeError("NetworkWatcherRG deletion absence readback failed") from None
+        safe_absence = _safe_cleanup_action(options, absent)
+        actions.append(safe_absence)
+        if absent.stderr.strip() or absent.outcome != "succeeded":
+            cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="unknown",
+                evidence_sha256=hashlib.sha256(canonical(safe_absence)).hexdigest(),
+                now_monotonic=clock(),
+                bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
+            raise RuntimeError("NetworkWatcherRG deletion absence readback failed")
+        observed_absence = absent.stdout.strip().lower()
+        if observed_absence == "false":
+            break
+        if observed_absence != "true":
+            cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="unknown",
+                evidence_sha256=hashlib.sha256(canonical(safe_absence)).hexdigest(),
+                now_monotonic=clock(),
+                bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
+            raise RuntimeError("NetworkWatcherRG deletion is not confirmed absent")
+        remaining = readback_deadline - float(clock())
+        if remaining <= 0:
+            cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="unknown",
+                evidence_sha256=hashlib.sha256(canonical(safe_absence)).hexdigest(),
+                now_monotonic=clock(),
+                bounded_recovery_deadline_monotonic=bounded_recovery_deadline_monotonic)
+            raise TimeoutError("NetworkWatcherRG absence readback exceeded the original operation cap")
+        time.sleep(min(0.25, remaining))
     cohort.record_outcome(claim_id, action="group_delete", identity=group_id, outcome="succeeded",
         evidence_sha256=hashlib.sha256(canonical(_safe_cleanup_action(options, absent))).hexdigest(),
         now_monotonic=clock(),
@@ -2213,6 +2702,42 @@ def _is_exact_resource_404(result: CommandResult, resource_id: str) -> bool:
         f"Resource not found for exact {resource_id}".casefold(),
         f"Resource {resource_id} not found.".casefold(),
     })
+
+
+def _is_exact_owned_role_definition_absence(result: CommandResult, resource_id: str) -> bool:
+    """Accept the exact Azure role-definition 404 emitted by the scoped GET."""
+    if _is_exact_resource_404(result, resource_id):
+        return True
+    match = re.fullmatch(
+        r"/subscriptions/[^/]+/providers/Microsoft\.Authorization/roleDefinitions/"
+        r"(?P<guid>[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+        resource_id, flags=re.IGNORECASE)
+    if (match is None or result.outcome != "failed" or result.exit_code != 1
+            or result.stdout.strip() or not result.stderr.strip()):
+        return False
+    text = result.stderr.strip()
+    wrapped = re.fullmatch(r"ERROR: Not Found\((\{.*\})\)", text, flags=re.DOTALL)
+    if wrapped is None:
+        return False
+
+    def unique_object(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate error field")
+            value[key] = item
+        return value
+
+    try:
+        payload = json.loads(wrapped.group(1), object_pairs_hook=unique_object)
+    except (json.JSONDecodeError, ValueError):
+        return False
+    guid = match.group("guid")
+    expected_message = f"The specified role definition with ID '{guid}' does not exist."
+    return (isinstance(payload, dict) and set(payload) == {"error"}
+        and isinstance(payload["error"], dict) and set(payload["error"]) == {"code", "message"}
+        and payload["error"].get("code") == "RoleDefinitionDoesNotExist"
+        and payload["error"].get("message") == expected_message)
 
 
 def _is_exact_watcher_resource_404(result: CommandResult, watcher_id: str) -> bool:
@@ -2437,6 +2962,15 @@ def _exact_saved_group_absence(command: CommandRequest, result: CommandResult,
         and not result.stderr.strip() and result.stdout.strip().lower() == "false")
 
 
+def _exact_saved_group_present(command: CommandRequest, result: CommandResult,
+        subscription_id: str) -> bool:
+    return (command.action_type == "azure_auxiliary_group_absence"
+        and command.argv == ["az", "group", "exists", "--subscription", subscription_id,
+            "--name", "NetworkWatcherRG", "--output", "json"]
+        and result.outcome == "succeeded" and result.exit_code == 0
+        and not result.stderr.strip() and result.stdout.strip().lower() == "true")
+
+
 def _saved_auxiliary_owner_journal(spec: dict[str, Any], owner: dict[str, Any]):
     from .orchestration import SavedLifecycleRecovery
     from .lifecycle_cleanup import load_cleanup_settings
@@ -2459,6 +2993,308 @@ def _saved_auxiliary_owner_journal(spec: dict[str, Any], owner: dict[str, Any]):
             or journal.is_symlink() or not journal.is_file()):
         raise ValueError("saved Azure auxiliary owner journal differs from its exact cohort member")
     return options, json.loads(journal.read_text(encoding="utf-8"))
+
+
+def _reconciliation_inventory(spec: dict[str, Any], owner: dict[str, Any], state: dict[str, Any],
+        options: AzureRuntimeOptions, action_name: str, endpoint: str,
+        required_fields: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Reconstruct one complete saved ARM collection without contacting Azure."""
+    actions = state.get("actions")
+    if not isinstance(actions, list):
+        raise ValueError("saved Azure owner journal has no action sequence")
+    selected = [(index, row) for index, row in enumerate(actions)
+        if isinstance(row, dict) and isinstance(row.get("request"), dict)
+        and (row["request"].get("action_type") == action_name
+            or re.fullmatch(re.escape(action_name) + r"_page_(?:[2-9]|[1-9][0-9]+)",
+                str(row["request"].get("action_type", ""))))]
+    if not selected:
+        raise ValueError("saved Azure owner journal lacks the original complete absence inventory")
+    values: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    expected_url = "https://management.azure.com" + endpoint
+    scope_prefix = expected_url.split("?", 1)[0]
+    for page_number, (_index, row) in enumerate(selected, start=1):
+        command, result = _saved_command_pair(row)
+        if (command.action_type != (action_name if page_number == 1 else f"{action_name}_page_{page_number}")
+                or command.argv != ["az", "rest", "--subscription", options.subscription_id,
+                    "--method", "GET", "--url", expected_url, "--output", "json"]
+                or result.outcome != "succeeded" or result.exit_code != 0 or result.stderr.strip()
+                or not result.stdout.strip() or "[TRUNCATED]" in result.stdout):
+            raise ValueError("saved Azure absence inventory command or result is incomplete")
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise ValueError("saved Azure absence inventory JSON is malformed") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("value"), list):
+            raise ValueError("saved Azure absence inventory lacks a complete value list")
+        for item in payload["value"]:
+            if (not isinstance(item, dict)
+                    or any(not isinstance(item.get(field), str) or not item[field].strip()
+                        for field in required_fields)):
+                raise ValueError("saved Azure absence inventory contains an incomplete identity")
+            identity = item[required_fields[0]].lower()
+            if not identity.startswith(f"/subscriptions/{options.subscription_id}/".lower()) or identity in seen_ids:
+                raise ValueError("saved Azure absence inventory contains a foreign or repeated identity")
+            seen_ids.add(identity)
+            values.append(item)
+        link = payload.get("nextLink")
+        if page_number < len(selected):
+            if (not isinstance(link, str) or not (link == scope_prefix or link.startswith(scope_prefix + "?"))):
+                raise ValueError("saved Azure absence inventory pagination does not bind its next page")
+            expected_url = link
+        elif link not in (None, ""):
+            raise ValueError("saved Azure absence inventory is missing one or more continuation pages")
+    return values
+
+
+def _unknown_group_reconciliation_evidence(spec: dict[str, Any], readback_path: Path,
+        readback_sha256: str, reconciled_at_utc: datetime) -> dict[str, Any]:
+    """Validate the already-saved one-shot delete and independent false readback."""
+    from .azure_auxiliary_cleanup import (AuxiliaryCleanupCohort, canonical, is_sha256,
+        owner_key, validate_spec)
+    validate_spec(spec)
+    if (not isinstance(reconciled_at_utc, datetime) or reconciled_at_utc.tzinfo is None
+            or reconciled_at_utc.utcoffset() is None or not is_sha256(readback_sha256)):
+        raise ValueError("Azure reconciliation requires an aware timestamp and exact readback hash")
+    reconciled_at_utc = reconciled_at_utc.astimezone(UTC)
+    readback_path = Path(readback_path)
+    if (not readback_path.is_absolute() or readback_path.is_symlink() or not readback_path.is_file()
+            or any(parent.is_symlink() for parent in readback_path.parents)
+            or readback_path.stat().st_mode & 0o077
+            or hashlib.sha256(readback_path.read_bytes()).hexdigest() != readback_sha256):
+        raise PermissionError("Azure reconciliation readback is missing, unsafe, or hash-mismatched")
+    readback = json.loads(readback_path.read_text(encoding="utf-8"))
+    if (not isinstance(readback, dict) or set(readback) != {"argv", "at", "exit_code", "kind",
+            "ledger_after", "ledger_before", "no_new_delete", "stderr", "stdout"}
+            or readback.get("kind") != "read-only-after-existing-group-delete"
+            or readback.get("argv") != ["az", "group", "exists", "--subscription", spec["subscription_id"],
+                "--name", "NetworkWatcherRG", "--output", "json"]
+            or readback.get("exit_code") != 0 or readback.get("stderr") != ""
+            or readback.get("stdout") != "false\n" or readback.get("no_new_delete") is not True
+            or not is_sha256(readback.get("ledger_before"))
+            or readback.get("ledger_before") != readback.get("ledger_after")):
+        raise ValueError("Azure reconciliation readback is not the exact saved read-only false result")
+    try:
+        observed_at = datetime.fromisoformat(readback["at"].replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError("Azure reconciliation readback timestamp is malformed") from exc
+    if observed_at.tzinfo is None or observed_at.utcoffset() is None:
+        raise ValueError("Azure reconciliation readback timestamp must be aware")
+    observed_at = observed_at.astimezone(UTC)
+    if reconciled_at_utc < observed_at:
+        raise ValueError("Azure reconciliation timestamp precedes its actual absence observation")
+
+    cohort = AuxiliaryCleanupCohort(spec)
+    if not cohort.path.is_file() or cohort.path.is_symlink():
+        raise ValueError("Azure shared cleanup cohort evidence is unavailable")
+    cohort_bytes = cohort.path.read_bytes()
+    cohort_sha = hashlib.sha256(cohort_bytes).hexdigest()
+    state = cohort.read_snapshot()
+    claim, outcomes = state.get("claim"), state.get("outcomes")
+    recovery_deadline = claim.get("bounded_recovery_deadline_monotonic") if isinstance(claim, dict) else None
+    if (not isinstance(claim, dict) or claim.get("state") != "unknown"
+            or not isinstance(claim.get("late_recovery"), bool)
+            or (claim.get("late_recovery") is True and (isinstance(recovery_deadline, bool)
+                or not isinstance(recovery_deadline, (int, float)) or not isfinite(float(recovery_deadline))))
+            or not isinstance(outcomes, list) or len(outcomes) != 2
+            or state.get("group_only_recovery_intent") is not None
+            or state.get("group_only_recovery_receipt") is not None):
+        raise ValueError("Azure reconciliation only accepts the exact original unknown-delete cohort")
+    if set(state.get("owners", {})) != {owner_key(owner) for owner in spec["owners"]}:
+        raise ValueError("Azure reconciliation lacks both original cohort owners")
+    owner_proofs: dict[str, Any] = {}
+    journals: list[tuple[dict[str, Any], AzureRuntimeOptions, dict[str, Any], Path]] = []
+    all_group_deletes = []
+    all_group_absence = []
+    leaf_matches = []
+    for owner in spec["owners"]:
+        key = owner_key(owner)
+        saved_owner = state["owners"][key]
+        if (not isinstance(saved_owner, dict) or saved_owner.get("state") != "parent_absent"
+                or not is_sha256(saved_owner.get("baseline_sha256"))
+                or not is_sha256(saved_owner.get("activity_sha256"))):
+            raise ValueError("Azure reconciliation lacks a hash-bound owner parent absence proof")
+        options, owner_state = _saved_auxiliary_owner_journal(spec, owner)
+        entry_root = Path(spec["state_root"]).parent / owner["entry_id"]
+        from .orchestration import SavedLifecycleRecovery
+        lifecycle_path = entry_root / "lifecycle-recovery.json"
+        lifecycle = SavedLifecycleRecovery.validate_unique(json.loads(lifecycle_path.read_text(encoding="utf-8")))
+        owner_record = next((row for row in lifecycle.providers if row.provider == "azure"
+            and row.deployment_id == owner["deployment_id"]), None)
+        if owner_record is None or not owner_record.cleanup_settings_reference or not owner_record.journal_reference:
+            raise ValueError("Azure reconciliation owner lifecycle binding is unavailable")
+        settings_path = Path(owner_record.cleanup_settings_reference)
+        from .lifecycle_cleanup import load_cleanup_settings
+        saved_settings = load_cleanup_settings(settings_path)
+        journal_path = options.attempt_root / "recovery.json"
+        if (Path(owner_record.journal_reference).resolve() != journal_path.resolve()
+                or lifecycle.reservation_id != saved_settings.reservation.reservation_id.value
+                or saved_settings.deployment.run_id != owner["run_id"]
+                or saved_settings.deployment.config_sha256 != owner["config_sha256"]):
+            raise ValueError("Azure reconciliation owner journal differs from its lifecycle binding")
+        settings_sha = hashlib.sha256(settings_path.read_bytes()).hexdigest()
+        journal_sha = hashlib.sha256(journal_path.read_bytes()).hexdigest()
+        lifecycle_identity = {"provider": owner_record.provider, "run_id": saved_settings.deployment.run_id,
+            "deployment_id": owner_record.deployment_id,
+            "reservation_id": lifecycle.reservation_id,
+            "cleanup_settings_reference": owner_record.cleanup_settings_reference,
+            "journal_reference": owner_record.journal_reference}
+        owner_proofs[key] = {"entry_id": owner["entry_id"], "state": "parent_absent",
+            "baseline_sha256": saved_owner["baseline_sha256"],
+            "activity_sha256": saved_owner["activity_sha256"],
+            "cleanup_settings_path": str(settings_path), "cleanup_settings_sha256": settings_sha,
+            "provider_journal_path": str(journal_path), "provider_journal_sha256": journal_sha,
+            "lifecycle_identity_sha256": hashlib.sha256(canonical(lifecycle_identity)).hexdigest()}
+        journals.append((owner, options, owner_state, journal_path))
+        actions = owner_state.get("actions", [])
+        if not isinstance(actions, list):
+            raise ValueError("Azure reconciliation owner action journal is malformed")
+        try:
+            _require_cleanup_cohort_parents_absent(spec,
+                _reconciliation_inventory(spec, owner, owner_state, options,
+                    "azure_auxiliary_inventory_groups",
+                    f"/subscriptions/{options.subscription_id}/resourcegroups?api-version=2021-04-01", ("id", "name")),
+                _reconciliation_inventory(spec, owner, owner_state, options,
+                    "azure_auxiliary_inventory_resources",
+                    f"/subscriptions/{options.subscription_id}/resources?api-version=2021-04-01", ("id", "type")))
+            child_rows = _reconciliation_inventory(spec, owner, owner_state, options,
+                "azure_auxiliary_group_inventory", f"{spec['resource_group_id'].lower()}/resources?api-version=2021-04-01",
+                ("id", "type"))
+        except (ValueError, RuntimeError) as exc:
+            raise ValueError("saved owner inventory does not prove its exact parent absence") from exc
+        if len(child_rows) != 1 or child_rows[0]["id"].lower() != spec["watcher_id"].lower():
+            raise ValueError("saved owner inventory does not bind the exact sole shared watcher")
+        for row in actions:
+            request = row.get("request", {}) if isinstance(row, dict) else {}
+            action_type = request.get("action_type") if isinstance(request, dict) else None
+            if action_type == "azure_auxiliary_group_delete":
+                all_group_deletes.append((owner, row, journal_path))
+            elif action_type == "azure_auxiliary_group_absence":
+                all_group_absence.append((owner, row, journal_path))
+        try:
+            leaf = _saved_watcher_leaf_receipt(owner_state, options, spec, persisted_result_binding=True)
+        except ValueError:
+            leaf = None
+        if leaf is not None:
+            leaf_matches.append((owner, leaf))
+
+    if len(all_group_deletes) != 1 or len(all_group_absence) != 1 or len(leaf_matches) != 1:
+        raise ValueError("Azure reconciliation requires exactly one original group DELETE/unknown absence and leaf receipt")
+    group_owner, delete_row, group_journal = all_group_deletes[0]
+    absence_owner, absence_row, absence_journal = all_group_absence[0]
+    leaf_owner, leaf = leaf_matches[0]
+    if (group_owner["entry_id"] != absence_owner["entry_id"]
+            or group_journal != absence_journal or group_owner["entry_id"] != leaf_owner["entry_id"]):
+        raise ValueError("Azure reconciliation action evidence crosses owner journals")
+    group_actions = journals[[row[0]["entry_id"] for row in journals].index(group_owner["entry_id"])][2]["actions"]
+    delete_index = group_actions.index(delete_row)
+    if delete_index + 1 >= len(group_actions) or group_actions[delete_index + 1] is not absence_row:
+        raise ValueError("Azure group DELETE and original unknown absence result are not adjacent")
+    delete_command, delete_result = _saved_command_pair(delete_row)
+    absence_command, absence_result = _saved_command_pair(absence_row)
+    group_url = spec["resource_group_id"] + "?api-version=2021-04-01"
+    if (not _exact_saved_group_delete(delete_command, delete_result, spec["subscription_id"], group_url)
+            or not _exact_saved_group_present(absence_command, absence_result, spec["subscription_id"])):
+        raise ValueError("saved group DELETE or original unknown absence result is not exact")
+    group_delete_sha = hashlib.sha256(canonical(delete_row["result"])).hexdigest()
+    unknown_absence_sha = hashlib.sha256(canonical(absence_row["result"])).hexdigest()
+    if (outcomes[0].get("action") != "leaf_delete" or outcomes[0].get("outcome") != "succeeded"
+            or outcomes[0].get("identity", "").lower() != spec["watcher_id"].lower()
+            or outcomes[0].get("typed_404_identity", "").lower() != spec["watcher_id"].lower()
+            or outcomes[0].get("evidence_sha256") != leaf["absence_evidence_sha256"]
+            or outcomes[1].get("action") != "group_delete" or outcomes[1].get("outcome") != "unknown"
+            or outcomes[1].get("identity", "").lower() != spec["resource_group_id"].lower()
+            or outcomes[1].get("evidence_sha256") != unknown_absence_sha):
+        raise ValueError("saved leaf/group action results do not match the immutable unknown cohort outcomes")
+    delete_started, delete_finished = delete_result.started_at.astimezone(UTC), delete_result.finished_at.astimezone(UTC)
+    absence_started, absence_finished = absence_result.started_at.astimezone(UTC), absence_result.finished_at.astimezone(UTC)
+    if not (delete_started <= delete_finished <= absence_started <= absence_finished <= observed_at):
+        raise ValueError("saved one-shot group deletion/readback chronology is invalid")
+    delete_finished_monotonic = delete_result.monotonic_finished
+    owner_deadlines = [row.get("deadline_monotonic") for row in state.get("owners", {}).values()]
+    if (isinstance(delete_finished_monotonic, bool) or not isinstance(delete_finished_monotonic, (int, float))
+            or not isfinite(float(delete_finished_monotonic)) or not owner_deadlines
+            or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                or not isfinite(float(value)) for value in owner_deadlines)):
+        raise ValueError("saved group deletion lacks its original monotonic owner deadline evidence")
+    original_owner_deadline = min(float(value) for value in owner_deadlines)
+    permitted_deadline = (float(recovery_deadline) if claim.get("late_recovery") is True
+        else original_owner_deadline)
+    if delete_finished_monotonic > permitted_deadline:
+        raise PermissionError("saved group deletion exceeded its original owner or bounded recovery deadline")
+    card = json.loads(Path(spec["authorization"]["card_path"]).read_text(encoding="utf-8"))
+    card_start = datetime.fromisoformat(card["not_before_utc"].replace("Z", "+00:00")).astimezone(UTC)
+    card_end = datetime.fromisoformat(card["not_after_utc"].replace("Z", "+00:00")).astimezone(UTC)
+    approved_at = datetime.fromisoformat(card["approved_at_utc"].replace("Z", "+00:00")).astimezone(UTC)
+    leaf_delete_start = datetime.fromisoformat(leaf["delete_started_at_utc"]).astimezone(UTC)
+    leaf_delete_finish = datetime.fromisoformat(leaf["delete_finished_at_utc"]).astimezone(UTC)
+    if not (approved_at <= leaf_delete_start <= leaf_delete_finish <= card_end
+            and card_start <= leaf_delete_start and approved_at <= delete_started <= delete_finished <= card_end
+            and card_start <= delete_started):
+        raise PermissionError("saved Azure cleanup actions are outside the original accepted card window")
+    if reconciled_at_utc < observed_at:
+        raise ValueError("reconciliation cannot precede the saved false group-absence observation")
+    return {"schema_version": 1, "kind": "azure-shared-group-unknown-absence-reconciliation",
+        "spec_sha256": cohort.digest, "claim_id": claim["claim_id"],
+        "cohort_path": str(cohort.path), "cohort_sha256": cohort_sha,
+        "leaf_outcome_sha256": outcomes[0]["evidence_sha256"],
+        "unknown_outcome_sha256": outcomes[1]["evidence_sha256"],
+        "group_delete_action_id": delete_command.action_id,
+        "group_delete_result_sha256": group_delete_sha,
+        "unknown_absence_action_id": absence_command.action_id,
+        "unknown_absence_result_sha256": unknown_absence_sha,
+        "owner_absence_proofs": owner_proofs,
+        "readback_path": str(readback_path), "readback_sha256": readback_sha256,
+        "observed_absent_at_utc": observed_at.isoformat(),
+        "reconciled_at_utc": reconciled_at_utc.isoformat()}
+
+
+def record_unknown_shared_group_absence_reconciliation(spec: dict[str, Any],
+        readback_path: Path, readback_sha256: str, *, reconciled_at_utc: datetime | None = None) -> Path:
+    """Record append-only reconciliation of one already-issued group DELETE; makes no provider call."""
+    from .azure_auxiliary_cleanup import AuxiliaryCleanupCohort, canonical
+    when = reconciled_at_utc or datetime.now(UTC)
+    payload = _unknown_group_reconciliation_evidence(spec, readback_path, readback_sha256, when)
+    payload["receipt_sha256"] = hashlib.sha256(canonical(payload)).hexdigest()
+    cohort = AuxiliaryCleanupCohort(spec)
+    return cohort.append_unknown_group_reconciliation(payload)
+
+
+def validate_unknown_shared_group_absence_reconciliation(spec: dict[str, Any],
+        receipt_path: Path) -> dict[str, Any]:
+    """Revalidate an immutable shared-group receipt before F11 ledger replay."""
+    from .azure_auxiliary_cleanup import canonical, is_sha256
+    receipt_path = Path(receipt_path)
+    if receipt_path.is_symlink() or not receipt_path.is_file() or receipt_path.stat().st_mode & 0o077:
+        raise PermissionError("Azure shared-group reconciliation receipt is missing or unsafe")
+    raw = receipt_path.read_bytes()
+    receipt = json.loads(raw)
+    if (not isinstance(receipt, dict)
+            or receipt.get("receipt_sha256") != hashlib.sha256(canonical(
+                {key: value for key, value in receipt.items() if key != "receipt_sha256"})).hexdigest()
+            or receipt_path.name != spec["cohort_id"] + ".azure-group-absence-reconciliation-"
+                + receipt.get("receipt_sha256", "")[:16] + ".json"):
+        raise ValueError("Azure shared-group reconciliation file digest or name is invalid")
+    from .azure_auxiliary_cleanup import AuxiliaryCleanupCohort
+    cohort = AuxiliaryCleanupCohort(spec)
+    if receipt_path.parent.resolve() != cohort.root:
+        raise ValueError("Azure shared-group reconciliation receipt is outside its exact cohort state root")
+    expected = _unknown_group_reconciliation_evidence(spec, Path(receipt["readback_path"]),
+        receipt["readback_sha256"], datetime.fromisoformat(receipt["reconciled_at_utc"].replace("Z", "+00:00")))
+    expected["receipt_sha256"] = hashlib.sha256(canonical(expected)).hexdigest()
+    if receipt != expected or raw != canonical(receipt) + b"\n":
+        raise ValueError("Azure shared-group reconciliation receipt does not match the exact saved source evidence")
+    return receipt
+
+
+def find_unknown_shared_group_absence_reconciliation(spec: dict[str, Any]) -> Path | None:
+    from .azure_auxiliary_cleanup import AuxiliaryCleanupCohort
+    cohort = AuxiliaryCleanupCohort(spec)
+    matches = sorted(cohort.root.glob(spec["cohort_id"]
+        + ".azure-group-absence-reconciliation-*.json"))
+    if len(matches) > 1:
+        raise ValueError("Azure cohort has duplicate unknown-group reconciliation receipts")
+    return matches[0] if matches else None
 
 
 def recover_shared_watcher_group_only(deployment: ProviderDeploymentInput,
@@ -2515,7 +3351,12 @@ def _recover_shared_watcher_group_only_impl(deployment: ProviderDeploymentInput,
             and outcomes[0].get("outcome") == "succeeded"
             and outcomes[0].get("identity", "").lower() == spec["watcher_id"].lower()
             and outcomes[0].get("typed_404_identity", "").lower() == spec["watcher_id"].lower())
-        if not (initial_leaf or continued_leaf):
+        unknown_leaf = (isinstance(claim, dict) and claim.get("state") == "unknown"
+            and isinstance(outcomes, list) and len(outcomes) == 1
+            and outcomes[0].get("action") == "leaf_delete"
+            and outcomes[0].get("outcome") == "unknown"
+            and outcomes[0].get("identity", "").lower() == spec["watcher_id"].lower())
+        if not (initial_leaf or continued_leaf or unknown_leaf):
             raise ValueError("Azure group-only recovery has an unknown auxiliary cohort claim")
     outcomes = saved_cohort.get("outcomes")
     initial_leaf = isinstance(claim, dict) and claim.get("state") == "claimed" and outcomes == []
@@ -2525,8 +3366,15 @@ def _recover_shared_watcher_group_only_impl(deployment: ProviderDeploymentInput,
         and outcomes[0].get("outcome") == "succeeded"
         and outcomes[0].get("identity", "").lower() == spec["watcher_id"].lower()
         and outcomes[0].get("typed_404_identity", "").lower() == spec["watcher_id"].lower())
-    if (not isinstance(claim, dict) or not (initial_leaf or continued_leaf)
-            or not isinstance(saved_cohort.get("bounded_recovery_deadline_monotonic"), (int, float))):
+    unknown_leaf = (isinstance(claim, dict) and claim.get("state") == "unknown"
+        and isinstance(outcomes, list) and len(outcomes) == 1
+        and outcomes[0].get("action") == "leaf_delete"
+        and outcomes[0].get("outcome") == "unknown"
+        and outcomes[0].get("identity", "").lower() == spec["watcher_id"].lower())
+    saved_recovery_deadline = saved_cohort.get("bounded_recovery_deadline_monotonic")
+    if (not isinstance(claim, dict) or not (initial_leaf or continued_leaf or unknown_leaf)
+            or (not unknown_leaf and (isinstance(saved_recovery_deadline, bool)
+                or not isinstance(saved_recovery_deadline, (int, float))))):
         raise ValueError("Azure group-only recovery requires the unchanged original leaf claim and cap")
     watcher_id, group_id = spec["watcher_id"].lower(), spec["resource_group_id"].lower()
     now = utc_now().astimezone(UTC)
@@ -2581,8 +3429,8 @@ def _recover_shared_watcher_group_only_impl(deployment: ProviderDeploymentInput,
         raise ValueError("Azure auxiliary cohort exceeded its one approved parent-group DELETE")
     if prior_group_receipt is None:
         leaf = _saved_watcher_leaf_receipt(state, options, spec,
-            persisted_result_binding=continued_leaf)
-        if continued_leaf and outcomes[0].get("evidence_sha256") != leaf["absence_evidence_sha256"]:
+            persisted_result_binding=continued_leaf or unknown_leaf)
+        if (continued_leaf or unknown_leaf) and outcomes[0].get("evidence_sha256") != leaf["absence_evidence_sha256"]:
             raise ValueError("saved Azure cohort leaf outcome differs from its exact ETag/404 action receipt")
         expected_owners = {owner_key(owner) for owner in spec["owners"]}
         owner_states = saved_cohort.get("owners")
@@ -2653,7 +3501,7 @@ def _recover_shared_watcher_group_only_impl(deployment: ProviderDeploymentInput,
             raise ValueError("saved Azure group-only action journal is unavailable")
         source_state = json.loads(source_journal.read_text(encoding="utf-8"))
         source_leaf = _saved_watcher_leaf_receipt(source_state, source_options, spec,
-            persisted_result_binding=continued_leaf)
+            persisted_result_binding=continued_leaf or unknown_leaf)
         leaf_time = datetime.fromisoformat(source_leaf["finished_at_utc"])
         card_start = datetime.fromisoformat(card["not_before_utc"].replace("Z", "+00:00")).astimezone(UTC)
         card_end = datetime.fromisoformat(card["not_after_utc"].replace("Z", "+00:00")).astimezone(UTC)
@@ -2856,6 +3704,7 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
         evidence.extend(page_evidence)
     watcher_create = []
     watcher_completions = []
+    watcher_peer_updates = []
     peer_writes = {}
     for row in events:
         details = row.get("properties", {})
@@ -2897,6 +3746,10 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
             and isinstance(substatus, str) and substatus.lower() == "created"
             and str(details.get("statusCode", "")).lower() == "created"
             and str(raw_substatus.get("localizedValue", "")).lower() == "created (http status code: 201)")
+        is_watcher_peer_update = (watcher_write and status.lower() == "succeeded"
+            and isinstance(substatus, str) and substatus.lower() == "ok"
+            and str(details.get("statusCode", "")).lower() == "ok"
+            and str(raw_substatus.get("localizedValue", "")).lower() == "ok (http status code: 200)")
         blank_substatus = (raw_substatus in (None, "") or isinstance(raw_substatus, dict)
             and raw_substatus.get("value") in (None, "")
             and raw_substatus.get("localizedValue") in (None, ""))
@@ -2904,7 +3757,7 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
             and caller == expected_create_caller and blank_substatus
             and details.get("statusCode") in (None, ""))
         is_owned_write = is_owned_write and status.lower() == "succeeded"
-        if watcher_write and not is_watcher_create and not blank_watcher_completion:
+        if watcher_write and not is_watcher_create and not is_watcher_peer_update and not blank_watcher_completion:
             raise RuntimeError("successful Network Watcher write is not an exact HTTP 201 creation")
         if (is_watcher_create and caller != expected_create_caller) or (is_owned_write and caller != expected_owned_caller):
             raise RuntimeError("Azure Activity Log caller differs from the exact authorized principal")
@@ -2926,6 +3779,17 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
             if observed.tzinfo is None or not start < observed.astimezone(UTC) <= end:
                 raise RuntimeError("Network Watcher completion is outside the cohort baseline and cleanup window")
             watcher_completions.append((corr, observed.astimezone(UTC), caller))
+        elif is_watcher_peer_update:
+            timestamp = row.get("eventTimestamp")
+            try:
+                observed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except (AttributeError, ValueError) as exc:
+                raise RuntimeError("Network Watcher peer update timestamp is malformed") from exc
+            if observed.tzinfo is None or not start < observed.astimezone(UTC) <= end:
+                raise RuntimeError("Network Watcher peer update is outside the cohort baseline and cleanup window")
+            if caller != expected_create_caller:
+                raise RuntimeError("Network Watcher peer update caller differs from the exact authorized principal")
+            watcher_peer_updates.append((corr, observed.astimezone(UTC), caller))
         if is_owned_write:
             timestamp = row.get("eventTimestamp")
             try:
@@ -2942,6 +3806,8 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
     if (len(watcher_completions) > 1 or any(corr != correlation or caller != create_caller
             or completed_at <= created_at for corr, completed_at, caller in watcher_completions)):
         raise RuntimeError("Network Watcher blank completion is ambiguous or unbound to its exact creation")
+    if len(watcher_peer_updates) > 1:
+        raise RuntimeError("Network Watcher peer update is ambiguous")
     matches = [(run_id, writes) for (run_id, corr), writes in peer_writes.items() if corr == correlation]
     if len(matches) != 1:
         raise RuntimeError("Network Watcher creation correlation does not uniquely match owned NIC and VM writes")
@@ -2949,6 +3815,17 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
     if not (set(x.lower() for x in owner["nic_ids"]) & matches[0][1]
             and set(x.lower() for x in owner["vm_ids"]) & matches[0][1]):
         raise RuntimeError("Network Watcher creation correlation lacks both an owned NIC and VM write")
+    if watcher_peer_updates:
+        peer_corr, peer_at, _ = watcher_peer_updates[0]
+        if peer_at <= created_at or peer_corr == correlation:
+            raise RuntimeError("Network Watcher peer update is not a later distinct owner operation")
+        peer_matches = [(run_id, writes) for (run_id, corr), writes in peer_writes.items() if corr == peer_corr]
+        if len(peer_matches) != 1 or peer_matches[0][0] == owner["run_id"]:
+            raise RuntimeError("Network Watcher peer update does not uniquely bind the other approved owner")
+        peer_owner = next(item for item in owners if item["run_id"] == peer_matches[0][0])
+        if not (set(x.lower() for x in peer_owner["nic_ids"]) & peer_matches[0][1]
+                and set(x.lower() for x in peer_owner["vm_ids"]) & peer_matches[0][1]):
+            raise RuntimeError("Network Watcher peer update correlation lacks both the other owner's NIC and VM")
     return {"events": events, "correlation_id": correlation}, evidence
 
 
@@ -2962,6 +3839,33 @@ def _azure_rest(method: str, url: str, body: Optional[dict[str, Any]] = None,
     if header_values:
         args += ["--headers", *[f"{key}={value}" for key, value in sorted(header_values.items())]]
     return args
+
+
+def _job_binding_readback(runner: CommandRunner, options: AzureRuntimeOptions, root: Path,
+        job_url: str, clock: Callable[[], float]) -> CommandResult:
+    """Retry one exact transient Azure CLI transport disconnect on the read-only binding GET."""
+    action = "job_binding_readback"
+    argv = _azure_rest("GET", job_url)
+    for attempt in range(2):
+        try:
+            return _command(runner, options, root, argv, action, clock)
+        except RuntimeError as exc:
+            message = str(exc)
+            transient_disconnect = (
+                "job_binding_readback failed with failed:" in message
+                and "ERROR: The command failed with an unexpected error." in message
+                and "('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))" in message)
+            if attempt != 0 or not transient_disconnect:
+                raise
+            deadline = min(options.cap_deadline_monotonic,
+                options.workflow_stage_deadline_monotonic
+                if options.workflow_stage_deadline_monotonic is not None
+                else options.cap_deadline_monotonic)
+            if clock() >= deadline:
+                raise TimeoutError("original reservation deadline elapsed before retrying job binding readback") from exc
+            # _command reconstructs the GET with the same absolute stage/cap
+            # bounds and a newly measured remaining timeout; do not retry PUT.
+    raise AssertionError("bounded job binding readback loop did not return")
 
 
 def _register_expiry_impl(deployment: ProviderDeploymentInput, request: ExpiryRequest, options: AzureRuntimeOptions,
@@ -3118,7 +4022,7 @@ def _register_expiry_impl(deployment: ProviderDeploymentInput, request: ExpiryRe
     state=json.loads(journal.read_text(encoding="utf-8")); state["expiry"]["children"]["job_schedule"]="creating"; _atomic_private(journal,state)
     _command(runner, options, root, _azure_rest("PUT", job_url, binding), "job_binding_create", clock)
     state=json.loads(journal.read_text(encoding="utf-8")); state["expiry"]["children"]["job_schedule"]="created"; _atomic_private(journal,state)
-    job_read = json.loads(_command(runner, options, root, _azure_rest("GET", job_url), "job_binding_readback", clock).stdout or "{}")
+    job_read = json.loads(_job_binding_readback(runner, options, root, job_url, clock).stdout or "{}")
     actual = job_read.get("properties", {}).get("parameters", {})
     job_props=job_read.get("properties",{})
     if (job_read.get("id", "").lower() != job_url.split("?", 1)[0].lower()
@@ -3170,8 +4074,22 @@ def _register_expiry_impl(deployment: ProviderDeploymentInput, request: ExpiryRe
         provider_metadata=StructuredEvidence(value=metadata))
 
 
+def _remaining_registered_expiry_budget_seconds(options: AzureRuntimeOptions, expiry: ExpiryEvidence,
+        provision_deadline_monotonic: float, clock: Callable[[], float],
+        utc_now: Callable[[], datetime]) -> float:
+    """Return remaining provision/cap/registered-stop time without moving any anchor."""
+    deadline = min(options.cap_deadline_monotonic,
+        options.workflow_stage_deadline_monotonic
+        if options.workflow_stage_deadline_monotonic is not None else options.cap_deadline_monotonic,
+        provision_deadline_monotonic)
+    return min(deadline - clock(),
+        (expiry.expires_at.value - utc_now().astimezone(UTC)).total_seconds())
+
+
 def _verify_registered_expiry(deployment: ProviderDeploymentInput, options: AzureRuntimeOptions, root: Path,
-                              runner: CommandRunner, clock: Callable[[], float], now: datetime) -> None:
+                              runner: CommandRunner, clock: Callable[[], float], now: datetime,
+                              utc_now: Callable[[], datetime],
+                              provision_deadline_monotonic: float) -> None:
     expiry = deployment.expiry.value
     if expiry is None or not expiry.provider_metadata.value:
         raise ValueError("registered expiry metadata is missing")
@@ -3228,7 +4146,34 @@ def _verify_registered_expiry(deployment: ProviderDeploymentInput, options: Azur
             or assignment.get("scope","").lower()!=m.get("resource_group_id","").lower()
             or assignment.get("roleDefinitionId","").lower()!=m.get("role_definition_id","").lower()):
         raise RuntimeError("registered expiry role assignment is absent or changed")
-    roles = json.loads(_command(runner, options, root, ["az", "role", "definition", "list", "--name", m["resource_group"]+"-deallocate-only", "--output", "json"], "expiry_role_definition_recheck", clock).stdout or "[]")
+    role_list_argv = ["az", "role", "definition", "list", "--name", m["resource_group"]+"-deallocate-only", "--output", "json"]
+    role_read_deadline = min(provision_deadline_monotonic,
+        options.workflow_stage_deadline_monotonic
+        if options.workflow_stage_deadline_monotonic is not None else provision_deadline_monotonic)
+    role_read_options = options.model_copy(update={
+        "workflow_stage_deadline_monotonic": role_read_deadline})
+    roles: Any
+    while True:
+        role_result = _command(runner, role_read_options, root, role_list_argv,
+            "expiry_role_definition_recheck", clock)
+        if not role_result.stdout.strip():
+            raise RuntimeError("registered expiry custom role readback is blank or malformed")
+        try:
+            roles = json.loads(role_result.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("registered expiry custom role readback is malformed") from exc
+        if not isinstance(roles, list) or any(not isinstance(item, dict) for item in roles):
+            raise RuntimeError("registered expiry custom role readback is malformed")
+        if roles:
+            break
+        remaining = _remaining_registered_expiry_budget_seconds(
+            options, expiry, provision_deadline_monotonic, clock, utc_now)
+        if remaining <= 0.25:
+            break
+        time.sleep(min(1.0, remaining - 0.25))
+        if _remaining_registered_expiry_budget_seconds(
+                options, expiry, provision_deadline_monotonic, clock, utc_now) <= 0.25:
+            break
     role = next((x for x in roles if x.get("id", "").lower() == m.get("role_definition_id", "").lower()), None)
     permissions = role.get("permissions", []) if role else []
     if (role is None or [scope.lower() for scope in role.get("assignableScopes",[])] != [m["resource_group_id"].lower()] or len(permissions) != 1
@@ -3326,6 +4271,7 @@ def register_expiry(deployment: ProviderDeploymentInput, request: ExpiryRequest,
 
 def _tf(root: Path, options: AzureRuntimeOptions, runner: CommandRunner, clock: Callable[[], float],
         workdir: str, *args: str, action: str,
+        action_id: str | None = None,
         apply_timeout_seconds: float | None = None,
         before_apply: Callable[[], float] | None = None) -> CommandResult:
     state = root / ("expiry.tfstate" if workdir.endswith("/expiry") else "pair.tfstate")
@@ -3335,8 +4281,50 @@ def _tf(root: Path, options: AzureRuntimeOptions, runner: CommandRunner, clock: 
         argv += [f"-state={state}"]
     if args and args[0] == "init":
         argv += [f"-backend-config=path={state}", "-lockfile=readonly"]
-    return _command(runner, options, root, argv, action, clock,
+    return _command(runner, options, root, argv, action, clock, action_id=action_id,
         apply_timeout_seconds=apply_timeout_seconds, before_apply=before_apply)
+
+
+def _expiry_destroy_retry_has_budget(options: AzureRuntimeOptions, clock: Callable[[], float],
+                                     utc_now: Callable[[], datetime], journal: Path,
+                                     expected_state: dict[str, Any]) -> bool:
+    """Require a full normal command allowance under every original cleanup bound."""
+    try:
+        current = json.loads(journal.read_text(encoding="utf-8"))
+        for key in ("run_id", "deployment_id", "config_sha256", "resource_group", "vm_ids",
+                    "terraform_inputs", "terraform_input_sha256"):
+            if current.get(key) != expected_state.get(key):
+                return False
+        expected_expiry = expected_state.get("expiry", {})
+        current_expiry = current.get("expiry", {})
+        for key in ("resource_group_id", "automation_account_id", "principal_id", "role_assignment_id",
+                    "role_definition_id", "job_schedule_id", "schedule", "runbook", "metadata"):
+            if current_expiry.get(key) != expected_expiry.get(key):
+                return False
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    required = float(options.command_timeout_seconds)
+    deadline = min(float(options.cap_deadline_monotonic),
+        float(options.workflow_stage_deadline_monotonic
+            if options.workflow_stage_deadline_monotonic is not None else options.cap_deadline_monotonic))
+    remaining = deadline - float(clock())
+    if options.bounded_recovery_deadline_utc is not None:
+        remaining = min(remaining, (options.bounded_recovery_deadline_utc
+            - utc_now().astimezone(UTC)).total_seconds())
+    if options.cleanup_timing_active and options.cleanup_timing_phase != "routine":
+        return False
+    if options.cleanup_timing_active:
+        try:
+            timing = json.loads(options.cleanup_timing_path.read_text(encoding="utf-8"))
+            mono = timing.get("routine_deadline_monotonic")
+            wall = timing.get("routine_deadline_utc")
+            if not isinstance(mono, (int, float)) or not isinstance(wall, str):
+                return False
+            remaining = min(remaining, float(mono) - float(clock()),
+                (datetime.fromisoformat(wall) - utc_now().astimezone(UTC)).total_seconds())
+        except (OSError, ValueError, TypeError):
+            return False
+    return remaining >= required
 
 
 def _key_material(text: str) -> str:
@@ -3468,7 +4456,8 @@ def provision(deployment: ProviderDeploymentInput, options: AzureRuntimeOptions,
     try:
         _tf(root,options,runner,clock,"terraform/azure/pair","init","-input=false",action="pair_init")
         # Expiry readbacks and pair initialization may consume meaningful cap time.
-        _verify_registered_expiry(deployment,options,root,runner,clock,now)
+        _verify_registered_expiry(deployment,options,root,runner,clock,now,utc_now,
+            provision_deadline_monotonic)
         fresh_utc=utc_now().astimezone(UTC); fresh_mono=clock()
         _validate_request(deployment,options,fresh_utc,fresh_mono,require_registered=True)
         if provision_deadline_monotonic-fresh_mono <= 0:
@@ -3685,10 +4674,12 @@ def _partial_empty_vm(role: str, reason: str) -> ProviderVmOutput:
 def _destroy_impl(deployment: ProviderDeploymentInput, options: AzureRuntimeOptions, runner: CommandRunner, *,
             clock: Callable[[],float], utc_now: Callable[[],datetime]) -> AzureCleanupResult:
     start=utc_now().astimezone(UTC)
+    original_cap_deadline = float(options.cap_deadline_monotonic)
     configured_timeout = float(deployment.cleanup_timeout_seconds or options.command_timeout_seconds)
     invocation_seconds=(min(300.0, configured_timeout) if deployment.admission.timing_profile
         else min(660.0, configured_timeout) if deployment.admission.workflow_profile else configured_timeout)
     invocation_start=float(clock())
+    invocation_utc=utc_now().astimezone(UTC)
     invocation_deadline, timing_state, timing_note = _begin_profile_cleanup(deployment, options,
         clock=clock, utc_now=utc_now, invocation_seconds=invocation_seconds)
     if _profile_name(deployment) and timing_state is not None and timing_note is None:
@@ -3718,6 +4709,29 @@ def _destroy_impl(deployment: ProviderDeploymentInput, options: AzureRuntimeOpti
     expected_vm_ids=[f"/subscriptions/{options.subscription_id}/resourceGroups/{_slug(deployment)}/providers/Microsoft.Compute/virtualMachines/{_slug(deployment)}-{role}" for role in ("a","b")]
     if state.get("vm_ids") != expected_vm_ids:
         raise ValueError("recovery journal contains foreign target identities; refusing cleanup")
+    if options.week_plan_authority is not None and _profile_name(deployment) is None:
+        # A retry reuses this first attempt's persisted WEEK cleanup window.
+        # It never starts another full configured cleanup interval.
+        try:
+            invocation_deadline, week_deadline_utc = _week_cleanup_window(deployment, options,
+                journal, state, invocation_start=invocation_start, invocation_utc=invocation_utc,
+                invocation_seconds=invocation_seconds, original_cap_deadline=original_cap_deadline,
+                clock=clock)
+        except (OSError, ValueError, PermissionError, KeyError, TypeError) as exc:
+            invocation_deadline = invocation_start
+            week_deadline_utc = invocation_utc
+            failures.append(FailureEvidence(category="azure_cleanup_window",
+                message=f"WEEK cleanup deadline state is unavailable ({type(exc).__name__})",
+                occurred_at=invocation_utc))
+        options = options.model_copy(update={
+            "week_cleanup_deadline_monotonic": invocation_deadline,
+            "week_cleanup_deadline_utc": week_deadline_utc,
+        })
+        state = json.loads(journal.read_text(encoding="utf-8"))
+    options = options.model_copy(update={"cap_deadline_monotonic": invocation_deadline,
+        "cleanup_timing_active": _profile_name(deployment) is not None and timing_state is not None,
+        "cleanup_timing_phase": ("emergency" if timing_note else "routine")
+            if _profile_name(deployment) else None})
     if (_profile_name(deployment) and timing_state
             and timing_state.get("absence_started_at") is not None
             and timing_note is None):
@@ -3862,8 +4876,36 @@ def _destroy_impl(deployment: ProviderDeploymentInput, options: AzureRuntimeOpti
             for collection,key in (("jobSchedules","job_schedule_id"),("schedules","schedule"),("runbooks","runbook")):
                 child=child_info.get(key)
                 if child: _delete_owned_arm_child(runner,options,root,account,collection,str(child),clock,actions)
+        if any(prereq.get(key) for key in ("role_assignment_id", "role_definition_id", "principal_id")):
+            _delete_owned_expiry_roles_before_terraform(runner, options, root, deployment, state, clock, actions)
         _tf(root,options,runner,clock,"terraform/azure/expiry","init","-input=false",action="expiry_recovery_init")
-        exp=_tf(root,options,runner,clock,"terraform/azure/expiry","destroy","-auto-approve","-input=false",f"-var-file={expiry_vars}",action="expiry_destroy")
+        try:
+            exp=_tf(root,options,runner,clock,"terraform/azure/expiry","destroy","-auto-approve","-input=false",
+                f"-var-file={expiry_vars}",action="expiry_destroy")
+        except RuntimeError as first_error:
+            first_message=str(first_error)
+            try:
+                saved_actions=json.loads(journal.read_text(encoding="utf-8")).get("actions",[])
+                receipt=saved_actions[-1]
+                failed_result=receipt.get("result",{})
+                definite_nonzero=(receipt.get("request",{}).get("action_type")=="expiry_destroy"
+                    and failed_result.get("outcome")=="failed"
+                    and type(failed_result.get("exit_code")) is int
+                    and failed_result["exit_code"]!=0
+                    and failed_result.get("action_id")==receipt.get("request",{}).get("action_id"))
+            except (OSError,ValueError,TypeError,AttributeError,IndexError):
+                definite_nonzero=False
+            # Only a completed nonzero Terraform result is retryable. Timeout,
+            # unknown execution, changed ownership and expired timing remain closed.
+            if (not definite_nonzero or "expiry_destroy failed with failed:" not in first_message
+                    or not _expiry_destroy_retry_has_budget(options,clock,utc_now,journal,state)):
+                raise
+            actions.append(failed_result)
+            retry_id=f"azure-{uuid.uuid4()}"
+            while retry_id==receipt["request"]["action_id"]:
+                retry_id=f"azure-{uuid.uuid4()}"
+            exp=_tf(root,options,runner,clock,"terraform/azure/expiry","destroy","-auto-approve","-input=false",
+                f"-var-file={expiry_vars}",action="expiry_destroy",action_id=retry_id)
         actions.append(_safe_cleanup_action(options,exp))
         if account and parent_exists:
             account_absence=_command(runner,options,root,["az","resource","show","--ids",account,"--output","json"],
@@ -3932,12 +4974,30 @@ def _destroy_impl(deployment: ProviderDeploymentInput, options: AzureRuntimeOpti
             if timing_state is not None:
                 timing_state = _finish_profile_timing(options, clock=clock, utc_now=utc_now, absence_verified=True)
         shutil.rmtree(root)
+        # The earlier ARM snapshot above is intentionally retained in the
+        # cleanup action trace, but its `resources` list can include owned
+        # expiry-support objects that were removed by the later, exact absence
+        # checks. For an authority-bound WEEK cleanup, expose terminal
+        # remaining resources (none) rather than that historical pre-teardown
+        # inventory to the lifecycle's typed-success gate. The profile path
+        # already clears this list after its independent absence proof.
+        if options.week_plan_authority is not None:
+            resources = []
         cleanup=CleanupState.SUCCEEDED; blocked=False
     except Exception as exc:
         failures.append(FailureEvidence(category="azure_cleanup",message=_redact(options,exc)[:1000],occurred_at=utc_now()))
         state=json.loads(journal.read_text(encoding="utf-8"))
         state["failures"].append({"category":"azure_cleanup","message":_redact(options,exc)[:1000]}); _atomic_private(journal,state)
         cleanup=CleanupState.FAILED; blocked=True
+    if (cleanup != CleanupState.SUCCEEDED and options.week_plan_authority is not None
+            and _profile_name(deployment) is None
+            and options.week_cleanup_deadline_monotonic is not None):
+        try:
+            _finish_week_cleanup_window(journal, clock=clock, utc_now=utc_now)
+        except (OSError, ValueError, PermissionError, KeyError, TypeError) as exc:
+            failures.append(FailureEvidence(category="azure_cleanup_window",
+                message=f"WEEK cleanup deadline state could not be advanced ({type(exc).__name__})",
+                occurred_at=utc_now()))
     if _profile_name(deployment) and timing_state is not None:
         timing_state = _finish_profile_timing(options, clock=clock, utc_now=utc_now,
             absence_verified=cleanup == CleanupState.SUCCEEDED)

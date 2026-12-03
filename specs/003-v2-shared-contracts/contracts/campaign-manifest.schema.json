@@ -27,7 +27,9 @@
             3900,
             4200,
             5100,
-            87600
+            87600,
+            93600,
+            97200
           ],
           "title": "Lifetime Cap Seconds",
           "type": "integer"
@@ -88,7 +90,9 @@
               "enum": [
                 "all_cloud_acceptance_v1",
                 "all_cloud_calibration_v1",
-                "all_cloud_failure_acceptance_v1"
+                "all_cloud_failure_acceptance_v1",
+                "diagnostic_day_26h_v1",
+                "diagnostic_day_27h_v1"
               ],
               "type": "string"
             },
@@ -913,7 +917,9 @@
               "enum": [
                 "all_cloud_acceptance_v1",
                 "all_cloud_calibration_v1",
-                "all_cloud_failure_acceptance_v1"
+                "all_cloud_failure_acceptance_v1",
+                "diagnostic_day_26h_v1",
+                "diagnostic_day_27h_v1"
               ],
               "type": "string"
             },

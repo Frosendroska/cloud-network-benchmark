@@ -851,10 +851,14 @@ def update_child_execution(
     failure: Optional[FailureEvidence] = None,
     parent_manifest_path: Optional[Path] = None,
     fault: FaultInjector = no_fault,
+    actual_occurred_at: Optional[datetime] = None,
 ) -> ChildRunManifest:
     manifest = ChildRunManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
     if occurred_at < manifest.updated_at:
         raise ValueError("occurred_at cannot be earlier than the manifest updated_at")
+    actual_at = actual_occurred_at or occurred_at
+    if actual_at.tzinfo is None or actual_at.utcoffset() is None:
+        raise ValueError("actual execution time must be timezone-aware")
     target = ExecutionState(target)
     event = transition_execution(ExecutionState(manifest.execution_state), target, occurred_at, failure)
     updates: Dict[str, Any] = {
@@ -863,9 +867,9 @@ def update_child_execution(
         "lifecycle_events": [*manifest.lifecycle_events, event],
     }
     if target == ExecutionState.RUNNING and manifest.actual_started_at is None:
-        updates["actual_started_at"] = occurred_at
+        updates["actual_started_at"] = actual_at
     if target in {ExecutionState.SUCCEEDED, ExecutionState.FAILED, ExecutionState.INTERRUPTED}:
-        updates["actual_finished_at"] = occurred_at
+        updates["actual_finished_at"] = actual_at
     if failure is not None and manifest.failure is None:
         updates["failure"] = failure
     updated = _validated_copy(manifest, updates)

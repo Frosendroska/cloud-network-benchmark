@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 
 from pydantic import Field, model_validator
 
-from .artifacts import ArtifactInput, ArtifactLayout
+from .artifacts import ArtifactInput, ArtifactLayout, SealedPrefixReceipt
 from .common import (
     ArtifactExpectation,
     BenchmarkPhase,
@@ -61,6 +61,7 @@ class ValidatorInput(StrictModel):
     artifacts: Dict[str, ArtifactInput]
     measurement_units: List[PhaseConfiguration] = Field(default_factory=list)
     artifact_records: List[ArtifactRecord] = Field(default_factory=list)
+    sealed_prefix_receipts: List[SealedPrefixReceipt] = Field(default_factory=list)
     commands: List[CommandEvidence] = Field(default_factory=list)
     timings: List[MeasurementTiming] = Field(default_factory=list)
     diagnostics: List[DiagnosticSample] = Field(default_factory=list)
@@ -129,6 +130,23 @@ class ValidatorInput(StrictModel):
         record_ids = [(item.artifact_id, item.path, item.unit_id) for item in self.artifact_records]
         if len(record_ids) != len(set(record_ids)):
             raise ValueError("artifact records must have unique concrete identity")
+        receipt_ids = [(item.artifact_id, item.path, item.checkpoint_id)
+            for item in self.sealed_prefix_receipts]
+        if len(receipt_ids) != len(set(receipt_ids)):
+            raise ValueError("sealed prefix receipts must have unique checkpoint identity")
+        if self.sealed_prefix_receipts and ExperimentMode(self.mode) != ExperimentMode.DIAGNOSTIC_DAY:
+            raise ValueError("sealed checkpoint prefixes are supported only for diagnostic_day")
+        for receipt in self.sealed_prefix_receipts:
+            if (receipt.run_id != self.identity.run_id
+                    or receipt.deployment_id != self.identity.deployment_id
+                    or receipt.provider != self.provider):
+                raise ValueError("sealed prefix receipt must match its run, deployment, provider and source role")
+            matching = [item for item in self.artifact_records
+                if item.artifact_id == receipt.artifact_id and item.path == receipt.path
+                and item.kind == receipt.kind and item.producer == receipt.producer
+                and item.unit_id == receipt.unit_id and item.deployment_id == receipt.deployment_id]
+            if len(matching) != 1:
+                raise ValueError("sealed prefix receipt must match exactly one original artifact record")
         day_family_ids = {"day-probe-csv", "day-probe-log", "day-probe-observation"}
         for record in self.artifact_records:
             if record.deployment_id != self.identity.deployment_id:

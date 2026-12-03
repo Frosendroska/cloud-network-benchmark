@@ -1,0 +1,3 @@
+stage: week
+calendar_variant: rolling_dec9_2026_v1
+settings: /etc/cloud-network-benchmark/operator.yaml

@@ -7,9 +7,14 @@ EOF proof validation and closed archive validators remain in the call path.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import shutil
+import subprocess
+import sys
+import base64
+from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 
 from cloud_network_benchmark.contracts.execution import BOUNDED_COPY_EOF_MARKER, CommandResult
@@ -31,8 +36,33 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
     def __init__(self):
         super().__init__()
         self.archive_receive_ids: list[str] = []
+        self.azure_recoverable_cloud_init = None
         self._archive_roots: dict[str, Path] | None = None
         self._archive_helpers: dict[str, Path] | None = None
+        self._selected_bundle_key: tuple[str, str] | None = None
+        self._selected_bundle_data: dict | None = None
+        self.guest_finished_at = None
+
+    def _producer_closure_time(self, *, second_precision: bool = False):
+        observed = self._now()
+        if self.guest_finished_at is not None:
+            observed = max(observed, self.guest_finished_at)
+        if second_precision and observed.microsecond:
+            observed = observed.replace(microsecond=0) + timedelta(seconds=1)
+        return observed
+
+    def _selected_bundle_manifest(self):
+        config = getattr(self, "cal_bootstrap_config", None)
+        bundle = getattr(config, "prebuilt_bundle", None) if config is not None else None
+        if bundle is None:
+            raise ValueError("fake guest tool identity has no frozen selected bundle")
+        key = (bundle.path, bundle.sha256)
+        if self._selected_bundle_key != key:
+            from cloud_network_benchmark.build_bundle import inspect_bundle
+            self._selected_bundle_data = inspect_bundle(Path(bundle.path), bundle.sha256,
+                config.sources)
+            self._selected_bundle_key = key
+        return config, bundle, self._selected_bundle_data
 
     def _archive_paths(self) -> tuple[dict[str, Path], dict[str, Path]]:
         if self._archive_roots is None or self._archive_helpers is None:
@@ -73,6 +103,86 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
             started_at=self._now(), finished_at=self._now(), duration_seconds=0,
             exit_code=0, stdout=stdout, stderr="")
 
+    def _prebuilt_install_response(self, request, role: str) -> str:
+        """Build the fake guest receipt from the selected bundle and real installer argv."""
+        config, bundle, manifest = self._selected_bundle_manifest()
+        from cloud_network_benchmark.bootstrap import _required_capabilities
+        from cloud_network_benchmark.build_bundle import linux_installer_script
+        caps = {source.tool: _required_capabilities(source.tool) for source in config.sources}
+        pins = {source.tool: {"source_reference": source.source_reference,
+            "source_sha256": source.source_sha256, "upstream_commit": source.upstream_commit,
+            "patch_path": source.observation_patch_path,
+            "patch_sha256": source.observation_patch_sha256} for source in config.sources}
+        remote_bundle = f"{config.workspace}/prebuilt-{bundle.sha256}.tar.gz"
+        script = linux_installer_script(remote_bundle, bundle.sha256,
+            config.install_prefix, role, caps, pins)
+        expected = ["python3", "-c", f"exec(bytes.fromhex('{script.encode().hex()}'))"]
+        if shlex.split(request.argv[-1]) != expected:
+            raise ValueError("prebuilt install request differs from the frozen bundle and source pins")
+
+        rows = {}
+        for tool in ("sockperf", "iperf3"):
+            receipt = manifest["tools"][tool]
+            version = str(receipt["binary_version"]).strip()
+            compiler = receipt["c_compiler_version"]
+            build_configuration = (f"CC=${{CC:-cc}}; compiler={compiler}; "
+                + " ".join(receipt["configure_flags"]) + "; make -j2")
+            b64 = lambda value: base64.b64encode(value.encode()).decode()
+            identity = "\n".join(("CNB_BUILD_V1", f"tool={tool}",
+                f"source_reference={receipt['source_reference']}",
+                f"source_sha256={receipt['source_sha256']}",
+                f"upstream_commit={receipt['upstream_commit']}",
+                f"patch_path={receipt['patch_path']}",
+                f"patch_sha256={receipt['patch_sha256']}",
+                f"compiler_version_b64={b64(compiler)}",
+                f"build_configuration_b64={b64(build_configuration)}",
+                f"binary_path={config.install_prefix}/bin/{tool}",
+                f"binary_version_b64={b64(version)}",
+                f"binary_sha256={receipt['binary_sha256']}",
+                "observation_capability=CNB_ACQ_V1",
+                "observation_semantics=" + ("sockperf-3.10-enabled-v1" if tool == "sockperf"
+                    else "iperf-3.17.1-stats-v1"),
+                "capabilities=" + ",".join(receipt["capabilities"]), ""))
+            origin = {"schema": "CNB_PREBUILT_V1", "origin": "controller-prebuilt",
+                "tool": tool, "role": role, "binary_sha256": receipt["binary_sha256"],
+                "build_host": {key: receipt[key] for key in ("c_compiler_version",
+                    "cxx_compiler_version", "c_target_triple", "cxx_target_triple")},
+                "bundle_sha256": bundle.sha256,
+                "bundle_artifact_id": "f02r-controller-prebuilt-bundle",
+                "controller_receipt": receipt,
+                "guest_verification": {"binary_sha256": receipt["binary_sha256"],
+                    "binary_version": version,
+                    "binary_path": f"{config.install_prefix}/bin/{tool}",
+                    "elf_header": "ELF Header: Class: ELF64; Machine: Advanced Micro Devices X86-64",
+                    "guest_glibc": "ldd (Ubuntu GLIBC 2.39-0ubuntu8)",
+                    "guest_dependencies": "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6"}}
+            modes = ({"server": "Usage: sockperf server -i -p",
+                "under-load": "Usage: sockperf under-load -i -p --full-rtt --no-rdtsc --full-log"}
+                if tool == "sockperf" else {})
+            rows[tool] = {"binary_version": version,
+                "binary_sha256": receipt["binary_sha256"],
+                "binary_path": f"{config.install_prefix}/bin/{tool}",
+                "identity_bytes": identity,
+                "origin_proof_bytes": json.dumps(origin, sort_keys=True) + "\n",
+                "help_outputs": {"main": "Usage: tool " + " ".join(caps[tool]),
+                    "modes": modes}}
+        return json.dumps(rows, sort_keys=True)
+
+    def _selected_process_identity(self, request, tool: str) -> str:
+        from cloud_network_benchmark.bootstrap import _process_identity_command
+        config, _bundle, manifest = self._selected_bundle_manifest()
+        unit = f"cnb-{self.deployment_id}-{tool}"
+        binary = f"{config.install_prefix}/bin/{tool}"
+        expected = _process_identity_command(unit, binary)
+        if shlex.split(request.argv[-1]) != expected:
+            raise ValueError("guest process identity request differs from the selected installed tool")
+        receipt = manifest["tools"][tool]
+        pid = 20 if tool == "sockperf" else 21
+        boot_id = "12345678-1234-4234-8234-123456789abc"
+        return (f"{binary}\n{receipt['binary_sha256']} /proc/{pid}/exe\n"
+            + json.dumps({"pid": pid, "boot_id": boot_id,
+                "start_ticks": 100 + pid}, sort_keys=True))
+
     def _copy_to_guest(self, request, role: str) -> CommandResult:
         source = Path(request.argv[-2])
         target = request.argv[-1]
@@ -90,8 +200,6 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
         return self._command_result(request)
 
     def _create_guest_archive(self, request, role: str) -> CommandResult:
-        from cloud_network_benchmark.guest_archive import create_guest_archive
-
         if not request.argv or Path(request.argv[0]).name != "ssh" or request.action_type != "ssh":
             raise ValueError("guest archive execution requires the actual SSH command shape")
         if (len(request.argv) < 2 or (request.argv[-2] != f"{self.connection.vm_a.user}@{self.connection.vm_a.host}"
@@ -123,15 +231,109 @@ class ReducedGuestArchiveTransport(FakePreparedAwsRunner):
         if not inventory_path.is_file() or inventory_path.is_symlink():
             raise ValueError("guest archive inventory must be the actual uploaded closed inventory")
         destination = self._mapped_guest_path(role, archive_path)
-        manifest = create_guest_archive(source, destination,
-            maximum_part_bytes=int(option("--maximum-part-bytes")),
-            maximum_archive_bytes=int(option("--maximum-archive-bytes")),
-            minimum_free_bytes=int(option("--minimum-free-bytes")),
-            expected_inventory=json.loads(inventory_path.read_text(encoding="utf-8")))
-        return self._command_result(request, stdout=json.dumps(manifest, sort_keys=True))
+        helper_root = self._archive_paths()[1][role]
+        staged_package = helper_root / "cloud_network_benchmark"
+        for name in ("closed_archive.py", "guest_archive.py"):
+            staged = staged_package / name
+            if staged.is_symlink() or not staged.is_file():
+                raise ValueError("guest archive execution requires the actual staged helper modules")
+        guest_argv = [sys.executable, "-S", "-m", "cloud_network_benchmark.guest_archive",
+            "--source", str(source), "--destination", str(destination),
+            "--maximum-part-bytes", option("--maximum-part-bytes"),
+            "--maximum-archive-bytes", option("--maximum-archive-bytes"),
+            "--minimum-free-bytes", option("--minimum-free-bytes"),
+            "--inventory", str(inventory_path)]
+        completed = subprocess.run(guest_argv, cwd=helper_root.parent,
+            env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(helper_root)},
+            capture_output=True, text=True, timeout=request.timeout_seconds, check=False)
+        now = self._now()
+        return CommandResult(action_id=request.action_id,
+            outcome="succeeded" if completed.returncode == 0 else "failed",
+            started_at=now, finished_at=now, duration_seconds=0,
+            exit_code=completed.returncode, stdout=completed.stdout,
+            stderr=completed.stderr)
 
     def run(self, request):
         action = request.action_id
+        if action.startswith("f02r-vm_") and action.endswith("-bundle-identity-preflight"):
+            match = re.fullmatch(
+                r"f02r-(vm_[ab])-(sockperf|iperf3)-bundle-identity-preflight", action)
+            if match is None:
+                raise ValueError("prebuilt identity preflight has an unexpected action identity")
+            role, tool = match.groups()
+            config = getattr(self, "cal_bootstrap_config", None)
+            if config is None or config.prebuilt_bundle is None:
+                raise ValueError("prebuilt identity preflight has no frozen bundle configuration")
+            source = next((row for row in config.sources if row.tool == tool), None)
+            if source is None:
+                raise ValueError("prebuilt identity preflight tool is absent from the frozen bundle config")
+            from cloud_network_benchmark.bootstrap import _identity_preflight_script
+            expected = ["sh", "-c", _identity_preflight_script(source, config)]
+            if shlex.split(request.argv[-1]) != expected:
+                raise ValueError("prebuilt identity request differs from the frozen source and bundle selection")
+            binary = f"{config.install_prefix}/bin/{tool}"
+            marker = f"{config.install_prefix}/.f02r-{tool}.identity"
+            # The fake guest begins with an empty cache. Preserve a conflict if
+            # a prior fake action actually populated either selected path.
+            cached_paths = self.remote_files.setdefault(role, {})
+            stdout = ("present" if binary in cached_paths or marker in cached_paths
+                else "missing")
+            self.actions.append(action)
+            return self._command_result(request, stdout=stdout)
+        if action.startswith("f02r-vm_") and action.endswith("-prebuilt-verify-install"):
+            match = re.fullmatch(r"f02r-(vm_[ab])-prebuilt-verify-install", action)
+            if match is None:
+                raise ValueError("prebuilt installer response has an unexpected action identity")
+            self.actions.append(action)
+            return self._command_result(request,
+                stdout=self._prebuilt_install_response(request, match.group(1)))
+        process_match = re.fullmatch(
+            r"f02r-(?:vm_b-listener-process|ready-process)-(sockperf|iperf3)(?:-[0-9]+)?", action)
+        if process_match is not None:
+            self.actions.append(action)
+            return self._command_result(request,
+                stdout=self._selected_process_identity(request, process_match.group(1)))
+        if action.startswith("f09-guest-run-"):
+            result = super().run(request)
+            if result.outcome == "succeeded" and self.guest_outcome:
+                payload = json.loads(self.guest_outcome)
+                self.guest_finished_at = datetime.fromisoformat(
+                    payload["guest_finished_at"].replace("Z", "+00:00"))
+            return result
+        if action.startswith("f09-diagnostics-stop-"):
+            self.actions.append(action)
+            closed_at = self._producer_closure_time()
+            return CommandResult(action_id=action, outcome="succeeded",
+                started_at=closed_at, finished_at=closed_at, duration_seconds=0,
+                exit_code=0, stdout=json.dumps({"state": "stopped",
+                    "closed_at_utc": closed_at.isoformat()}), stderr="")
+        if action.startswith("f09-listener-exit-"):
+            self.actions.append(action)
+            stamp = self._producer_closure_time(second_precision=True).strftime(
+                "%a %Y-%m-%d %H:%M:%S UTC")
+            now = self._now()
+            return CommandResult(action_id=action, outcome="succeeded",
+                started_at=now, finished_at=now, duration_seconds=0, exit_code=0,
+                stdout=("LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+                    f"InactiveEnterTimestamp={stamp}\n"), stderr="")
+        if action == "f02r-vm_b-cloud-init" and self.azure_recoverable_cloud_init is not None:
+            state = self.azure_recoverable_cloud_init
+            with state["lock"]:
+                if not state["results"]:
+                    if shlex.split(request.argv[-1]) != ["cloud-init", "status", "--wait", "--format", "json"]:
+                        raise ValueError("cloud-init request differs from the supported detailed-status command")
+                    result = super().run(request)
+                    status = json.loads(result.stdout)
+                    warning = "synthetic Azure VM_B recoverable warning"
+                    status["extended_status"] = "degraded done"
+                    status["recoverable_errors"] = {"modules-final": [warning]}
+                    status["modules-final"]["recoverable_errors"] = {"modules-final": [warning]}
+                    result = result.model_copy(update={"outcome": "failed", "exit_code": 2,
+                        "stdout": json.dumps(status, sort_keys=True)})
+                    state["results"].append({"action_id": action,
+                        "outcome": str(result.outcome), "exit_code": result.exit_code,
+                        "stdout": result.stdout})
+                    return result
         if not action.startswith("f09-guest-archive-"):
             return super().run(request)
         self.actions.append(action)
