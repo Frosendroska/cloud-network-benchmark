@@ -53,6 +53,86 @@ def test_changed_controller_session_prevents_attempt_reuse():
         context.assert_session("new-session")
 
 
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_prepare_aborts_ready_barrier_before_siblings_wait(tmp_path, monkeypatch, raises):
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+    from types import SimpleNamespace
+    import subprocess
+    from cloud_network_benchmark import lifecycle_adapters
+    from cloud_network_benchmark.access import ConnectionOutput
+    from cloud_network_benchmark.lifecycle_remote import build_provider_remote_stages
+    from cloud_network_benchmark.post_measurement_barrier import PostMeasurementBarrier
+
+    root = Path(__file__).parents[2]
+    revision = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True).stdout.strip()
+    providers = ("aws", "azure", "gcp")
+    participant_rows = [{"entry_id": entry, "provider": name, "run_id": f"{prefix}{name}"}
+        for entry, prefix in (("V-S1", "run-"), ("V-S3", "peer-")) for name in providers]
+    spec = {"schema_version": 1, "barrier_id": f"prepare-failure-{int(raises)}",
+        "barrier_root": str(tmp_path / "barrier"), "participants": participant_rows,
+        "start_policy": "all_ready", "execution_window": {
+            "not_before_utc": "2026-11-22T10:00:00+00:00",
+            "not_after_utc": "2026-11-22T11:00:00+00:00"}, "ready_window_seconds": 600}
+    children = {}
+    refs = []
+    for provider in providers:
+        child = SimpleNamespace(provider=provider, run_id=f"run-{provider}",
+            deployment_id=f"deployment-{provider}", config_id=f"config-{provider}",
+            experiment_id="experiment", config_provenance=SimpleNamespace(
+                implementation_git_commit=SimpleNamespace(value=revision)),
+            resolved_observation=SimpleNamespace(provider=provider, mode="acceptance",
+                config_id=f"config-{provider}", experiment_id="experiment", schedule_entry=None))
+        children[provider] = child
+        refs.append(SimpleNamespace(provider=provider, result_path=str(tmp_path)))
+    parent = SimpleNamespace(child_runs=refs)
+    campaign = SimpleNamespace(selected_providers=providers, mode="acceptance")
+    class Ledger:
+        controller_session_id = "session"
+        def inspect(self):
+            return {"reservations": {"reservation": {"session": "session",
+                "cap_start_monotonic": 100.0, "cap_seconds": 200.0,
+                "provider_trigger_monotonic": 300.0}}}
+    class Clock:
+        @staticmethod
+        def monotonic(): return 100.0
+        @staticmethod
+        def utc_now(): return datetime(2026, 11, 22, 10, 0, tzinfo=timezone.utc)
+    reservation = SimpleNamespace(reservation_id=SimpleNamespace(value="reservation"),
+        cap_started_at=SimpleNamespace(value=Clock.utc_now()),
+        expires_at=SimpleNamespace(value=Clock.utc_now() + timedelta(minutes=3)))
+    deployment = SimpleNamespace(deployment_id="deployment-aws", vm_a=object())
+    monkeypatch.setattr(ConnectionOutput, "from_deployment", lambda *_: object())
+    exact_failure = ProviderStageOutcome("prepare", False, {"source": "synthetic"})
+    def fail(*_args, **_kwargs):
+        if raises: raise RuntimeError("synthetic prepare exception")
+        return exact_failure
+    monkeypatch.setattr(lifecycle_adapters, "prepare_remote_pair", fail)
+    stages = build_provider_remote_stages(provider="aws", campaign=campaign, parent=parent,
+        children=children, runtime={"measurement_start_barrier": spec, "observer": {"entry_id": "V-S1"},
+            "allowance": SimpleNamespace(readiness_seconds=100, cleanup_seconds=10),
+            "access": {"bootstrap": object(), "readiness": object(), "timeouts": object(),
+                "guest_remote_root": "/var/lib/cnb"}},
+        ledger=Ledger(), reservation=reservation, runner=object(), clock=Clock(),
+        repository_root=root, recovery_path=tmp_path / "recovery.json")
+    outcome = stages.prepare(deployment, deployment)
+    if raises:
+        assert not outcome.succeeded and outcome.evidence["failure_type"] == "RuntimeError"
+    else:
+        assert outcome is exact_failure
+    barrier = PostMeasurementBarrier(spec)
+    import json
+    state = json.loads(barrier.path.read_text())
+    assert state["state"] == "aborted" and state["abort_reason"] == "participant_preparation_failed"
+    class Remaining:
+        @staticmethod
+        def remaining(_clock, *, cleanup=False): return 10.0
+    with pytest.raises(RuntimeError, match="aborted"):
+        barrier.wait_released(deadline=Remaining(), clock=lambda: 100,
+            utc_now=lambda: Clock.utc_now())
+
+
 def test_real_failed_prepare_runs_cleanup_and_persists_cause_in_child_manifest(tmp_path):
     from datetime import datetime, timedelta, timezone
     import json
@@ -164,84 +244,3 @@ def test_real_failed_prepare_runs_cleanup_and_persists_cause_in_child_manifest(t
     assert "Permission denied" in evidence["failures"][0]["diagnostic"]
     encoded = json.dumps(evidence)
     assert "synthetic-token" not in encoded and "Bearer" not in encoded
-
-
-@pytest.mark.parametrize("raises", [False, True])
-def test_failed_prepare_aborts_ready_barrier_before_siblings_wait(tmp_path, monkeypatch, raises):
-    from datetime import datetime, timedelta, timezone
-    from pathlib import Path
-    from types import SimpleNamespace
-    import subprocess
-    from cloud_network_benchmark import lifecycle_adapters
-    from cloud_network_benchmark.access import ConnectionOutput
-    from cloud_network_benchmark.lifecycle_remote import build_provider_remote_stages
-    from cloud_network_benchmark.post_measurement_barrier import PostMeasurementBarrier
-
-    root = Path(__file__).parents[2]
-    revision = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
-        check=True, capture_output=True, text=True).stdout.strip()
-    providers = ("aws", "azure", "gcp")
-    participant_rows = [{"entry_id": "CAL-S1", "provider": name, "run_id": f"run-{name}"}
-        for name in providers]
-    spec = {"schema_version": 1, "barrier_id": f"prepare-failure-{int(raises)}",
-        "barrier_root": str(tmp_path / "barrier"), "participants": participant_rows,
-        "start_policy": "all_ready", "execution_window": {
-            "not_before_utc": "2026-11-22T10:00:00+00:00",
-            "not_after_utc": "2026-11-22T11:00:00+00:00"}, "ready_window_seconds": 600}
-    children = {}
-    refs = []
-    for provider in providers:
-        child = SimpleNamespace(provider=provider, run_id=f"run-{provider}",
-            deployment_id=f"deployment-{provider}", config_id=f"config-{provider}",
-            experiment_id="experiment", config_provenance=SimpleNamespace(
-                implementation_git_commit=SimpleNamespace(value=revision)),
-            resolved_observation=SimpleNamespace(provider=provider, mode="calibration",
-                config_id=f"config-{provider}", experiment_id="experiment", schedule_entry=None))
-        children[provider] = child
-        refs.append(SimpleNamespace(provider=provider, result_path=str(tmp_path)))
-    parent = SimpleNamespace(child_runs=refs)
-    campaign = SimpleNamespace(selected_providers=providers, mode="calibration")
-    class Ledger:
-        controller_session_id = "session"
-        def inspect(self):
-            return {"reservations": {"reservation": {"session": "session",
-                "cap_start_monotonic": 100.0, "cap_seconds": 200.0,
-                "provider_trigger_monotonic": 300.0}}}
-    class Clock:
-        @staticmethod
-        def monotonic(): return 100.0
-        @staticmethod
-        def utc_now(): return datetime(2026, 11, 22, 10, 0, tzinfo=timezone.utc)
-    reservation = SimpleNamespace(reservation_id=SimpleNamespace(value="reservation"),
-        cap_started_at=SimpleNamespace(value=Clock.utc_now()),
-        expires_at=SimpleNamespace(value=Clock.utc_now() + timedelta(minutes=3)))
-    deployment = SimpleNamespace(deployment_id="deployment-aws", vm_a=object())
-    monkeypatch.setattr(ConnectionOutput, "from_deployment", lambda *_: object())
-    exact_failure = ProviderStageOutcome("prepare", False, {"source": "synthetic"})
-    def fail(*_args, **_kwargs):
-        if raises: raise RuntimeError("synthetic prepare exception")
-        return exact_failure
-    monkeypatch.setattr(lifecycle_adapters, "prepare_remote_pair", fail)
-    stages = build_provider_remote_stages(provider="aws", campaign=campaign, parent=parent,
-        children=children, runtime={"workflow_profile": "all_cloud_calibration_v1",
-            "measurement_start_barrier": spec, "observer": {"entry_id": "CAL-S1"},
-            "allowance": SimpleNamespace(readiness_seconds=100, cleanup_seconds=10),
-            "access": {"bootstrap": object(), "readiness": object(), "timeouts": object(),
-                "guest_remote_root": "/var/lib/cnb"}},
-        ledger=Ledger(), reservation=reservation, runner=object(), clock=Clock(),
-        repository_root=root, recovery_path=tmp_path / "recovery.json")
-    outcome = stages.prepare(deployment, deployment)
-    if raises:
-        assert not outcome.succeeded and outcome.evidence["failure_type"] == "RuntimeError"
-    else:
-        assert outcome is exact_failure
-    barrier = PostMeasurementBarrier(spec)
-    import json
-    state = json.loads(barrier.path.read_text())
-    assert state["state"] == "aborted" and state["abort_reason"] == "participant_preparation_failed"
-    class Remaining:
-        @staticmethod
-        def remaining(_clock, *, cleanup=False): return 10.0
-    with pytest.raises(RuntimeError, match="aborted"):
-        barrier.wait_released(deadline=Remaining(), clock=lambda: 100,
-            utc_now=lambda: Clock.utc_now())

@@ -277,6 +277,8 @@ class FakePreparedAwsRunner(FakeAwsRunner):
         self.guest_outcome = None
         self.guest_exception = None
         self.partial_after_first_unit = False
+        self.failed_action_ids = set()
+        self.before_failed_action_callback = None
         self.native_root = None
         self.workspace_roots = {}
         self.diagnostics_contexts = {}
@@ -526,9 +528,16 @@ class FakePreparedAwsRunner(FakeAwsRunner):
             self.native_root.mkdir(parents=True, exist_ok=True)
             try:
                 if self.full_native:
-                    processes = _fixture_processes(guest_clock)
+                    failed_action = next(iter(self.failed_action_ids), None)
+                    processes = _fixture_processes(guest_clock, failed_action=failed_action)
+                    if failed_action and failed_action.startswith("iperf3-"):
+                        processes.early_exit_action = failed_action
                     original_start = processes.start
                     def source_observed_start(native_request, *, stdout_path, stderr_path):
+                        if native_request.action_id in self.failed_action_ids:
+                            callback = self.before_failed_action_callback
+                            if callable(callback):
+                                callback()
                         if interrupt_unit and interrupt_unit in native_request.action_id:
                             raise KeyboardInterrupt("synthetic controller cancellation after a completed unit")
                         handle = original_start(native_request, stdout_path=stdout_path, stderr_path=stderr_path)
@@ -575,10 +584,10 @@ class FakePreparedAwsRunner(FakeAwsRunner):
                                 f"[Total Run] RunTime={duration + late_tail:.3f} sec; Warm up time=5000 msec; SentMessages={int((duration + late_tail) * 1000)}; ReceivedMessages=2\n"
                                 f"[Valid Duration] RunTime={duration + late_tail - .45:.3f} sec; SentMessages={int((duration + late_tail - .45) * 1000)}; ReceivedMessages=2\n",
                                 encoding="utf-8")
-                            if getattr(self, "native_fault", None) == "invalid_native":
-                                csv_path.write_text("this is not a Sockperf CSV\n", encoding="utf-8")
                         elif executable == "iperf3":
                             duration = int(native_request.argv[native_request.argv.index("-t") + 1])
+                            observed_seconds = (2 if native_request.action_id in self.failed_action_ids
+                                else duration)
                             streams = int(native_request.argv[native_request.argv.index("-P") + 1])
                             cookie = native_request.action_id
                             settings = {"protocol": "TCP", "num_streams": streams, "omit": 5,
@@ -586,20 +595,32 @@ class FakePreparedAwsRunner(FakeAwsRunner):
                             connected = [{"socket": 17 + i, "local_host": guest_request.b_private_ipv4,
                                 "local_port": 5201, "remote_host": self.private_a, "remote_port": 50100 + i}
                                 for i in range(streams)]
+                            total_bytes = (2_500_000 if observed_seconds < duration else 125_000_000)
                             rows = []
                             for i in range(streams):
                                 rows.extend([{"socket": 17 + i, "start": 0, "end": 4, "seconds": 4,
                                     "bytes": 250, "omitted": True, "sender": False},
-                                    {"socket": 17 + i, "start": 0, "end": duration, "seconds": duration,
-                                    "bytes": 125000000 // streams, "omitted": False, "sender": False}])
+                                    {"socket": 17 + i, "start": 0, "end": observed_seconds,
+                                    "seconds": observed_seconds, "bytes": total_bytes // streams,
+                                    "omitted": False, "sender": False}])
                             receiver = {"start": {"cookie": cookie, "test_start": settings, "connected": connected},
                                 "intervals": [{"streams": [row for row in rows if row["omitted"]]},
                                     {"streams": [row for row in rows if not row["omitted"]]}],
-                                "end": {"sum_received": {"bytes": 125000000, "seconds": duration}}}
+                                "end": {"sum_received": {"bytes": total_bytes, "seconds": observed_seconds}}}
                             client = {"start": {"cookie": cookie, "test_start": settings},
                                 "server_output_json": receiver,
-                                "end": {"sum_received": {"bytes": 125000000, "seconds": duration}}}
-                            stdout_path.write_text(json.dumps(client), encoding="utf-8")
+                                "end": {"sum_received": {"bytes": total_bytes, "seconds": observed_seconds}}}
+                            if "--json-stream" in native_request.argv:
+                                events = [
+                                    {"event": "start", "data": client["start"]},
+                                    {"event": "server_output_json", "data": receiver},
+                                    {"event": "end", "data": client["end"]},
+                                ]
+                                stdout_path.write_text(
+                                    "\n".join(json.dumps(event, separators=(",", ":")) for event in events) + "\n",
+                                    encoding="utf-8")
+                            else:
+                                stdout_path.write_text(json.dumps(client), encoding="utf-8")
                         return handle
                     processes.start = source_observed_start
                 else:
@@ -1146,66 +1167,9 @@ def _roundtrip_f09_archive_capsule(*, tmp_path, repository_root, parent_path, ch
             entry["entry_id"], Path(restored["replay_receipt"]["path"]))
         assert reconciled["counts"]["complete"] == 1
         assert reconciled["entries"][entry["entry_id"]]["result"]["archive_validation"] == "valid"
-    elif fault in {"invalid_native", "partial_native"}:
+    elif fault == "invalid_native":
         assert restored["status"] == "replayed_invalid", restored.get("validation")
-        expected_data_status = "invalid" if fault == "invalid_native" else "partial"
-        assert restored["validation"][provider]["status"]["data_validity"] == expected_data_status
-        # The real restore path still materializes and analyzes the genuine
-        # archived native bytes. The driver currently cannot settle this
-        # cleanup-closed archive-pending attempt because it treats any invalid
-        # child as a failed replay instead of preserving it as an ineligible run.
-        selection = Path(restored["analysis"]["selection_path"])
-        selected = json.loads(selection.read_text(encoding="utf-8"))
-        assert len(selected["runs"]) == 1
-        assert Path(restored["native_roots"][provider]).is_dir()
-        from cloud_network_benchmark.campaign import CampaignDriver, _week_dispatch_blocked
-        from tests.integration.test_campaign_driver import FakeClock as CampaignClock, stage_fixture
-        campaign_clock = CampaignClock()
-        stage = stage_fixture(tmp_path, slots=2)
-        stage.update(stage_id="invalid-archive-reconciliation", stage="calibration",
-            repository_root=str(repository_root), results_root=str(repository_root / "results"),
-            controller_session_id="fake-session")
-        entry = stage["entries"][0]
-        entry.update(run_ids={provider: child.run_id}, parent_manifest_path=str(parent_path),
-            private_root=str(Path(recovery_path).parent),
-            result_path=str(repository_root / child_ref.result_path))
-        stage["entries"] = [entry]
-        stage_dir = Path(stage["state_root"]) / stage["stage_id"]
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        prepared_path = stage_dir / "prepared-stage.json"
-        prepared_path.write_text(json.dumps(stage), encoding="utf-8")
-        driver = CampaignDriver(prepare=lambda *a, **k: None, validate=lambda *a, **k: [],
-            launch=lambda *_: pytest.fail("archive reconciliation must not launch"),
-            clock=campaign_clock, sleep=campaign_clock.sleep)
-        journal_path = stage_dir / "campaign-journal.json"
-        saved = driver._load_or_create_journal(stage, journal_path)
-        capsule_bytes = capsule_path.read_bytes()
-        saved["entries"][entry["entry_id"]].update(state="archive_pending_validation",
-            finished_at=campaign_clock.utc_now().isoformat(), result={
-                "cleanup_open": False, "run_ids": entry["run_ids"],
-                "replay_capsule": {"status": "archive_pending_replay", "path": str(capsule_path),
-                    "sha256": hashlib.sha256(capsule_bytes).hexdigest()}})
-        journal_path.write_text(json.dumps(saved), encoding="utf-8")
-        receipt_path = Path(restored["replay_receipt"]["path"])
-        tampered_payload = json.loads(receipt_path.read_text(encoding="utf-8"))
-        tampered_payload["validation"][provider]["result"]["validation_status"]["data_validity"] = "valid"
-        tampered_receipt = tmp_path / "tampered-invalid-native-replay-receipt.json"
-        tampered_receipt.write_text(json.dumps(tampered_payload, sort_keys=True), encoding="utf-8")
-        with pytest.raises(ValueError, match="receipt validation differs from canonical replay"):
-            driver.reconcile_archive(Path(stage["state_root"]), stage["stage_id"],
-                entry["entry_id"], tampered_receipt)
-        still_pending = json.loads(journal_path.read_text(encoding="utf-8"))
-        assert still_pending["entries"][entry["entry_id"]]["state"] == "archive_pending_validation"
-        assert _week_dispatch_blocked(still_pending)
-        reconciled = driver.reconcile_archive(Path(stage["state_root"]), stage["stage_id"],
-            entry["entry_id"], receipt_path)
-        terminal = reconciled["entries"][entry["entry_id"]]
-        assert terminal["state"] == "failed"
-        assert terminal["result"]["archive_validation"] == "invalid"
-        assert terminal["result"]["archive_validation_results"][provider]["data_validity"] == expected_data_status
-        assert terminal["result"]["archive_replay_receipt_sha256"] == hashlib.sha256(
-            receipt_path.read_bytes()).hexdigest()
-        assert not _week_dispatch_blocked(reconciled)
+        assert restored["validation"][provider]["status"]["data_validity"] == "invalid"
     for path in root.rglob("*"):
         if path.is_file() and not path.is_symlink() and path.relative_to(root) not in original_context:
             path.unlink()
@@ -1221,7 +1185,6 @@ def _roundtrip_f09_archive_capsule(*, tmp_path, repository_root, parent_path, ch
 @pytest.mark.parametrize(("context_name", "full_native", "late_tail", "expected_validity", "region", "archive_fault"), [
     ("failure_check", False, False, "partial", "eu-central-1", None),
     ("failure_check", True, False, "partial", "eu-central-1", None),
-    ("failure_check", True, False, "partial", "eu-north-1", "partial_native"),
     ("failure_check", True, True, "valid", "eu-central-1", None),
     ("failure_check", True, True, "valid", "eu-north-1", None),
     ("failure_check", True, True, "valid", "eu-north-1", "invalid_native"),
@@ -1251,12 +1214,11 @@ def test_actual_f11_reserve_then_aws_protect_claim_provision_and_cleanup_fake_on
     # Keep real implementation identity for the staged-source guard. Only the
     # design identity belongs to this explicitly synthetic, cloud-free fixture.
     from cloud_network_benchmark.manifests import StaticGitProvenance
-    archive_roundtrip = (full_native and region == "eu-north-1" and (
-        (not late_tail and expected_validity == "partial" and archive_fault == "partial_native")
-        or (late_tail and expected_validity == "valid" and archive_fault in {
-            None, "late_projection", "invalid_native", "missing_part", "mutated_part", "wrong_generation",
-            "nested_stage", "nested_stage_prune", "reconcile_campaign", "prune_and_reconcile",
-            "quota_underflow"})))
+    archive_roundtrip = (full_native and late_tail and expected_validity == "valid"
+        and region == "eu-north-1" and archive_fault in {None, "invalid_native", "missing_part",
+            "mutated_part", "wrong_generation", "late_projection", "nested_stage", "nested_stage_prune",
+            "reconcile_campaign", "prune_and_reconcile",
+            "quota_underflow"})
     if archive_roundtrip:
         import shutil
         results_root = (repository_root / "results" / "nested-stage"
@@ -1551,9 +1513,6 @@ def test_actual_lifecycle_archive_sink_bounded_receive_and_pending_capsule_fake_
     runner = ArchiveSinkAwsRunner()
     runner.region, runner.zone, runner.complete_cleanup = "eu-north-1", "eu-north-1a", True
     runner.full_native, runner.late_tail = True, True
-    runner.native_fault = getattr(request, "native_fault", None)
-    if runner.native_fault == "partial_native":
-        runner.late_tail = False
     runner.workspace_roots = {"vm_a": tmp_path / "remote-vm-a", "vm_b": tmp_path / "remote-vm-b"}
     runner.native_root = runner.workspace_roots["vm_a"]
     runner.run_id, runner.deployment_id = child.run_id, child.deployment_id

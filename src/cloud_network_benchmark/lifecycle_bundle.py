@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -637,14 +638,26 @@ def bind_retrieved_acquisition_sources(*, value: ValidatorInput,
                 try:
                     row = sockperf_record(source, windows[0])
                     enabled = max(int(row["sender_enabled_ns"]), int(row["receiver_enabled_ns"]))
-                    # This is the requested lifecycle selection, not the
-                    # narrower native CSV filter support used by coverage.
-                    start_ns = enabled + 5_000_000_000
-                    requested_end_ns = start_ns + int(unit.measured_seconds) * 1_000_000_000
-                    end_ns = min(int(row["termination_ns"]), requested_end_ns)
-                    if end_ns <= start_ns:
-                        unavailable[source.log_artifact_id] = "idle warm-up selection has no positive verified native support"
+                    filter_start = int(row["native_filter_start_ns"])
+                    filter_end = int(row["native_filter_end_ns"])
+                    termination = int(row["termination_ns"])
+                    error_ms = mapping.estimated_error_ms.value
+                    if (isinstance(error_ms, bool) or not isinstance(error_ms, (int, float))
+                            or not math.isfinite(error_ms) or error_ms < 0):
+                        unavailable[source.log_artifact_id] = "idle native window requires a finite nonnegative source clock bound"
                         continue
+                    # Bound the fixed nominal window inside both the native
+                    # filter and its mapped UTC interval. The source clock
+                    # error is applied at both edges, so neither projected
+                    # endpoint relies on an uncertain portion of the filter.
+                    guard_ns = math.ceil(error_ms * 1_000_000)
+                    start_ns = max(enabled + 5_000_000_000, filter_start + guard_ns)
+                    requested_end_ns = start_ns + int(unit.measured_seconds) * 1_000_000_000
+                    safe_end_ns = min(termination, filter_end - guard_ns)
+                    if requested_end_ns > safe_end_ns:
+                        unavailable[source.log_artifact_id] = "idle native filter and clock bound cannot contain the full nominal measured window"
+                        continue
+                    end_ns = requested_end_ns
                     eligible.append((central_utc(mapping, start_ns), central_utc(mapping, end_ns)))
                 except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
                     unavailable[source.log_artifact_id] = f"idle warm-up source replay failed: {exc}"

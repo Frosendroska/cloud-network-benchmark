@@ -20,7 +20,7 @@ from . import terraform_plan as tp
 
 
 # SHA-256 of terraform_plan.py after the registered GCP placement-name contract.
-PINNED_VALIDATOR_SHA256 = "4532a7198dff4d370d15b83e65c472db7af4276d23481d3a5f171e118f581758"
+PINNED_VALIDATOR_SHA256 = "a866fbe14eec5a9fcfaeec2fa1f1d35dbac723425c89729a66d2d81aa557d748"
 
 
 def digest(data: bytes) -> str:

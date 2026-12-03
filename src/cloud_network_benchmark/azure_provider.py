@@ -99,6 +99,8 @@ class AzureRuntimeOptions(StrictModel):
     # transient and never replaces the original cap binding above.
     workflow_stage_deadline_monotonic: Optional[float] = Field(default=None, exclude=True)
     bounded_recovery_deadline_utc: Optional[datetime] = Field(default=None, exclude=True)
+    week_cleanup_deadline_monotonic: Optional[float] = Field(default=None, exclude=True)
+    week_cleanup_deadline_utc: Optional[datetime] = Field(default=None, exclude=True)
     admission_evidence: dict[str, Any]
     retry_end_at: datetime
     poll_seconds: int = Field(ge=1, le=300)
@@ -106,9 +108,11 @@ class AzureRuntimeOptions(StrictModel):
     expiry_cost_input: dict[str, Any]
     plan_review_timeout_seconds: int = Field(default=0, ge=0, le=600)
     plan_review_admission_path: Optional[Path] = Field(default=None, exclude_if=lambda value: value is None)
+    acceptance_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
+    week_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
     timing_profile: Optional[Literal["azure_exp901_sweden_acceptance_v1"]] = Field(
         default=None, exclude_if=lambda value: value is None)
-    workflow_profile: Optional[Literal["all_cloud_acceptance_v1", "all_cloud_calibration_v1", "all_cloud_failure_acceptance_v1"]] = Field(
+    workflow_profile: Optional[Literal["all_cloud_acceptance_v1", "all_cloud_calibration_v1", "all_cloud_failure_acceptance_v1", "diagnostic_day_26h_v1", "diagnostic_day_27h_v1"]] = Field(
         default=None, exclude_if=lambda value: value is None)
     cleanup_timing_path: Optional[Path] = Field(default=None, exclude_if=lambda value: value is None)
     cleanup_timing_active: bool = Field(default=False, exclude_if=lambda value: value is False)
@@ -318,9 +322,34 @@ def _validate_request(d: ProviderDeploymentInput, o: AzureRuntimeOptions, now: d
     if d.reservation.value.timing_profile != profile:
         raise ValueError("Azure reservation timing profile differs from deployment")
     workflow_profile=d.admission.workflow_profile
-    mode_cap=int(AdmissionRequirements.expected_for(d.mode,d.scenario,profile,workflow_profile)["lifetime_cap_seconds"])
-    if d.admission.lifetime_cap_seconds != mode_cap:
-        raise ValueError("admitted lifetime cap does not match the selected mode")
+    if o.week_plan_authority is not None:
+        week_ref = o.week_plan_authority
+        authority_path = Path(week_ref.get("path", ""))
+        try:
+            authority_bytes = authority_path.read_bytes()
+            authority_doc = json.loads(authority_bytes)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("approved WEEK authority is unavailable during Azure cap validation") from exc
+        authority_entry_id = week_ref.get("entry_id")
+        week_entry = next((row for row in authority_doc.get("campaign_entries", [])
+            if isinstance(row, dict) and row.get("entry_id") == authority_entry_id), None)
+        week_cap = week_ref.get("workflow_lifetime_cap_seconds")
+        if (authority_path.is_symlink()
+                or hashlib.sha256(authority_bytes).hexdigest() != week_ref.get("sha256")
+                or authority_doc.get("authority_type") != "paired-week-full-campaign-v2"
+                or authority_doc.get("approval_status") != "approved"
+                or authority_doc.get("workflow_lifetime_cap_seconds") != week_cap
+                or week_entry is None or week_entry.get("workflow_lifetime_cap_seconds") != week_cap
+                or "azure" not in week_entry.get("providers", [])
+                or week_entry.get("run_ids", {}).get("azure") != d.run_id
+                or type(week_cap) is not int or not 1200 <= week_cap <= 21600
+                or d.admission.lifetime_cap_seconds != week_cap):
+            raise ValueError("admitted WEEK cap does not match its exact approved original entry")
+        mode_cap = week_cap
+    else:
+        mode_cap=int(AdmissionRequirements.expected_for(d.mode,d.scenario,profile,workflow_profile)["lifetime_cap_seconds"])
+        if d.admission.lifetime_cap_seconds != mode_cap:
+            raise ValueError("admitted lifetime cap does not match the selected mode")
     if profile:
         from .admission import AZURE_EXP901_ALLOWANCE, AZURE_EXP901_PROVIDER_LEAD_SECONDS
         expected_allowance = {**AZURE_EXP901_ALLOWANCE,
@@ -923,6 +952,136 @@ def _workspace(o: AzureRuntimeOptions, d: ProviderDeploymentInput) -> tuple[Path
     return root, journal
 
 
+def _week_cleanup_window(deployment: ProviderDeploymentInput, options: AzureRuntimeOptions,
+                        journal: Path, state: dict[str, Any], *,
+                        invocation_start: float, invocation_utc: datetime,
+                        invocation_seconds: float, original_cap_deadline: float,
+                        clock: Callable[[], float]) -> tuple[float, datetime]:
+    """Persist and reuse the first normal-WEEK cleanup window in recovery.json."""
+    reservation = deployment.reservation.value
+    cap_expires_at = reservation.expires_at.value.astimezone(UTC)
+    identity = {"run_id": deployment.run_id, "deployment_id": deployment.deployment_id,
+        "reservation_id": reservation.reservation_id.value,
+        "config_sha256": deployment.config_sha256,
+        "cap_started_at": reservation.cap_started_at.value.isoformat(),
+        "cap_expires_at": cap_expires_at.isoformat(),
+        "original_deadline_monotonic": float(original_cap_deadline),
+        "cleanup_timeout_seconds": float(invocation_seconds),
+        "clock_identity": _clock_identity()}
+    if (state.get("run_id") != identity["run_id"]
+            or state.get("deployment_id") != identity["deployment_id"]
+            or state.get("reservation_id") != identity["reservation_id"]
+            or state.get("config_sha256") != identity["config_sha256"]
+            or state.get("cap_started_at") != identity["cap_started_at"]
+            or state.get("original_deadline_monotonic") != identity["original_deadline_monotonic"]):
+        raise ValueError("WEEK cleanup journal differs from its original deployment or cap")
+    window = state.get("week_cleanup_window")
+    if window is None:
+        prior_cleanup_failed = any(isinstance(item, dict) and item.get("category") == "azure_cleanup"
+            for item in state.get("failures", []))
+        prior_destroy_started = any(isinstance(item, dict)
+            and item.get("request", {}).get("action_type") in {
+                "pair_recovery_init", "pair_destroy", "expiry_recovery_init", "expiry_destroy"}
+            for item in state.get("actions", []))
+        if prior_cleanup_failed or prior_destroy_started:
+            # A pre-fix recovery journal has no durable first-window anchor.
+            # Never grant it a new extended cleanup window.
+            return float(invocation_start), invocation_utc.astimezone(UTC)
+        remaining = min(float(invocation_seconds),
+            float(original_cap_deadline) - float(invocation_start),
+            (cap_expires_at - invocation_utc.astimezone(UTC)).total_seconds())
+        deadline_monotonic = float(invocation_start) + max(0.0, remaining)
+        deadline_utc = min(invocation_utc.astimezone(UTC)
+            + timedelta(seconds=max(0.0, remaining)), cap_expires_at)
+        window = {"schema_version": 1, **identity,
+            "started_monotonic": float(invocation_start),
+            "started_utc": invocation_utc.astimezone(UTC).isoformat(),
+            "deadline_monotonic": deadline_monotonic,
+            "deadline_utc": deadline_utc.isoformat(),
+            "last_monotonic": float(invocation_start),
+            "last_utc": invocation_utc.astimezone(UTC).isoformat()}
+    else:
+        if not isinstance(window, dict) or window.get("schema_version") != 1:
+            raise ValueError("saved WEEK cleanup window is malformed")
+        expected = {key: value for key, value in identity.items() if key != "clock_identity"}
+        expected["schema_version"] = 1
+        if any(window.get(key) != value for key, value in expected.items()):
+            raise ValueError("saved WEEK cleanup window belongs to another attempt or original cap")
+        if window.get("sha256") != _profile_timing_digest(window):
+            raise ValueError("saved WEEK cleanup window checksum is invalid")
+        try:
+            started = float(window["started_monotonic"])
+            deadline_monotonic = float(window["deadline_monotonic"])
+            last_monotonic = float(window["last_monotonic"])
+            started_utc = datetime.fromisoformat(window["started_utc"])
+            deadline_utc = datetime.fromisoformat(window["deadline_utc"])
+            last_utc = datetime.fromisoformat(window["last_utc"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("saved WEEK cleanup window has invalid clock anchors") from exc
+        if (not all(isfinite(value) for value in (started, deadline_monotonic, last_monotonic))
+                or any(value.tzinfo is None or value.utcoffset() is None
+                    for value in (started_utc, deadline_utc, last_utc))):
+            raise ValueError("saved WEEK cleanup window has invalid clock anchors")
+        now_monotonic = float(clock())
+        now_utc = invocation_utc.astimezone(UTC)
+        if (window.get("clock_movement_detected") is True
+                or window.get("clock_identity") != identity["clock_identity"]
+                or now_monotonic < last_monotonic or now_utc < last_utc
+                or now_monotonic < started or now_utc < started_utc.astimezone(UTC)):
+            window["clock_movement_detected"] = True
+            window["deadline_monotonic"] = min(deadline_monotonic, now_monotonic)
+            window["deadline_utc"] = min(deadline_utc.astimezone(UTC), now_utc).isoformat()
+            window["sha256"] = _profile_timing_digest(window)
+            state["week_cleanup_window"] = window
+            _atomic_private(journal, state)
+            return float(window["deadline_monotonic"]), datetime.fromisoformat(window["deadline_utc"]).astimezone(UTC)
+        expected_deadline = started + max(0.0, min(float(invocation_seconds),
+            float(original_cap_deadline) - started,
+            (cap_expires_at - started_utc.astimezone(UTC)).total_seconds()))
+        expected_deadline_utc = min(started_utc.astimezone(UTC)
+            + timedelta(seconds=max(0.0, expected_deadline - started)), cap_expires_at)
+        if (abs(deadline_monotonic - expected_deadline) > 1e-6
+                or deadline_utc.astimezone(UTC) != expected_deadline_utc):
+            raise ValueError("saved WEEK cleanup window no longer matches its original bounded allowance")
+        window["last_monotonic"] = now_monotonic
+        window["last_utc"] = now_utc.isoformat()
+    window["sha256"] = _profile_timing_digest(window)
+    state["week_cleanup_window"] = window
+    _atomic_private(journal, state)
+    now_monotonic = float(clock())
+    now_utc = invocation_utc.astimezone(UTC)
+    utc_mapped_deadline = now_monotonic + max(0.0,
+        (datetime.fromisoformat(window["deadline_utc"]) - now_utc).total_seconds())
+    return min(float(window["deadline_monotonic"]), utc_mapped_deadline,
+        float(original_cap_deadline)), datetime.fromisoformat(window["deadline_utc"]).astimezone(UTC)
+
+
+def _finish_week_cleanup_window(journal: Path, *, clock: Callable[[], float],
+                                utc_now: Callable[[], datetime]) -> None:
+    """Persist the latest failed-cleanup clock sample without moving its cutoff."""
+    if not journal.is_file() or journal.is_symlink():
+        return
+    state = json.loads(journal.read_text(encoding="utf-8"))
+    window = state.get("week_cleanup_window")
+    if not isinstance(window, dict) or window.get("sha256") != _profile_timing_digest(window):
+        raise ValueError("WEEK cleanup window was lost or corrupted during cleanup")
+    now_monotonic = float(clock())
+    now_utc = utc_now().astimezone(UTC)
+    last_monotonic = float(window["last_monotonic"])
+    last_utc = datetime.fromisoformat(window["last_utc"])
+    if now_monotonic < last_monotonic or now_utc < last_utc:
+        window["clock_movement_detected"] = True
+        window["deadline_monotonic"] = min(float(window["deadline_monotonic"]), now_monotonic)
+        window["deadline_utc"] = min(datetime.fromisoformat(window["deadline_utc"]).astimezone(UTC),
+            now_utc).isoformat()
+    else:
+        window["last_monotonic"] = now_monotonic
+        window["last_utc"] = now_utc.isoformat()
+    window["sha256"] = _profile_timing_digest(window)
+    state["week_cleanup_window"] = window
+    _atomic_private(journal, state)
+
+
 def build_pair_inputs(deployment: ProviderDeploymentInput, options: AzureRuntimeOptions) -> dict[str, Any]:
     """Pure, strict scenario mapping for the Azure pair root."""
     reservation = deployment.reservation.value
@@ -1162,6 +1321,12 @@ def _command(runner: CommandRunner, options: AzureRuntimeOptions, root: Path, ar
         utc_remaining = (options.bounded_recovery_deadline_utc
             - _utc_from_clock(clock)().astimezone(UTC)).total_seconds()
         remaining = min(remaining, utc_remaining)
+    if options.week_cleanup_deadline_monotonic is not None:
+        remaining = min(remaining, options.week_cleanup_deadline_monotonic - clock())
+    if options.week_cleanup_deadline_utc is not None:
+        utc_remaining = (options.week_cleanup_deadline_utc
+            - _utc_from_clock(clock)().astimezone(UTC)).total_seconds()
+        remaining = min(remaining, utc_remaining)
     if options.cleanup_timing_active and options.cleanup_timing_phase == "routine":
         try:
             timing = json.loads(options.cleanup_timing_path.read_text(encoding="utf-8"))
@@ -1204,8 +1369,12 @@ def _command(runner: CommandRunner, options: AzureRuntimeOptions, root: Path, ar
     bounded_terraform_destroy = ("terraform" in argv[:1] and "destroy" in argv
         and action.endswith("_destroy") and options.cleanup_timing_active
         and options.cleanup_timing_phase in {"routine", "emergency"})
+    bounded_week_terraform_destroy = ("terraform" in argv[:1] and "destroy" in argv
+        and action.endswith("_destroy") and options.week_plan_authority is not None
+        and options.week_cleanup_deadline_monotonic is not None
+        and options.week_cleanup_deadline_utc is not None)
     req = CommandRequest(action_id=action_id or f"azure-{uuid.uuid4()}", action_type=action, argv=argv,
-        cwd=str(Path(__file__).resolve().parents[2]), timeout_seconds=(remaining if reviewed_apply or bounded_terraform_destroy else min(
+        cwd=str(Path(__file__).resolve().parents[2]), timeout_seconds=(remaining if reviewed_apply or bounded_terraform_destroy or bounded_week_terraform_destroy else min(
             options.command_timeout_seconds, 180.0 if options.timing_profile else options.command_timeout_seconds, remaining)),
         environment=environment, environment_classification="contains_secret_references", redactions=[options.authentication_reference, options.ssh_public_key, str(options.attempt_root)])
     def execute(req: CommandRequest) -> CommandResult:
@@ -1240,7 +1409,8 @@ def _command(runner: CommandRunner, options: AzureRuntimeOptions, root: Path, ar
         result = reviewed_apply(req, execute, review_seconds=options.plan_review_timeout_seconds,
             command_timeout_seconds=int(options.command_timeout_seconds),
             apply_timeout_seconds=apply_timeout_seconds, before_apply=before_apply,
-            review_admission_path=options.plan_review_admission_path)
+            review_admission_path=options.plan_review_admission_path,
+            machine_authority=(options.week_plan_authority or options.acceptance_plan_authority))
     else:
         result = execute(req)
     method_values=[argv[i+1] for i,value in enumerate(argv[:-1]) if value=="--method"]
@@ -3534,6 +3704,7 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
         evidence.extend(page_evidence)
     watcher_create = []
     watcher_completions = []
+    watcher_peer_updates = []
     peer_writes = {}
     for row in events:
         details = row.get("properties", {})
@@ -3575,6 +3746,10 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
             and isinstance(substatus, str) and substatus.lower() == "created"
             and str(details.get("statusCode", "")).lower() == "created"
             and str(raw_substatus.get("localizedValue", "")).lower() == "created (http status code: 201)")
+        is_watcher_peer_update = (watcher_write and status.lower() == "succeeded"
+            and isinstance(substatus, str) and substatus.lower() == "ok"
+            and str(details.get("statusCode", "")).lower() == "ok"
+            and str(raw_substatus.get("localizedValue", "")).lower() == "ok (http status code: 200)")
         blank_substatus = (raw_substatus in (None, "") or isinstance(raw_substatus, dict)
             and raw_substatus.get("value") in (None, "")
             and raw_substatus.get("localizedValue") in (None, ""))
@@ -3582,7 +3757,7 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
             and caller == expected_create_caller and blank_substatus
             and details.get("statusCode") in (None, ""))
         is_owned_write = is_owned_write and status.lower() == "succeeded"
-        if watcher_write and not is_watcher_create and not blank_watcher_completion:
+        if watcher_write and not is_watcher_create and not is_watcher_peer_update and not blank_watcher_completion:
             raise RuntimeError("successful Network Watcher write is not an exact HTTP 201 creation")
         if (is_watcher_create and caller != expected_create_caller) or (is_owned_write and caller != expected_owned_caller):
             raise RuntimeError("Azure Activity Log caller differs from the exact authorized principal")
@@ -3604,6 +3779,17 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
             if observed.tzinfo is None or not start < observed.astimezone(UTC) <= end:
                 raise RuntimeError("Network Watcher completion is outside the cohort baseline and cleanup window")
             watcher_completions.append((corr, observed.astimezone(UTC), caller))
+        elif is_watcher_peer_update:
+            timestamp = row.get("eventTimestamp")
+            try:
+                observed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except (AttributeError, ValueError) as exc:
+                raise RuntimeError("Network Watcher peer update timestamp is malformed") from exc
+            if observed.tzinfo is None or not start < observed.astimezone(UTC) <= end:
+                raise RuntimeError("Network Watcher peer update is outside the cohort baseline and cleanup window")
+            if caller != expected_create_caller:
+                raise RuntimeError("Network Watcher peer update caller differs from the exact authorized principal")
+            watcher_peer_updates.append((corr, observed.astimezone(UTC), caller))
         if is_owned_write:
             timestamp = row.get("eventTimestamp")
             try:
@@ -3620,6 +3806,8 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
     if (len(watcher_completions) > 1 or any(corr != correlation or caller != create_caller
             or completed_at <= created_at for corr, completed_at, caller in watcher_completions)):
         raise RuntimeError("Network Watcher blank completion is ambiguous or unbound to its exact creation")
+    if len(watcher_peer_updates) > 1:
+        raise RuntimeError("Network Watcher peer update is ambiguous")
     matches = [(run_id, writes) for (run_id, corr), writes in peer_writes.items() if corr == correlation]
     if len(matches) != 1:
         raise RuntimeError("Network Watcher creation correlation does not uniquely match owned NIC and VM writes")
@@ -3627,6 +3815,17 @@ def _azure_watcher_activity(deployment: ProviderDeploymentInput, options: AzureR
     if not (set(x.lower() for x in owner["nic_ids"]) & matches[0][1]
             and set(x.lower() for x in owner["vm_ids"]) & matches[0][1]):
         raise RuntimeError("Network Watcher creation correlation lacks both an owned NIC and VM write")
+    if watcher_peer_updates:
+        peer_corr, peer_at, _ = watcher_peer_updates[0]
+        if peer_at <= created_at or peer_corr == correlation:
+            raise RuntimeError("Network Watcher peer update is not a later distinct owner operation")
+        peer_matches = [(run_id, writes) for (run_id, corr), writes in peer_writes.items() if corr == peer_corr]
+        if len(peer_matches) != 1 or peer_matches[0][0] == owner["run_id"]:
+            raise RuntimeError("Network Watcher peer update does not uniquely bind the other approved owner")
+        peer_owner = next(item for item in owners if item["run_id"] == peer_matches[0][0])
+        if not (set(x.lower() for x in peer_owner["nic_ids"]) & peer_matches[0][1]
+                and set(x.lower() for x in peer_owner["vm_ids"]) & peer_matches[0][1]):
+            raise RuntimeError("Network Watcher peer update correlation lacks both the other owner's NIC and VM")
     return {"events": events, "correlation_id": correlation}, evidence
 
 
@@ -4072,6 +4271,7 @@ def register_expiry(deployment: ProviderDeploymentInput, request: ExpiryRequest,
 
 def _tf(root: Path, options: AzureRuntimeOptions, runner: CommandRunner, clock: Callable[[], float],
         workdir: str, *args: str, action: str,
+        action_id: str | None = None,
         apply_timeout_seconds: float | None = None,
         before_apply: Callable[[], float] | None = None) -> CommandResult:
     state = root / ("expiry.tfstate" if workdir.endswith("/expiry") else "pair.tfstate")
@@ -4081,8 +4281,50 @@ def _tf(root: Path, options: AzureRuntimeOptions, runner: CommandRunner, clock: 
         argv += [f"-state={state}"]
     if args and args[0] == "init":
         argv += [f"-backend-config=path={state}", "-lockfile=readonly"]
-    return _command(runner, options, root, argv, action, clock,
+    return _command(runner, options, root, argv, action, clock, action_id=action_id,
         apply_timeout_seconds=apply_timeout_seconds, before_apply=before_apply)
+
+
+def _expiry_destroy_retry_has_budget(options: AzureRuntimeOptions, clock: Callable[[], float],
+                                     utc_now: Callable[[], datetime], journal: Path,
+                                     expected_state: dict[str, Any]) -> bool:
+    """Require a full normal command allowance under every original cleanup bound."""
+    try:
+        current = json.loads(journal.read_text(encoding="utf-8"))
+        for key in ("run_id", "deployment_id", "config_sha256", "resource_group", "vm_ids",
+                    "terraform_inputs", "terraform_input_sha256"):
+            if current.get(key) != expected_state.get(key):
+                return False
+        expected_expiry = expected_state.get("expiry", {})
+        current_expiry = current.get("expiry", {})
+        for key in ("resource_group_id", "automation_account_id", "principal_id", "role_assignment_id",
+                    "role_definition_id", "job_schedule_id", "schedule", "runbook", "metadata"):
+            if current_expiry.get(key) != expected_expiry.get(key):
+                return False
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    required = float(options.command_timeout_seconds)
+    deadline = min(float(options.cap_deadline_monotonic),
+        float(options.workflow_stage_deadline_monotonic
+            if options.workflow_stage_deadline_monotonic is not None else options.cap_deadline_monotonic))
+    remaining = deadline - float(clock())
+    if options.bounded_recovery_deadline_utc is not None:
+        remaining = min(remaining, (options.bounded_recovery_deadline_utc
+            - utc_now().astimezone(UTC)).total_seconds())
+    if options.cleanup_timing_active and options.cleanup_timing_phase != "routine":
+        return False
+    if options.cleanup_timing_active:
+        try:
+            timing = json.loads(options.cleanup_timing_path.read_text(encoding="utf-8"))
+            mono = timing.get("routine_deadline_monotonic")
+            wall = timing.get("routine_deadline_utc")
+            if not isinstance(mono, (int, float)) or not isinstance(wall, str):
+                return False
+            remaining = min(remaining, float(mono) - float(clock()),
+                (datetime.fromisoformat(wall) - utc_now().astimezone(UTC)).total_seconds())
+        except (OSError, ValueError, TypeError):
+            return False
+    return remaining >= required
 
 
 def _key_material(text: str) -> str:
@@ -4432,10 +4674,12 @@ def _partial_empty_vm(role: str, reason: str) -> ProviderVmOutput:
 def _destroy_impl(deployment: ProviderDeploymentInput, options: AzureRuntimeOptions, runner: CommandRunner, *,
             clock: Callable[[],float], utc_now: Callable[[],datetime]) -> AzureCleanupResult:
     start=utc_now().astimezone(UTC)
+    original_cap_deadline = float(options.cap_deadline_monotonic)
     configured_timeout = float(deployment.cleanup_timeout_seconds or options.command_timeout_seconds)
     invocation_seconds=(min(300.0, configured_timeout) if deployment.admission.timing_profile
         else min(660.0, configured_timeout) if deployment.admission.workflow_profile else configured_timeout)
     invocation_start=float(clock())
+    invocation_utc=utc_now().astimezone(UTC)
     invocation_deadline, timing_state, timing_note = _begin_profile_cleanup(deployment, options,
         clock=clock, utc_now=utc_now, invocation_seconds=invocation_seconds)
     if _profile_name(deployment) and timing_state is not None and timing_note is None:
@@ -4465,6 +4709,29 @@ def _destroy_impl(deployment: ProviderDeploymentInput, options: AzureRuntimeOpti
     expected_vm_ids=[f"/subscriptions/{options.subscription_id}/resourceGroups/{_slug(deployment)}/providers/Microsoft.Compute/virtualMachines/{_slug(deployment)}-{role}" for role in ("a","b")]
     if state.get("vm_ids") != expected_vm_ids:
         raise ValueError("recovery journal contains foreign target identities; refusing cleanup")
+    if options.week_plan_authority is not None and _profile_name(deployment) is None:
+        # A retry reuses this first attempt's persisted WEEK cleanup window.
+        # It never starts another full configured cleanup interval.
+        try:
+            invocation_deadline, week_deadline_utc = _week_cleanup_window(deployment, options,
+                journal, state, invocation_start=invocation_start, invocation_utc=invocation_utc,
+                invocation_seconds=invocation_seconds, original_cap_deadline=original_cap_deadline,
+                clock=clock)
+        except (OSError, ValueError, PermissionError, KeyError, TypeError) as exc:
+            invocation_deadline = invocation_start
+            week_deadline_utc = invocation_utc
+            failures.append(FailureEvidence(category="azure_cleanup_window",
+                message=f"WEEK cleanup deadline state is unavailable ({type(exc).__name__})",
+                occurred_at=invocation_utc))
+        options = options.model_copy(update={
+            "week_cleanup_deadline_monotonic": invocation_deadline,
+            "week_cleanup_deadline_utc": week_deadline_utc,
+        })
+        state = json.loads(journal.read_text(encoding="utf-8"))
+    options = options.model_copy(update={"cap_deadline_monotonic": invocation_deadline,
+        "cleanup_timing_active": _profile_name(deployment) is not None and timing_state is not None,
+        "cleanup_timing_phase": ("emergency" if timing_note else "routine")
+            if _profile_name(deployment) else None})
     if (_profile_name(deployment) and timing_state
             and timing_state.get("absence_started_at") is not None
             and timing_note is None):
@@ -4612,7 +4879,33 @@ def _destroy_impl(deployment: ProviderDeploymentInput, options: AzureRuntimeOpti
         if any(prereq.get(key) for key in ("role_assignment_id", "role_definition_id", "principal_id")):
             _delete_owned_expiry_roles_before_terraform(runner, options, root, deployment, state, clock, actions)
         _tf(root,options,runner,clock,"terraform/azure/expiry","init","-input=false",action="expiry_recovery_init")
-        exp=_tf(root,options,runner,clock,"terraform/azure/expiry","destroy","-auto-approve","-input=false",f"-var-file={expiry_vars}",action="expiry_destroy")
+        try:
+            exp=_tf(root,options,runner,clock,"terraform/azure/expiry","destroy","-auto-approve","-input=false",
+                f"-var-file={expiry_vars}",action="expiry_destroy")
+        except RuntimeError as first_error:
+            first_message=str(first_error)
+            try:
+                saved_actions=json.loads(journal.read_text(encoding="utf-8")).get("actions",[])
+                receipt=saved_actions[-1]
+                failed_result=receipt.get("result",{})
+                definite_nonzero=(receipt.get("request",{}).get("action_type")=="expiry_destroy"
+                    and failed_result.get("outcome")=="failed"
+                    and type(failed_result.get("exit_code")) is int
+                    and failed_result["exit_code"]!=0
+                    and failed_result.get("action_id")==receipt.get("request",{}).get("action_id"))
+            except (OSError,ValueError,TypeError,AttributeError,IndexError):
+                definite_nonzero=False
+            # Only a completed nonzero Terraform result is retryable. Timeout,
+            # unknown execution, changed ownership and expired timing remain closed.
+            if (not definite_nonzero or "expiry_destroy failed with failed:" not in first_message
+                    or not _expiry_destroy_retry_has_budget(options,clock,utc_now,journal,state)):
+                raise
+            actions.append(failed_result)
+            retry_id=f"azure-{uuid.uuid4()}"
+            while retry_id==receipt["request"]["action_id"]:
+                retry_id=f"azure-{uuid.uuid4()}"
+            exp=_tf(root,options,runner,clock,"terraform/azure/expiry","destroy","-auto-approve","-input=false",
+                f"-var-file={expiry_vars}",action="expiry_destroy",action_id=retry_id)
         actions.append(_safe_cleanup_action(options,exp))
         if account and parent_exists:
             account_absence=_command(runner,options,root,["az","resource","show","--ids",account,"--output","json"],
@@ -4681,12 +4974,30 @@ def _destroy_impl(deployment: ProviderDeploymentInput, options: AzureRuntimeOpti
             if timing_state is not None:
                 timing_state = _finish_profile_timing(options, clock=clock, utc_now=utc_now, absence_verified=True)
         shutil.rmtree(root)
+        # The earlier ARM snapshot above is intentionally retained in the
+        # cleanup action trace, but its `resources` list can include owned
+        # expiry-support objects that were removed by the later, exact absence
+        # checks. For an authority-bound WEEK cleanup, expose terminal
+        # remaining resources (none) rather than that historical pre-teardown
+        # inventory to the lifecycle's typed-success gate. The profile path
+        # already clears this list after its independent absence proof.
+        if options.week_plan_authority is not None:
+            resources = []
         cleanup=CleanupState.SUCCEEDED; blocked=False
     except Exception as exc:
         failures.append(FailureEvidence(category="azure_cleanup",message=_redact(options,exc)[:1000],occurred_at=utc_now()))
         state=json.loads(journal.read_text(encoding="utf-8"))
         state["failures"].append({"category":"azure_cleanup","message":_redact(options,exc)[:1000]}); _atomic_private(journal,state)
         cleanup=CleanupState.FAILED; blocked=True
+    if (cleanup != CleanupState.SUCCEEDED and options.week_plan_authority is not None
+            and _profile_name(deployment) is None
+            and options.week_cleanup_deadline_monotonic is not None):
+        try:
+            _finish_week_cleanup_window(journal, clock=clock, utc_now=utc_now)
+        except (OSError, ValueError, PermissionError, KeyError, TypeError) as exc:
+            failures.append(FailureEvidence(category="azure_cleanup_window",
+                message=f"WEEK cleanup deadline state could not be advanced ({type(exc).__name__})",
+                occurred_at=utc_now()))
     if _profile_name(deployment) and timing_state is not None:
         timing_state = _finish_profile_timing(options, clock=clock, utc_now=utc_now,
             absence_verified=cleanup == CleanupState.SUCCEEDED)

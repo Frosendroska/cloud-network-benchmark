@@ -14,7 +14,27 @@ import shutil
 import sys
 from typing import Any, Mapping, Sequence
 
-from .closed_archive import create_closed_archive, projected_archive_upper_bound, _safe_files
+from .closed_archive import (create_closed_archive, projected_archive_upper_bound,
+    _safe_files, _safe_selected_files)
+
+
+class GuestArchiveCommandFailure(RuntimeError):
+    """Failed guest CLI result with its bounded, scrubbed command evidence."""
+
+    def __init__(self, role: str, action: Mapping[str, Any]):
+        result = action.get("result", {})
+        self.actions = [dict(action)]
+        self.role = role
+        self.exit_code = result.get("exit_code")
+        super().__init__(f"guest archive creation failed for {role} (exit {self.exit_code})")
+
+
+def _bounded_command_text(value: str, limit: int = 4096) -> str:
+    """Keep diagnostic text printable and small before it enters durable evidence."""
+    cleaned = "".join(char for char in value if char in "\n\r\t" or " " <= char <= "~")
+    if len(cleaned) > limit:
+        return cleaned[:limit] + "...[truncated]"
+    return cleaned
 
 
 def create_guest_archive(source: Path, destination: Path, *, maximum_part_bytes: int,
@@ -29,14 +49,16 @@ def create_guest_archive(source: Path, destination: Path, *, maximum_part_bytes:
     destination_real = destination.absolute()
     if source_real == destination_real or source_real in destination_real.parents:
         raise ValueError("guest archive must not be created inside the native source tree")
-    rows = _safe_files(source_real)
-    source_by_name = {row[0]: row for row in rows}
-    expected = ([{"path": row[0], "size_bytes": row[2], "sha256": row[3]} for row in rows]
-        if expected_inventory is None else list(expected_inventory))
+    expected = (None if expected_inventory is None else list(expected_inventory))
+    if expected is None:
+        rows = _safe_files(source_real)
+        expected = [{"path": row[0], "size_bytes": row[2], "sha256": row[3]} for row in rows]
     if (not expected or any(not isinstance(row, Mapping)
             or set(row) != {"path", "size_bytes", "sha256"} for row in expected)
             or len({row["path"] for row in expected}) != len(expected)):
         raise ValueError("closed native inventory must be a nonempty unique file list")
+    rows = _safe_selected_files(source_real, [row["path"] for row in expected])
+    source_by_name = {row[0]: row for row in rows}
     selected = []
     for row in sorted(expected, key=lambda value: value["path"]):
         actual = source_by_name.get(row["path"])
@@ -52,8 +74,8 @@ def create_guest_archive(source: Path, destination: Path, *, maximum_part_bytes:
         minimum_source_headroom_bytes=minimum_free_bytes,
         include_files=[row["path"] for row in selected])
     current = {row[0]: {"path": row[0], "size_bytes": row[2], "sha256": row[3]}
-        for row in _safe_files(source_real)}
-    if [current[name] for name in sorted(current) if name in {row["path"] for row in selected}] != selected:
+        for row in _safe_selected_files(source_real, [row["path"] for row in selected])}
+    if [current[name] for name in sorted(current)] != selected:
         raise ValueError("selected guest source inventory changed during archive creation")
     return manifest
 
@@ -151,7 +173,10 @@ def create_remote_guest_archive(connection: Any, *, role: str, source_directory:
     result = _execute(runner, request)
     action = _action(request.action_id, request.action_type, vm, request, result)
     if result.outcome != CommandOutcome.SUCCEEDED:
-        raise RuntimeError(f"guest archive creation failed for {role}")
+        evidence = action.model_dump(mode="json")
+        evidence["result"]["stdout"] = _bounded_command_text(evidence["result"].get("stdout", ""))
+        evidence["result"]["stderr"] = _bounded_command_text(evidence["result"].get("stderr", ""))
+        raise GuestArchiveCommandFailure(role, evidence)
     try:
         manifest = json.loads(result.stdout.strip().splitlines()[-1])
         files = manifest["files"]
@@ -173,5 +198,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (OSError, ValueError) as exc:
-        print(f"guest archive failed: {type(exc).__name__}", file=sys.stderr)
+        print(f"guest archive failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         raise SystemExit(2)

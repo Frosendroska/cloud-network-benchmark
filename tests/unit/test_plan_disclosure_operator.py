@@ -14,7 +14,7 @@ import pytest
 from cloud_network_benchmark import plan_disclosure
 from cloud_network_benchmark.terraform_plan import PlanReviewError
 
-from tests.unit.test_terraform_plan_review import ROOT, plan_document, scope
+from tests.unit.test_terraform_plan_review import ROOT, plan_document, request, scope
 
 
 def _request(attempt: Path, name: str, variables: dict | None = None,
@@ -301,6 +301,75 @@ def test_watcher_discovers_nested_aws_safety_request_under_late_provider_root(tm
     assert str(request.parent) in output
     assert "human_review_required=true" in output
     assert not (request.parent / "operator-review.json").exists()
+
+
+def test_joined_aws_watcher_disclosure_receipt_and_saved_apply_boundary(tmp_path, monkeypatch, capsys):
+    """Exercise the producer, watcher, full disclosure, typed receipt, and fake apply together."""
+    from scripts import watch_plan_review
+
+    attempt_root = tmp_path / "owned-attempt"
+    attempt_root.mkdir(mode=0o700)
+    producer_request, runner = request(attempt_root, provider="aws", root="safety")
+    owned_root = Path(producer_request.cwd)
+    provider_root = Path(next(arg.split("=", 1)[1] for arg in producer_request.argv
+                              if arg.startswith("-chdir=")))
+    assert provider_root.name == "safety" and provider_root.parent.name == "aws"
+    checkpoint = tmp_path / "checkpoint"
+    original_cutoff = time.time() + 120
+    watch_ready = Event()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        watcher = pool.submit(watch_plan_review.watch, [owned_root], checkpoint,
+                              original_cutoff, on_ready=watch_ready.set)
+        assert watch_ready.wait(timeout=2)
+        await_review = plan_disclosure.tp.await_review
+
+        def inspect_via_exact_manual_receipt(directory, binding, deadline):
+            assert binding["review_window_seconds"] == 120
+            assert abs(binding["review_deadline_utc_epoch"] - time.time()) <= 120
+            disclosed = watcher.result(timeout=10)
+            assert disclosed == checkpoint / binding["action_id"]
+            manifest = json.loads((checkpoint / "manifest.json").read_bytes())
+            entry = manifest["entries"][0]
+            assert entry["review_directory"] == str(directory)
+            assert entry["provider"] == provider_root.parent.name
+            assert entry["root"] == str(provider_root)
+            assert entry["lossless"] is True
+            assert entry["section_count"] > 0
+            request_path = directory / "review-request.json"
+            request_hash = hashlib.sha256(request_path.read_bytes()).hexdigest()
+            assert plan_disclosure.tp.main([
+                str(directory), "--request-sha256", request_hash,
+                "--reviewer", "offline full-plan reviewer",
+                "--inspection", "inspected every disclosed section and approved the exact AWS scope",
+                "--deadline-utc-epoch", str(binding["review_deadline_utc_epoch"]),
+            ]) == 0
+            return await_review(directory, binding, deadline)
+
+        monkeypatch.setattr(plan_disclosure.tp, "await_review", inspect_via_exact_manual_receipt)
+        result = plan_disclosure.tp.reviewed_apply(
+            producer_request, runner.run, review_seconds=120, command_timeout_seconds=120)
+        assert result.outcome == "succeeded"
+        assert ["apply" in call.argv for call in runner.requests].count(True) == 1
+        apply_call = runner.requests[-1]
+        saved_binary = Path(apply_call.argv[-1])
+        assert saved_binary.is_file()
+        assert saved_binary == Path(next(arg.split("=", 1)[1] for arg in runner.requests[0].argv
+                                         if arg.startswith("-out=")))
+    output = capsys.readouterr().out
+    assert "human_review_required=true" in output
+    assert "terraform_plan" in output
+
+    invalid_root = tmp_path / "invalid-attempt"
+    invalid_root.mkdir(mode=0o700)
+    invalid_request, invalid_runner = request(invalid_root, provider="aws", root="safety")
+    expiry_role = next(row for row in invalid_runner.document["resource_changes"]
+                       if row["address"] == "aws_iam_role.expiry")
+    expiry_role["change"]["after"]["name"] = "out-of-scope-role"
+    with pytest.raises(PlanReviewError, match="expiry role name"):
+        plan_disclosure.tp.reviewed_apply(
+            invalid_request, invalid_runner.run, review_seconds=120, command_timeout_seconds=120)
+    assert not any("apply" in call.argv for call in invalid_runner.requests)
 
 
 @pytest.mark.parametrize(("provider", "root_name"), [("aws", "safety"), ("gcp", "protection")])

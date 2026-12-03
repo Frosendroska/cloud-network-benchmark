@@ -154,7 +154,7 @@ def test_operational_evidence_tampering_fails_bundle_import(tmp_path, mutation):
         if tool == "iperf3":
             if mutation == "source": data["archive_sha256"] = "f"*64
             elif mutation == "patch": data["patch_sha256"] = "f"*64
-            elif mutation == "builder_head_old": data["framework_head"] = "31cb271998fc01c7449318d8fc49d67bdd452d90"
+            elif mutation == "builder_head_old": data["framework_head"] = "edd0d853381d561ae68e21fd4e7f891e8e148720"
             elif mutation == "builder_head_fabricated": data["framework_head"] = "f"*40
             elif mutation == "compiler": data["target_triples"]["c++"]["stdout"] = "aarch64-linux-gnu"
             elif mutation == "target": data["target_os_release"] = 'ID=ubuntu\nVERSION_ID="22.04"\n'
@@ -972,6 +972,7 @@ def test_prebuilt_bootstrap_timeout_keeps_both_role_evidence_and_cancels_followu
     from cloud_network_benchmark.access import RemoteDeadline
     from cloud_network_benchmark.bootstrap import run_bootstrap
     from cloud_network_benchmark.contracts.execution import CommandResult
+    from cloud_network_benchmark.contracts.execution import SubprocessCommandRunner
     from tests.fixtures.f02r.support import connection, result
 
     sources, bundle, declared = make_bundle(tmp_path)
@@ -1003,17 +1004,21 @@ def test_prebuilt_bootstrap_timeout_keeps_both_role_evidence_and_cancels_followu
                     stdout="Hit: regional archive\\nIgn: security.ubuntu.com noble-security\\n", stderr="")
             raise AssertionError("unexpected follow-up after package timeout: " + request.action_id)
 
-    runner = Runner()
+    from cloud_network_benchmark.lifecycle_cli import CountingRunner
+    assert CountingRunner(SubprocessCommandRunner()).supports_concurrent_commands
+    assert not CountingRunner(object()).supports_concurrent_commands
+    delegate = Runner()
+    runner = CountingRunner(delegate)
     outcome = run_bootstrap(c, config, runner, deadline=deadline, clock=lambda: 100)
-    package_ids = {request.action_id for request in runner.requests if request.action_id.endswith("prebuilt-packages")}
+    package_ids = {request.action_id for request in delegate.requests if request.action_id.endswith("prebuilt-packages")}
     assert package_ids == {"f02r-vm_a-prebuilt-packages", "f02r-vm_b-prebuilt-packages"}
     assert not outcome.succeeded and outcome.failure.category == "prebuilt_package_setup_failed"
     evidence_ids = {item.action_id for item in outcome.actions}
     assert package_ids <= evidence_ids
     assert not any(item.action_type == "scp" for item in outcome.actions)
     assert not outcome.builds and not outcome.listeners
-    assert all("apt-get update" not in " ".join(request.argv) for request in runner.requests)
-    package_request = next(request for request in runner.requests if request.action_id.endswith("prebuilt-packages"))
+    assert all("apt-get update" not in " ".join(request.argv) for request in delegate.requests)
+    package_request = next(request for request in delegate.requests if request.action_id.endswith("prebuilt-packages"))
     assert package_request.timeout_seconds == 90
     command = package_request.argv[-1]
     assert command.startswith("sudo python3 -u -c ")

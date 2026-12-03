@@ -228,9 +228,14 @@ def _sync_manifest(*, parent_path: Path, child_path: Path, root: Path, child: An
                     prepare_evidence = _prepare_failure_projection(child.run_id, provider, prepare_outcome)
                 else:
                     prepare_evidence = None
+                from .lifecycle_cli import _close_failure_projection
+                close_evidence = _close_failure_projection(child.run_id, provider,
+                    result.values.get("close"))
                 failure = _failure(cause, observed_at, "lifecycle_failure",
                     details=({"prepare_failure_evidence": prepare_evidence}
-                        if prepare_evidence is not None else {}))
+                        if prepare_evidence is not None else {})
+                        | ({"close_failure_evidence": close_evidence}
+                            if close_evidence is not None else {}))
             if observed_failure is not None:
                 observed_at = observed_failure.occurred_at
             # Replayed lifecycle evidence describes the original outcome, while

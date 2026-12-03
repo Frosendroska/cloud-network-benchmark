@@ -30,6 +30,8 @@ class GuestRuntimeEvidence:
     pydantic_version: str
     yaml_version: str
     actions: tuple[Any, ...]
+    initialization_revision: str | None = None
+    transition_plan_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,8 @@ class RemoteFileInventory:
 
 def stage_guest_runtime(connection: Any, *, source_root: Path, source_revision: str,
                         remote_root: str, runner: Any, deadline: Any,
+                        initialization_revision: str | None = None,
+                        transition_plan_sha256: str | None = None,
                         clock: Callable[[], float] = __import__("time").monotonic) -> GuestRuntimeEvidence:
     """Stage the exact package source on A and verify its private venv.
 
@@ -187,7 +191,8 @@ def stage_guest_runtime(connection: Any, *, source_root: Path, source_revision: 
         if pydantic_major < 2:
             raise ValueError("guest Pydantic must satisfy the package's Pydantic >=2 requirement")
         return GuestRuntimeEvidence(source_revision, package_digest, archive_digest, runtime,
-            python_version, pydantic_version, yaml_version, tuple(actions))
+            python_version, pydantic_version, yaml_version, tuple(actions),
+            initialization_revision, transition_plan_sha256)
 
 
 def _deployment_with(deployment: ProviderDeploymentInput, *, reservation: Any = None, expiry: Any = None) -> ProviderDeploymentInput:
@@ -215,6 +220,8 @@ class RemoteStages:
 def prepare_remote_pair(connection: Any, *, bootstrap_config: Any, readiness_config: Any,
                          runner: Any, deadline: Any, source_root: Path,
                          source_revision: str, remote_root: str,
+                         initialization_revision: str | None = None,
+                         transition_plan_sha256: str | None = None,
                          clock: Callable[[], float] = __import__("time").monotonic):
     """Run the existing paired bootstrap/readiness and A-local source preparation.
 
@@ -235,16 +242,31 @@ def prepare_remote_pair(connection: Any, *, bootstrap_config: Any, readiness_con
             {"bootstrap": prepared, "readiness": readiness})
     guest = stage_guest_runtime(connection, source_root=source_root,
         source_revision=source_revision, remote_root=remote_root, runner=runner,
-        deadline=deadline, clock=clock)
+        deadline=deadline, initialization_revision=initialization_revision,
+        transition_plan_sha256=transition_plan_sha256, clock=clock)
     return ProviderStageOutcome("prepare", True,
         {"bootstrap": prepared, "readiness": readiness, "guest_runtime": guest})
+
+
+def _compact_successful_day_poll(result: Any, *, progress_sha256: str) -> Any:
+    """Bound durable successful DAY poll evidence without changing live progress."""
+    raw = result.stdout.encode("utf-8")
+    status_line = next((line for line in result.stdout.splitlines()
+        if line.startswith("CNB_STATUS=")), "")
+    evidence = {"original_stdout_bytes": len(raw),
+        "original_stdout_sha256": hashlib.sha256(raw).hexdigest(),
+        "observer_progress_sha256": progress_sha256}
+    compact = status_line + "\nCNB_OBSERVER_PROGRESS_EVIDENCE=" + json.dumps(
+        evidence, sort_keys=True, separators=(",", ":")) + "\n"
+    return result.model_copy(update={"stdout": compact})
 
 
 def run_remote_f03(connection: Any, request: Any, *, runner: Any, runtime: GuestRuntimeEvidence,
                    deadline: Any, clock: Callable[[], float] = __import__("time").monotonic,
                    cancel_event: Any = None, sleep: Callable[[float], None] = __import__("time").sleep,
                    on_process_record: Callable[[dict[str, Any]], None] | None = None,
-                   on_observer_progress: Callable[[dict[str, Any]], None] | None = None) -> RemoteGuestExecution:
+                   on_observer_progress: Callable[[dict[str, Any]], None] | None = None,
+                   on_day_checkpoint: Callable[[dict[str, Any]], None] | None = None) -> RemoteGuestExecution:
     """Run the existing F03 entry on VM A and strictly retrieve its outcome.
 
     Request and response files use unique per-invocation names under the
@@ -390,6 +412,11 @@ def run_remote_f03(connection: Any, request: Any, *, runner: Any, runtime: Guest
             status = None
             stage = "guest status polling"
             observer_progress_sha256 = None
+            latest_progress = None
+            # The checkpointed 27-hour DAY carries an expanding command journal
+            # in each authenticated status response. Bound that control traffic
+            # without changing the continuous guest workload or legacy polling.
+            progress_poll_seconds = 5.0 if on_day_checkpoint is not None else 0.25
             while status is None:
                 remaining = deadline.remaining(clock)
                 if remaining <= 0:
@@ -417,7 +444,8 @@ def run_remote_f03(connection: Any, request: Any, *, runner: Any, runtime: Guest
                     legacy_line = next((line for line in lines if line == "running" or line == "absent"
                                         or line.startswith("exited ")), "")
                     status_line = ("CNB_STATUS=" + legacy_line) if legacy_line else ""
-                if on_observer_progress is not None:
+                valid_progress_sha256 = None
+                if on_observer_progress is not None or on_day_checkpoint is not None:
                     progress_line = next((line for line in lines if line.startswith("CNB_OBSERVER_PROGRESS=")), None)
                     if progress_line is not None:
                         progress_bytes = progress_line.removeprefix("CNB_OBSERVER_PROGRESS=").encode("utf-8")
@@ -428,9 +456,25 @@ def run_remote_f03(connection: Any, request: Any, *, runner: Any, runtime: Guest
                             raise ValueError("VM-A observer progress record is malformed") from exc
                         from .observer_publisher import validate_guest_progress
                         progress = validate_guest_progress(progress, deployment_id=connection.deployment_id)
+                        latest_progress = progress
+                        valid_progress_sha256 = progress_sha256
                         if progress_sha256 != observer_progress_sha256:
-                            on_observer_progress(progress)
+                            if on_observer_progress is not None:
+                                on_observer_progress(progress)
                             observer_progress_sha256 = progress_sha256
+                if (on_day_checkpoint is not None and valid_progress_sha256 is not None
+                        and (status_line in {"CNB_STATUS=running", "CNB_STATUS=absent"}
+                            or re.fullmatch(r"CNB_STATUS=exited [0-9]+", status_line))):
+                    compact_result = _compact_successful_day_poll(
+                        poll_result, progress_sha256=valid_progress_sha256)
+                    actions[-1] = _action(poll.action_id, poll.action_type, vm, poll, compact_result)
+                if on_day_checkpoint is not None and latest_progress is not None:
+                    try:
+                        on_day_checkpoint(latest_progress)
+                    except Exception:
+                        # Checkpoint failure is evidence of unavailable recovery,
+                        # not a reason to stop the single continuous TCP process.
+                        pass
                 if status_line.startswith("CNB_STATUS=exited "):
                     code = status_line.removeprefix("CNB_STATUS=exited ").strip()
                     if not code.isdigit():
@@ -442,7 +486,7 @@ def run_remote_f03(connection: Any, request: Any, *, runner: Any, runtime: Guest
                             process_path=str(process_path), runner=runner, deadline=deadline, clock=clock, actions=actions)
                         return interrupted_execution(f"controller cancellation; {cancellation_status}",
                             retrieve=cancellation_status == "process_group_stopped", preserve_cleanup=True)
-                    sleep(min(0.25, remaining))
+                    sleep(min(progress_poll_seconds, remaining))
                 else:
                     raise RuntimeError("VM-A F03 process disappeared without an authenticated terminal status")
             if status != 0:
@@ -743,6 +787,19 @@ def stop_remote_diagnostics(connection: Any, process: RemoteDiagnosticsProcess, 
         outcome, (*process.actions, *actions), tuple(failures))
 
 
+def _systemd_exact_unit_not_loaded(result: Any, unit: str) -> bool:
+    """Recognize only systemctl's exact missing transient-unit response."""
+    from .contracts.common import CommandOutcome
+
+    if (getattr(result, "outcome", None) != CommandOutcome.FAILED
+            or type(getattr(result, "exit_code", None)) is not int
+            or result.exit_code == 0 or getattr(result, "stdout", None) != ""):
+        return False
+    canonical = unit if unit.endswith(".service") else f"{unit}.service"
+    expected = f"Failed to stop {canonical}: Unit {canonical} not loaded."
+    return getattr(result, "stderr", None) in {expected, expected + "\n", expected + "\r\n"}
+
+
 def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
         expected_listeners: Any = (),
         clock: Callable[[], float] = __import__("time").monotonic) -> RemoteListenerClosure:
@@ -802,7 +859,8 @@ def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
             min(connection.timeouts.command_seconds, remaining))
         result = _execute(runner, stop)
         actions.append(_action(stop.action_id, stop.action_type, vm, stop, result))
-        if result.outcome != CommandOutcome.SUCCEEDED:
+        unit_not_loaded = _systemd_exact_unit_not_loaded(result, unit)
+        if result.outcome != CommandOutcome.SUCCEEDED and not unit_not_loaded:
             failures.append(f"{tool} listener stop command failed")
         remaining = deadline.remaining(clock, cleanup=True)
         if remaining <= 0:
@@ -827,6 +885,9 @@ def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
         if not terminal_shape:
             failures.append(f"{tool} listener is not observed terminal with MainPID=0")
             continue
+        if unit_not_loaded and not (load_state == "not-found" and active_state == "inactive"):
+            failures.append(f"{tool} listener stop command failed")
+            continue
         raw_time = fields.get("InactiveEnterTimestamp", "").strip()
         observed = None
         if raw_time:
@@ -850,7 +911,7 @@ def stop_vm_b_listeners(connection: Any, *, runner: Any, deadline: Any,
             observations[tool]["closed_at_utc"] = observed.isoformat()
             observations[tool]["closure_timestamp_basis"] = "systemd_inactive_enter_timestamp"
             continue
-        if result.outcome != CommandOutcome.SUCCEEDED:
+        if result.outcome != CommandOutcome.SUCCEEDED and not unit_not_loaded:
             continue
         saved = expected_by_tool.get(tool)
         saved_identity_ok = (saved is not None and getattr(saved, "role", None) == "vm_b"

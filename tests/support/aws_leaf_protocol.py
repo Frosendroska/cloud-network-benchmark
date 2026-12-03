@@ -50,6 +50,7 @@ class AwsLeafProtocol:
         self._source.complete_cleanup = True
         self._source.driver = context.driver
         self._source.deployment = context.deployment
+        self._account_id = str(context.driver.settings.account_id)
         self._source.clock = type("ClockView", (), {"utc_now": staticmethod(context.clock)})()
         # The existing low-level responder defaults to Frankfurt. Bind its
         # provider readbacks to this actual observed deployment instead.
@@ -59,6 +60,7 @@ class AwsLeafProtocol:
         self._plans: dict[str, tuple[Path, str, dict]] = {}
         self._pair_variables_binding: tuple[Path, str] | None = None
         self._expiry_starts: dict[str, dict] = {}
+        self._expiry_role_boundaries: dict[str, tuple[str, str | None, str]] = {}
 
     @staticmethod
     def _plan_for(root: Path, variables: dict) -> dict:
@@ -97,6 +99,16 @@ class AwsLeafProtocol:
                      "ec2:ResourceTag/cnb_deployment_id": variables["deployment_id"]}}}]}
             resources["aws_iam_role.expiry"]["assume_role_policy"] = json.dumps(trust)
             resources["aws_iam_role_policy.expiry"]["policy"] = json.dumps(stop_policy)
+            # Bind the optional boundary from the exact production tfvars.
+            # The generic scope fixture predates this source-bound setting;
+            # omitting it would make the fake saved plan differ from the
+            # approved AWS expiry configuration.
+            if "expiry_role_permissions_boundary_arn" in variables:
+                boundary = variables["expiry_role_permissions_boundary_arn"]
+                resources["aws_iam_role.expiry"]["permissions_boundary"] = boundary
+                resources["aws_iam_role.expiry"]["tags"] = ({} if boundary is None else {
+                    "cnb_run_id": variables["run_id"],
+                    "cnb_deployment_id": variables["deployment_id"]})
             digest = hashlib.sha256(
                 f"{variables['run_id']}:{variables['deployment_id']}:{variables['region']}".encode()
             ).hexdigest()[:24]
@@ -124,6 +136,12 @@ class AwsLeafProtocol:
 
     def run(self, request: CommandRequest) -> CommandResult:
         executable = Path(request.argv[0]).name if request.argv else ""
+        if (executable == "aws" and len(request.argv) >= 3
+                and request.argv[1:3] == ["sts", "get-caller-identity"]):
+            now = self.context.clock()
+            return CommandResult(action_id=request.action_id, outcome="succeeded",
+                started_at=now, finished_at=now, duration_seconds=0.0, exit_code=0,
+                stdout=json.dumps({"Account": self._account_id}, sort_keys=True), stderr="")
         aws_control = (request.action_id.startswith("aws-") and (
             (executable == "aws" and not any(Path(token).name == "terraform" for token in request.argv))
             or (request.action_id.startswith("aws-host-keyscan-") and executable == "ssh-keyscan")
@@ -157,8 +175,94 @@ class AwsLeafProtocol:
             self._expiry_starts[region] = {"execution_id": execution_id,
                 "document_name": argument("--document-name"),
                 "document_version": argument("--document-version"),
-                "parameters": parameters}
+                "parameters": parameters, "cancelled": False}
             return result
+        if request.action_id.startswith(("aws-expiry-read-terminal-",
+                "aws-expiry-confirm-cancel-")):
+            prefix = ("aws-expiry-read-terminal-" if request.action_id.startswith(
+                "aws-expiry-read-terminal-") else "aws-expiry-confirm-cancel-")
+            region = request.action_id.removeprefix(prefix)
+            started = self._expiry_starts.get(region)
+            argv = request.argv
+            if (started is None or len(argv) < 4
+                    or Path(argv[0]).name != "aws"
+                    or argv[1:3] != ["ssm", "get-automation-execution"]
+                    or "--automation-execution-id" not in argv):
+                raise ValueError("AWS terminal readback has no matching actual start request")
+            execution_id = argv[argv.index("--automation-execution-id") + 1]
+            if execution_id != started["execution_id"]:
+                raise ValueError("AWS terminal readback execution differs from its actual start")
+            cancelled = prefix == "aws-expiry-confirm-cancel-"
+            if cancelled and not started["cancelled"]:
+                raise ValueError("AWS cancellation readback has no matching actual cancel request")
+            timestamp = started["parameters"]["ExpiryTriggerUtc"][0]
+            output = {"AutomationExecutionId": started["execution_id"],
+                "DocumentName": started["document_name"],
+                "DocumentVersion": started["document_version"],
+                "AutomationExecutionStatus": "Cancelled" if cancelled else "InProgress",
+                "CurrentAction": "aws:sleep", "CurrentStepName": "waitUntilExpiry",
+                "Parameters": started["parameters"], "StepExecutionsTruncated": False,
+                "StepExecutions": [{"StepName": "waitUntilExpiry", "Action": "aws:sleep",
+                    "StepStatus": "Cancelled" if cancelled else "InProgress",
+                    "Inputs": {"Timestamp": timestamp}}]}
+            now = self.context.clock()
+            return CommandResult(action_id=request.action_id, outcome="succeeded",
+                started_at=now, finished_at=now, duration_seconds=0.0, exit_code=0,
+                stdout=json.dumps({"AutomationExecution": output}, sort_keys=True), stderr="")
+        if request.action_id.startswith("aws-expiry-cancel-"):
+            region = request.action_id.removeprefix("aws-expiry-cancel-")
+            started = self._expiry_starts.get(region)
+            argv = request.argv
+            if (started is None or len(argv) < 4 or Path(argv[0]).name != "aws"
+                    or argv[1:3] != ["ssm", "stop-automation-execution"]
+                    or "--automation-execution-id" not in argv
+                    or argv[argv.index("--automation-execution-id") + 1] != started["execution_id"]
+                    or "--type" not in argv or argv[argv.index("--type") + 1] != "Cancel"
+                    or "--region" not in argv or argv[argv.index("--region") + 1] != region):
+                raise ValueError("AWS cancel request differs from its actual start identity")
+            started["cancelled"] = True
+            return self._source_result(self._source.run(request))
+        if request.action_id.startswith("aws-expiry-role-absence-"):
+            # After the production safety destroy, preserve the existing
+            # typed NoSuchEntity response instead of the earlier live-role
+            # permissions-boundary readback.
+            return self._source_result(self._source.run(request))
+        if (len(request.argv) >= 3 and Path(request.argv[0]).name == "aws"
+                and request.argv[1:3] == ["iam", "get-role"]):
+            argv = request.argv
+            if (len(argv) < 4 or argv[1:3] != ["iam", "get-role"]
+                    or "--role-name" not in argv):
+                raise ValueError("AWS IAM boundary readback request is malformed")
+            role_name = argv[argv.index("--role-name") + 1]
+            matches = [boundary for expected_name, boundary, _account_id in
+                self._expiry_role_boundaries.values() if expected_name == role_name]
+            if len(matches) != 1 or matches[0] is None:
+                raise ValueError("AWS IAM boundary readback has no matching reviewed safety plan")
+            now = self.context.clock()
+            return CommandResult(action_id=request.action_id, outcome="succeeded",
+                started_at=now, finished_at=now, duration_seconds=0.0, exit_code=0,
+                stdout=json.dumps({"Role": {"RoleName": role_name,
+                    "PermissionsBoundary": {"PermissionsBoundaryArn": matches[0]}}}, sort_keys=True),
+                stderr="")
+        if request.action_id.startswith("aws-safety-output-"):
+            region = request.action_id.removeprefix("aws-safety-output-")
+            reviewed_role = self._expiry_role_boundaries.get(region)
+            if reviewed_role is None:
+                raise ValueError("AWS safety output has no matching reviewed safety plan")
+            result = self._source.run(request)
+            if result.exit_code != 0:
+                return self._source_result(result)
+            try:
+                output = json.loads(result.stdout)
+                role_arn = f"arn:aws:iam::{reviewed_role[2]}:role/{reviewed_role[0]}"
+                output["role_arn"]["value"] = role_arn
+                output["document_name"]["value"] = reviewed_role[0]
+            except (ValueError, KeyError, TypeError) as exc:
+                raise ValueError("AWS safety output fixture is malformed") from exc
+            now = self.context.clock()
+            return CommandResult(action_id=request.action_id, outcome="succeeded",
+                started_at=now, finished_at=now, duration_seconds=0.0, exit_code=0,
+                stdout=json.dumps(output, sort_keys=True), stderr="")
         if (request.action_id.startswith("aws-expiry-confirm-")
                 and not request.action_id.startswith("aws-expiry-confirm-cancel-")):
             region = request.action_id.removeprefix("aws-expiry-confirm-")
@@ -204,6 +308,13 @@ class AwsLeafProtocol:
             variables_bytes = variables_path.read_bytes()
             variables = json.loads(variables_bytes)
             plan = self._plan_for(root, variables)
+            if root.name == "safety":
+                role = next(row["change"]["after"] for row in plan["resource_changes"]
+                    if row["address"] == "aws_iam_role.expiry")
+                region = str(variables["region"])
+                self._expiry_role_boundaries[region] = (str(role["name"]),
+                    variables.get("expiry_role_permissions_boundary_arn"),
+                    str(variables["account_id"]))
             if root.name == "pair" and request.action_id == "aws-pair-apply-plan":
                 self._pair_variables_binding = (variables_path.resolve(), hashlib.sha256(variables_bytes).hexdigest())
             source_hashes = []

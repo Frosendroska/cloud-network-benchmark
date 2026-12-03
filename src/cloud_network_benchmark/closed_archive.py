@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import tarfile
 import tempfile
 from typing import Callable, Iterable
@@ -52,6 +53,43 @@ def _safe_files(source: Path, guard: Callable[[], None] | None = None) -> list[t
             result.append((relative, path, size, digest))
     if not result:
         raise ValueError("cannot archive an empty result tree")
+    return result
+
+
+def _safe_selected_files(source: Path, include_files: Iterable[str],
+                         guard: Callable[[], None] | None = None) -> list[tuple[str, Path, int, str]]:
+    """Inspect only declared members while rejecting symlinks in their path."""
+    source = Path(source)
+    if source.is_symlink() or not source.is_dir():
+        raise ValueError("archive source must be a real directory")
+    source = source.resolve(strict=True)
+    selected = list(include_files)
+    if (not selected or len(selected) != len(set(selected))
+            or any(not isinstance(name, str) or not name or PurePosixPath(name).is_absolute()
+                or PurePosixPath(name).as_posix() != name or ".." in PurePosixPath(name).parts
+                for name in selected)):
+        raise ValueError("archive file selection must contain unique normalized relative paths")
+    result = []
+    for name in sorted(selected):
+        if guard is not None:
+            guard()
+        relative = PurePosixPath(name)
+        candidate = source
+        parts = relative.parts
+        for index, part in enumerate(parts):
+            candidate = candidate / part
+            try:
+                mode = candidate.lstat().st_mode
+            except OSError as exc:
+                raise ValueError(f"selected archive member is missing or inaccessible: {name}") from exc
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"selected archive member traverses a symlink: {name}")
+            if index < len(parts) - 1 and not stat.S_ISDIR(mode):
+                raise ValueError(f"selected archive member parent is not a directory: {name}")
+            if index == len(parts) - 1 and not stat.S_ISREG(mode):
+                raise ValueError(f"selected archive member is not a regular file: {name}")
+        size, digest = _sha(candidate, guard)
+        result.append((name, candidate, size, digest))
     return result
 
 
@@ -205,18 +243,8 @@ def create_closed_archive(source: Path, destination: Path, *, max_part_bytes: in
     destination = Path(destination)
     if destination.exists() or destination.is_symlink():
         raise FileExistsError("archive destination must be new")
-    rows = _safe_files(source, guard)
-    if include_files is not None:
-        selected = list(include_files)
-        if (not selected or len(selected) != len(set(selected))
-                or any(not isinstance(name, str) or not name or PurePosixPath(name).is_absolute()
-                    or PurePosixPath(name).as_posix() != name or ".." in PurePosixPath(name).parts
-                    for name in selected)):
-            raise ValueError("archive file selection must contain unique normalized relative paths")
-        by_name = {row[0]: row for row in rows}
-        if set(selected) - set(by_name):
-            raise ValueError("archive file selection references a missing source file")
-        rows = [by_name[name] for name in sorted(selected)]
+    rows = (_safe_files(source, guard) if include_files is None
+            else _safe_selected_files(source, include_files, guard))
     raw_bytes = sum(row[2] for row in rows)
     upper = projected_archive_upper_bound(raw_bytes, len(rows))
     if free_bytes is not None and free_bytes(source) < minimum_source_headroom_bytes:

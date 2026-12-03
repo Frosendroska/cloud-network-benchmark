@@ -150,7 +150,9 @@
             3900,
             4200,
             5100,
-            87600
+            87600,
+            93600,
+            97200
           ],
           "title": "Lifetime Cap Seconds",
           "type": "integer"
@@ -211,7 +213,9 @@
               "enum": [
                 "all_cloud_acceptance_v1",
                 "all_cloud_calibration_v1",
-                "all_cloud_failure_acceptance_v1"
+                "all_cloud_failure_acceptance_v1",
+                "diagnostic_day_26h_v1",
+                "diagnostic_day_27h_v1"
               ],
               "type": "string"
             },
@@ -2791,7 +2795,9 @@
               "enum": [
                 "all_cloud_acceptance_v1",
                 "all_cloud_calibration_v1",
-                "all_cloud_failure_acceptance_v1"
+                "all_cloud_failure_acceptance_v1",
+                "diagnostic_day_26h_v1",
+                "diagnostic_day_27h_v1"
               ],
               "type": "string"
             },
@@ -5456,7 +5462,45 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_26h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_27h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -5508,7 +5552,45 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_26h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_27h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -5560,7 +5642,45 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_26h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_27h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -5612,7 +5732,45 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_26h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_27h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -6054,6 +6212,116 @@
               },
               "mode": {
                 "const": "acceptance"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "workflow_profile": {
+                    "const": "diagnostic_day_26h_v1"
+                  }
+                },
+                "required": [
+                  "workflow_profile"
+                ]
+              }
+            },
+            "required": [
+              "admission"
+            ]
+          },
+          "then": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "lifetime_cap_seconds": {
+                    "const": 93600
+                  },
+                  "requires_schedule": {
+                    "const": true
+                  }
+                }
+              },
+              "config_id": {
+                "const": "exp-001-day"
+              },
+              "context": {
+                "const": "standard"
+              },
+              "experiment_id": {
+                "const": "EXP-001"
+              },
+              "mode": {
+                "const": "diagnostic_day"
+              },
+              "scenario": {
+                "const": "same_zone"
+              },
+              "selected_providers": {
+                "const": [
+                  "aws",
+                  "azure",
+                  "gcp"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "workflow_profile": {
+                    "const": "diagnostic_day_27h_v1"
+                  }
+                },
+                "required": [
+                  "workflow_profile"
+                ]
+              }
+            },
+            "required": [
+              "admission"
+            ]
+          },
+          "then": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "lifetime_cap_seconds": {
+                    "const": 97200
+                  },
+                  "requires_schedule": {
+                    "const": true
+                  }
+                }
+              },
+              "config_id": {
+                "const": "exp-001-day"
+              },
+              "context": {
+                "const": "standard"
+              },
+              "experiment_id": {
+                "const": "EXP-001"
+              },
+              "mode": {
+                "const": "diagnostic_day"
+              },
+              "scenario": {
+                "const": "same_zone"
+              },
+              "selected_providers": {
+                "const": [
+                  "aws",
+                  "azure",
+                  "gcp"
+                ]
               }
             }
           }

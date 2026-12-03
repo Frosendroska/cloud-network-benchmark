@@ -33,7 +33,7 @@ from .scheduling import load_schedule
 from .campaign_identity import check_provider_identities
 from .storage_admission import validate_storage_review
 from .validation_profiles import (ACCEPTANCE_PROFILE, CALIBRATION_PROFILE,
-    FAILURE_PROFILE, PROFILE_SPECS, profile_allowance, profile_spec)
+    DAY_26H_PROFILE, DAY_27H_PROFILE, DAY_PROFILES, FAILURE_PROFILE, PROFILE_SPECS, profile_allowance, profile_spec)
 
 STAGES = {"acceptance", "calibration", "day", "week"}
 CONFIGS = {
@@ -48,6 +48,11 @@ CONFIGS = {
     "s3": "configs/experiments/exp-003-placement-optimization.yaml",
 }
 WINDOWS = ("night", "morning", "afternoon", "evening")
+ROLLING_DEC9_CALENDAR = "rolling_dec9_2026_v1"
+ROLLING_DEC9_FIRST_DAY = "2026-12-02"
+ROLLING_DEC9_LIFETIME_CAP_SECONDS = 4200
+ROLLING_DEC9_WINDOWS = {"night": "00:00:00", "morning": "06:00:00",
+    "afternoon": "12:00:00", "evening": "18:00:00"}
 
 
 class _UniqueLoader(yaml.SafeLoader):
@@ -115,6 +120,9 @@ def _selected(plan, settings=None):
     stage = plan.get("stage")
     if stage not in STAGES:
         raise ValueError("stage must be acceptance, calibration, day or week")
+    calendar_variant = plan.get("calendar_variant")
+    if calendar_variant is not None and (stage != "week" or calendar_variant != ROLLING_DEC9_CALENDAR):
+        raise ValueError("unsupported campaign calendar_variant")
     if stage == "acceptance":
         from .failure_waiver import source_waiver
         if source_waiver(settings) is not None:
@@ -125,12 +133,21 @@ def _selected(plan, settings=None):
                 ("V-G-FAIL", "gcp_failure")]
     if stage in {"calibration", "day"}:
         return [("CAL-S1" if stage == "calibration" else "DAY", stage)]
-    return [(f"M-S{scenario}-D{day}-{window.upper()}", f"s{scenario}")
-            for day in range(1, 8) for window in WINDOWS for scenario in (1, 3)]
+    selected = [(f"M-S{scenario}-D{day}-{window.upper()}", f"s{scenario}")
+                for day in range(1, 8) for window in WINDOWS for scenario in (1, 3)]
+    if calendar_variant == ROLLING_DEC9_CALENDAR:
+        selected = [(entry_id, alias) for entry_id, alias in selected
+            if not any(entry_id.endswith(f"-D1-{window.upper()}") for window in WINDOWS[:2])]
+        selected.extend((f"M-S{scenario}-D8-{window.upper()}", f"s{scenario}")
+            for window in WINDOWS[:2] for scenario in (1, 3))
+    return selected
 
 
 def _allowance(settings, stage, providers, *, entry_id=None):
     stage_inputs = settings.get("stage_inputs", {}).get(stage, {})
+    week_lifetime_cap = stage_inputs.get("workflow_lifetime_cap_seconds", 1200) if stage == "week" else None
+    if stage == "week" and (type(week_lifetime_cap) is not int or not 1200 <= week_lifetime_cap <= 21600):
+        raise ValueError("stage_inputs.week.workflow_lifetime_cap_seconds must be an integer from 1200 through 21600")
     configured_profile = stage_inputs.get("workflow_profile")
     if stage == "acceptance" and entry_id in {"V-A-FAIL", "V-Z-FAIL", "V-G-FAIL"}:
         profile = stage_inputs.get("failure_workflow_profile")
@@ -168,7 +185,9 @@ def _allowance(settings, stage, providers, *, entry_id=None):
             "day": "diagnostic_day", "week": "short_study"}[stage]
     if allowance.measurement_seconds < minimum_protocol_seconds(ExperimentMode(mode)) + allowance.measurement_shutdown_seconds:
         raise ValueError(f"{stage} allowance.measurement_seconds does not cover the complete protocol")
-    cap = profile_spec(profile)["cap_seconds"] if profile else {"acceptance": 1200, "calibration": 1800, "day": 87600, "week": 1200}[stage]
+    cap = profile_spec(profile)["cap_seconds"] if profile else (
+        week_lifetime_cap if stage == "week" else
+        {"acceptance": 1200, "calibration": 1800, "day": 87600}[stage])
     barrier = profile_spec(profile)["barrier_seconds"] if profile else 0
     if allowance.total_seconds + barrier + max(allowance.provider_leads_seconds.values()) > cap:
         raise ValueError(f"{stage} complete workflow plus provider expiry lead exceeds registered {cap}s cap")
@@ -187,6 +206,50 @@ def _required_gate_keys(stage):
     return required
 
 
+def _validate_rolling_dec9_calendar(plan: dict[str, Any], settings: dict[str, Any],
+        study_window_approval: dict[str, Any], *, draft: bool) -> None:
+    variant = plan.get("calendar_variant")
+    if variant is None:
+        return
+    if variant != ROLLING_DEC9_CALENDAR:
+        raise ValueError("unsupported campaign calendar_variant")
+    inputs = settings.get("stage_inputs", {}).get("week", {})
+    if (inputs.get("first_day_utc") != ROLLING_DEC9_FIRST_DAY
+            or inputs.get("windows_utc") != ROLLING_DEC9_WINDOWS
+            or inputs.get("workflow_lifetime_cap_seconds") != ROLLING_DEC9_LIFETIME_CAP_SECONDS):
+        raise ValueError("rolling_dec9_2026_v1 requires Dec 2 UTC, 00/06/12/18 UTC bands, and the 4200-second cap")
+    if not draft:
+        fields = study_window_approval.get("fields", {})
+        expected = {"calendar_variant": ROLLING_DEC9_CALENDAR,
+            "first_day_utc": ROLLING_DEC9_FIRST_DAY,
+            "last_day_utc": "2026-12-09", "windows_utc": ROLLING_DEC9_WINDOWS,
+            "workflow_lifetime_cap_seconds": ROLLING_DEC9_LIFETIME_CAP_SECONDS}
+        if fields != expected:
+            raise ValueError("study_window approval must bind the exact rolling Dec 2-9 calendar variant")
+
+
+def _week_cleanup_horizon(start: date, windows: dict[str, str], selected: list[tuple[str, str]],
+        workflow_cap_seconds: int) -> datetime:
+    scheduled = []
+    for entry_id, _alias in selected:
+        parts = entry_id.split("-")
+        day = int(parts[2][1:])
+        band = parts[3].lower()
+        scheduled.append(_utc(f"{start + timedelta(days=day - 1)}T{windows[band]}+00:00",
+            "WEEK selected final slot"))
+    if not scheduled:
+        raise ValueError("WEEK calendar has no scheduled entries")
+    return max(scheduled) + timedelta(seconds=workflow_cap_seconds)
+
+
+def _validate_week_cleanup_horizon(valid_through: datetime, start: date,
+        windows: dict[str, str], selected: list[tuple[str, str]], workflow_cap_seconds: int) -> datetime:
+    horizon = _week_cleanup_horizon(start, windows, selected, workflow_cap_seconds)
+    if valid_through < horizon:
+        raise ValueError(f"credential_refresh evidence must remain valid through stage cleanup ({horizon.isoformat()})")
+    return horizon
+
+
 def _generated_week_replay_quota_scope(scope_value: dict[str, Any], *,
         base_state: Path, base_results: Path, generated_state: Path,
         generated_results: Path, repository_root: Path,
@@ -202,9 +265,6 @@ def _generated_week_replay_quota_scope(scope_value: dict[str, Any], *,
         raise ValueError("generated WEEK quota roots are not exact children of the reviewed base roots")
     staging = Path(archive_sink["staging_directory"]).absolute()
     restore = Path(archive_sink.get("restore_path") or staging.parent).absolute()
-    # Construct the frozen runtime scope by role. In particular, when the
-    # reviewed results base aliases repository/results, retain both its export
-    # role and the newly generated stage-results child.
     scope["filesystem_paths"] = sorted({
         str(generated_state), str(generated_results), str(repository_root / "results"),
         str(Path(archive_sink["archive_root"]).absolute()), str(staging), str(restore),
@@ -414,7 +474,7 @@ def validate_stage_inputs(plan: dict, settings: dict, root: Path, *, local_prepa
                     str(Path(archive_sink["archive_root"]).absolute()),
                     str(Path(archive_sink["staging_directory"]).absolute()),
                     str(Path(archive_sink.get("restore_path") or
-                        (Path(archive_sink["staging_directory"]).parent)).absolute()),
+                        Path(archive_sink["staging_directory"]).parent).absolute()),
                     quota_scope["mountpoint"],
                 }
                 if set(quota_scope["filesystem_paths"]) != expected_quota_paths:
@@ -465,6 +525,7 @@ def validate_stage_inputs(plan: dict, settings: dict, root: Path, *, local_prepa
             raise ValueError("the paired acceptance profile requires its separate finite registered-failure profile")
         if stage == "week":
             _validate_weekly_concurrency(gates["weekly_concurrency"])
+            _validate_rolling_dec9_calendar(plan, settings, gates["study_window"], draft=draft)
         elif stage == "acceptance" and not draft:
             declaration = gates.get("paired_acceptance")
             if declaration is not None and "acceptance" in settings.get("stage_inputs", {}):
@@ -555,11 +616,14 @@ def validate_stage_inputs(plan: dict, settings: dict, root: Path, *, local_prepa
         if stage == "acceptance":
             selected_profiles.append(settings.get("stage_inputs", {}).get(stage, {}).get("failure_workflow_profile"))
         selected_caps = [profile_spec(profile)["cap_seconds"] for profile in selected_profiles if profile is not None]
-        stage_horizon = max(selected_caps) if selected_caps else {"acceptance": 6000, "calibration": 1800, "day": 87600, "week": 1200}[stage]
+        week_cap = settings.get("stage_inputs", {}).get("week", {}).get("workflow_lifetime_cap_seconds", 1200)
+        if stage == "week" and (type(week_cap) is not int or not 1200 <= week_cap <= 21600):
+            raise ValueError("stage_inputs.week.workflow_lifetime_cap_seconds must be an integer from 1200 through 21600")
+        stage_horizon = max(selected_caps) if selected_caps else (
+            week_cap if stage == "week" else {"acceptance": 6000, "calibration": 1800, "day": 87600}[stage])
         horizon = now + timedelta(seconds=stage_horizon)
         if stage == "week":
-            last = max(_utc(f"{start + timedelta(days=6)}T{time}+00:00", "WEEK final slot") for time in windows.values())
-            horizon = last + timedelta(seconds=1200)
+            horizon = _week_cleanup_horizon(start, windows, entries, week_cap)
         elif stage in {"acceptance", "calibration"} and selected_caps:
             horizon = _ready_credential_horizon(settings["stage_inputs"][stage], stage, stage_horizon)
         elif stage in {"calibration", "day"}:
@@ -580,12 +644,12 @@ def validate_stage_inputs(plan: dict, settings: dict, root: Path, *, local_prepa
             except (TypeError, ValueError) as exc:
                 raise ValueError("prebuilt_bundle path, digest or production source pins are invalid") from exc
             timeouts = settings.get("timeouts", {})
-            if (timeouts.get("command_seconds", 90) != 90
-                    or timeouts.get("transfer_seconds", 45) != 45):
-                raise ValueError("prebuilt bundle profile must preserve the accepted 90s command and 45s transfer limits")
+            _validate_prebuilt_bundle_timeouts(timeouts)
         minimum = settings.get("minimum_free_bytes")
         if type(minimum) is not int or minimum <= 0:
             raise ValueError("set positive minimum_free_bytes from measured stage storage needs")
+        review = (_gate_rows(settings, stage, draft=draft)["size_export_review"].get("fields", {})
+                  if stage in {"day", "week"} and archive_sink is not None else {})
         if stage in {"day", "week"} and not draft:
             review = _gate_rows(settings, stage)["size_export_review"].get("fields", {})
             remote_archive = archive_sink is not None
@@ -597,7 +661,8 @@ def validate_stage_inputs(plan: dict, settings: dict, root: Path, *, local_prepa
                 raise ValueError("storage review controller quota does not match the archive sink evidence")
             validate_storage_review(stage, review, minimum_free_bytes=minimum,
                                     results_path=Path(settings["results_root"]),
-                                    storage_mode="remote_archive" if remote_archive else "local")
+                                    storage_mode="remote_archive" if remote_archive else "local",
+                                    workflow_profile=settings.get("stage_inputs", {}).get(stage, {}).get("workflow_profile"))
         disk_path = Path(settings["results_root"])
         while not disk_path.exists():
             disk_path = disk_path.parent
@@ -623,6 +688,13 @@ def validate_stage_inputs(plan: dict, settings: dict, root: Path, *, local_prepa
     except (ValueError, KeyError, OSError, TypeError) as exc:
         errors.append(str(exc) if not isinstance(exc, KeyError) else f"missing operator setting: {exc.args[0]}")
     return errors
+
+
+def _validate_prebuilt_bundle_timeouts(timeouts: dict) -> None:
+    """Keep the ordinary command limit, with one explicit longer prep option."""
+    if (timeouts.get("command_seconds", 90) not in (90, 300)
+            or timeouts.get("transfer_seconds", 45) != 45):
+        raise ValueError("prebuilt bundle profile must use a 90s or 300s command limit and preserve the accepted 45s transfer limit")
 
 
 _EUR_RESERVE_RELEASE_REQUEST = {"status": "pending", "currency": "EUR", "release_eur": "14"}
@@ -657,12 +729,202 @@ def _cumulative_reserve_release_request(request: dict[str, Any]) -> tuple[Decima
 def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
                             now: datetime) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
     """Return non-authorizing draft metadata and, only after approval, the source-bound guard snapshot."""
-    request = settings.get("pricing", {}).get("pending_eur_reserve_release")
-    continuation_ref = settings.get("pricing", {}).get("continuation_authorization")
-    guard_correction_ref = settings.get("pricing", {}).get("legacy_usd_guard_correction")
-    exposure_amendment_ref = settings.get("pricing", {}).get("continuation_exposure_amendment")
+    pricing = settings.get("pricing", {})
+    request = pricing.get("pending_eur_reserve_release")
+    continuation_ref = pricing.get("continuation_authorization")
+    guard_correction_ref = pricing.get("legacy_usd_guard_correction")
+    exposure_amendment_ref = pricing.get("continuation_exposure_amendment")
+    resume_source_ref = pricing.get("continuation_resume_source")
+    budget_amendment_ref = pricing.get("continuation_budget_amendment")
+    timing_proposal_ref = pricing.get("continuation_timing_proposal")
+    ceiling_amendment_ref = pricing.get("continuation_ceiling_amendment")
+    total_ceiling_amendment_ref = pricing.get("continuation_total_ceiling_amendment")
+    working_allocation_amendment_ref = pricing.get("continuation_working_allocation_amendment")
+    cal_total_ceiling_ref = pricing.get("cal_total_ceiling_amendment")
+    cal_ceiling_ref = pricing.get("cal_ceiling_amendment")
+    cal_prior_ref = pricing.get("cal_prior_budget_amendment")
+    day_financial_sources = pricing.get("day_financial_sources")
+    if day_financial_sources is not None:
+        if (stage != "day" or request is not None
+                or settings.get("stage_inputs", {}).get("day", {}).get("workflow_profile") not in DAY_PROFILES
+                or settings.get("pricing", {}).get("workflow_profiles") != [settings.get("stage_inputs", {}).get("day", {}).get("workflow_profile")]
+                or any(value is not None for value in (continuation_ref, guard_correction_ref,
+                    exposure_amendment_ref, resume_source_ref, budget_amendment_ref,
+                    timing_proposal_ref, ceiling_amendment_ref, total_ceiling_amendment_ref,
+                    working_allocation_amendment_ref, cal_ceiling_ref, cal_prior_ref,
+                    cal_total_ceiling_ref))
+                or not isinstance(day_financial_sources, dict)
+                or set(day_financial_sources) - {"directive", "o9_budget", "o16_ceiling",
+                    "o32_ceiling", "shared_history", "numeric_agreement"}
+                or not {"directive", "o9_budget", "o16_ceiling", "o32_ceiling",
+                    "shared_history"} <= set(day_financial_sources)
+                or (settings.get("stage_inputs", {}).get("day", {}).get("workflow_profile") == DAY_27H_PROFILE
+                    and "numeric_agreement" not in day_financial_sources)
+                or (settings.get("stage_inputs", {}).get("day", {}).get("workflow_profile") == DAY_26H_PROFILE
+                    and "numeric_agreement" in day_financial_sources)):
+            raise ValueError("DAY financial proposal requires only its exact DAY instruction, ceiling lineage and frozen history")
+        from .financial_controls import (FinancialAuthorization, Source, stamp,
+            _DAY_DIRECTIVE_TEXT_SHA256, _DAY_STANDING_POLICY_TEXT_SHA256,
+            validate_day_ceiling_sources, validate_day_directive_source,
+            validate_day_numeric_agreement_source)
+        try:
+            directive = validate_day_directive_source(Source.model_validate(day_financial_sources["directive"]))
+            o9 = Source.model_validate(day_financial_sources["o9_budget"])
+            o16 = Source.model_validate(day_financial_sources["o16_ceiling"])
+            o32 = Source.model_validate(day_financial_sources["o32_ceiling"])
+            validate_day_ceiling_sources(o9, o16, o32)
+            profile_id = settings.get("stage_inputs", {}).get("day", {}).get("workflow_profile")
+            agreement = None
+            agreement_approved_at = None
+            if profile_id == DAY_27H_PROFILE:
+                agreement, agreement_approved_at = validate_day_numeric_agreement_source(
+                    Source.model_validate(day_financial_sources["numeric_agreement"]))
+            history = Source.model_validate(day_financial_sources["shared_history"])
+            history_payload = history.json()
+            if (history_payload.get("schema_version") != 1
+                    or history_payload.get("kind") != "frozen-shared-financial-history"
+                    or history_payload.get("ledger_scope_id") != settings.get("ledger", {}).get("scope_id")
+                    or not isinstance(history_payload.get("reservation_sha256"), dict)
+                    or not isinstance(history_payload.get("source_history"), list)):
+                raise ValueError("invalid frozen shared-history source")
+        except (TypeError, ValueError, OSError) as exc:
+            raise ValueError("DAY financial sources are missing, changed or invalid") from exc
+        proposal = {"schema_version": 1, "kind": "non-authorizing-day-financial-proposal",
+            "directive": directive.model_dump(), "grant_identity_sha256": _DAY_DIRECTIVE_TEXT_SHA256,
+            "standing_policy_text_sha256": _DAY_STANDING_POLICY_TEXT_SHA256,
+            "o9_budget": o9.model_dump(), "o16_ceiling": o16.model_dump(),
+            "o32_ceiling": o32.model_dump(), "shared_history": history.model_dump(),
+            "scope_id": settings.get("ledger", {}).get("scope_id"),
+            "profile_id": profile_id, "case_limit_eur": ("90" if profile_id == DAY_27H_PROFILE else "85"),
+            "reserve_release_eur": "0", "funding_applied": False, "dispatch_authorized": False}
+        if agreement is not None:
+            proposal["numeric_agreement"] = agreement.model_dump()
+            proposal["agreed_expected_case_eur"] = "34.96"
+        if draft:
+            return None, proposal
+        try:
+            declarations = {**settings.get("approvals", {}),
+                **settings.get("stage_inputs", {}).get("day", {}).get("approvals", {})}
+            declaration = declarations.get("paid_authorization", {})
+            if declaration.get("confirmed") is not True:
+                raise ValueError("frozen DAY activation requires its exact typed paid_authorization")
+            card_path = _path(declaration.get("source"), "approvals.paid_authorization.source", file=True)
+            expected_hash = _sha(card_path)
+            if not re.fullmatch(r"[a-f0-9]{64}", expected_hash):
+                raise ValueError("DAY paid_authorization source SHA-256 is invalid")
+            card_source = Source(path=str(card_path), sha256=expected_hash)
+            card = FinancialAuthorization.model_validate(card_source.json())
+            current = now
+            if (card.day_directive_source != directive or card.day_o9_budget_source != o9
+                    or card.day_o16_ceiling_source != o16 or card.day_o32_ceiling_source != o32
+                    or card.shared_history_snapshot != history or card.day_scope_source is None
+                    or card.ledger_scope_id != settings.get("ledger", {}).get("scope_id")
+                    or stamp(card.approved_at) > stamp(current)
+                    or (agreement_approved_at is not None and stamp(card.approved_at) != agreement_approved_at)
+                    or not stamp(card.valid_from) <= stamp(current) < stamp(card.valid_until)):
+                raise ValueError("typed DAY source identity, ceiling, history or approval window differs")
+        except (TypeError, ValueError, OSError) as exc:
+            raise ValueError(f"DAY paid_authorization is missing, changed, stale or out of scope: {exc}") from exc
+        return None, {"authority": card_source.model_dump(),
+            "day_directive_source": directive.model_dump(),
+            "day_scope_source": card.day_scope_source.model_dump(),
+            "day_o9_budget_source": o9.model_dump(),
+            "day_o16_ceiling_source": o16.model_dump(),
+            "day_o32_ceiling_source": o32.model_dump(),
+            **({"day_numeric_agreement_source": agreement.model_dump()} if agreement is not None else {}),
+            "shared_history_snapshot": history.model_dump(), "caps": card.caps.model_dump(),
+            "batch_id": card.batch_id, "stage_id": card.stage_id, "scope_id": card.ledger_scope_id,
+            "day_grant_identity_sha256": _DAY_DIRECTIVE_TEXT_SHA256}
+    cal_scope = pricing.get("cal_s1_scope")
+    if any(value is not None for value in
+            (cal_ceiling_ref, cal_prior_ref, cal_total_ceiling_ref, cal_scope)):
+        if (stage != "calibration" or request is not None or cal_ceiling_ref is None
+                or cal_prior_ref is None or not isinstance(cal_scope, dict)
+                or cal_total_ceiling_ref is None
+                or set(cal_scope) != {"batch_id", "scope_id"}
+                or any(not isinstance(cal_scope.get(key), str) or not cal_scope[key].strip()
+                       for key in ("batch_id", "scope_id"))
+                or cal_scope["scope_id"] != settings.get("ledger", {}).get("scope_id")):
+            raise ValueError("CAL-S1 financing requires its exact one-stage shared-scope proposal and no reserve-release request")
+        if (continuation_ref is not None or guard_correction_ref is not None
+                or exposure_amendment_ref is not None or resume_source_ref is not None
+                or budget_amendment_ref is not None or timing_proposal_ref is not None
+                or ceiling_amendment_ref is not None):
+            raise ValueError("CAL-S1 authority cannot be combined with O-series acceptance continuation authority")
+        from .financial_controls import (FinancialAuthorization, Source, stamp,
+            validate_o9_budget_amendment_source, validate_o16_ceiling_amendment_source,
+            validate_o32_total_ceiling_amendment_source, _validate_cal_approval)
+        try:
+            cal_ceiling = Source.model_validate(cal_ceiling_ref)
+            cal_prior = Source.model_validate(cal_prior_ref)
+            cal_total_ceiling = Source.model_validate(cal_total_ceiling_ref)
+            if cal_prior.sha256 != "ef76e9f7d1ee5473e69dd37b2d04ab163e519da8a6d4473dcc7d549a96866305":
+                raise ValueError("CAL-S1 proposal must cite the exact O9 lineage for O16")
+            validate_o9_budget_amendment_source(cal_prior)
+            validate_o16_ceiling_amendment_source(cal_ceiling, prior_budget_amendment=cal_prior)
+            validate_o32_total_ceiling_amendment_source(cal_total_ceiling,
+                prior_budget_amendment=cal_prior, prior_ceiling_amendment=cal_ceiling)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("CAL-S1 proposal has a missing, changed or invalid O16/O9 ceiling source") from exc
+        proposal = {"kind": "non-authorizing-cal-s1-cost-proposal",
+            "cal_ceiling_amendment": cal_ceiling.model_dump(),
+            "cal_prior_budget_amendment": cal_prior.model_dump(),
+            "continuation_total_ceiling_amendment": cal_total_ceiling.model_dump(),
+            "scope_id": cal_scope["scope_id"], "batch_id": cal_scope["batch_id"],
+            "stage_id": settings.get("_cal_frozen_stage_id"), "reserve_release_eur": "0"}
+        if draft:
+            return None, proposal
+        declaration = settings.get("approvals", {}).get("paid_authorization", {})
+        if declaration.get("confirmed") is not True:
+            raise ValueError("frozen CAL-S1 activation requires its separate exact paid_authorization")
+        card_path = _path(declaration.get("source"), "approvals.paid_authorization.source", file=True)
+        expected_hash = declaration.get("sha256")
+        if (not isinstance(expected_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_hash)
+                or _sha(card_path) != expected_hash):
+            raise ValueError("CAL-S1 paid_authorization requires its exact declared source SHA-256")
+        source = Source(path=str(card_path), sha256=expected_hash)
+        try:
+            card = FinancialAuthorization.model_validate(source.json())
+            current = stamp(now)
+            if (card.cal_ceiling_amendment != cal_ceiling
+                    or card.cal_prior_budget_amendment != cal_prior
+                    or card.continuation_total_ceiling_amendment != cal_total_ceiling
+                    or card.ledger_scope_id != cal_scope["scope_id"]
+                    or card.batch_id != cal_scope["batch_id"]
+                    or (settings.get("_cal_frozen_stage_id") is not None
+                        and card.stage_id != settings.get("_cal_frozen_stage_id"))
+                    or stamp(card.approved_at) > current
+                    or not stamp(card.valid_from) <= current < stamp(card.valid_until)):
+                raise ValueError("CAL-S1 card identity, source chain or approval window differs from its proposal")
+            replacement = card.cal_replacement_decision
+            if replacement is not None:
+                cal_entries = [row for row in card.entries
+                    if row.get("mode") == "calibration"
+                    and row.get("config_id") == "exp-001-calibration"]
+                if len(cal_entries) != 1:
+                    raise ValueError("CAL replacement card must identify exactly one fixed-batch CAL-S1 entry")
+                cal_binding = cal_entries[0]
+            else:
+                cal_binding = card.entries[0]
+            _validate_cal_approval(card, cal_binding, now=current, end=current)
+        except (TypeError, ValueError, IndexError) as exc:
+            raise ValueError(f"CAL-S1 paid_authorization is missing, changed, stale or out of scope: {exc}") from exc
+        paid = {"authority": source.model_dump(),
+            **({"cal_replacement_decision": card.cal_replacement_decision.model_dump(mode="json")}
+               if card.cal_replacement_decision is not None
+               else {"cal_approval": card.cal_approval.model_dump()}),
+            "cal_ceiling_amendment": cal_ceiling.model_dump(),
+            "cal_prior_budget_amendment": cal_prior.model_dump(),
+            "continuation_total_ceiling_amendment": cal_total_ceiling.model_dump(),
+            "caps": card.caps.model_dump(), "batch_id": card.batch_id,
+            "stage_id": card.stage_id, "scope_id": card.ledger_scope_id}
+        return None, paid
     if request is None:
-        if continuation_ref is None and guard_correction_ref is None and exposure_amendment_ref is None:
+        if (continuation_ref is None and guard_correction_ref is None
+                and exposure_amendment_ref is None and budget_amendment_ref is None
+                and timing_proposal_ref is None and resume_source_ref is None
+                and ceiling_amendment_ref is None and total_ceiling_amendment_ref is None
+                and working_allocation_amendment_ref is None):
             return None, None
         if continuation_ref is None or guard_correction_ref is None:
             raise ValueError("the S1/S3 USD guard correction requires both exact source-bound approvals")
@@ -670,16 +932,83 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
             raise ValueError("the source-bound S1/S3 continuation is limited to normal acceptance pricing")
         from .financial_controls import (FinancialAuthorization, Source,
             _validate_o2_amendment, stamp, validate_o3_continuation_source,
-            validate_o3_legacy_usd_guard_source, validate_o4_retry_cap_removal_source)
+            validate_o3_legacy_usd_guard_source, validate_o4_retry_cap_removal_source,
+            validate_o9_budget_amendment_source, validate_continuation_timing_proposal_source,
+            validate_o9_resume_source, validate_o16_ceiling_amendment_source)
         try:
             continuation = Source.model_validate(continuation_ref)
             correction = Source.model_validate(guard_correction_ref)
             exposure_amendment = (Source.model_validate(exposure_amendment_ref)
                 if exposure_amendment_ref is not None else None)
-            validate_o3_continuation_source(continuation, now=now, end=now)
+            budget_amendment = (Source.model_validate(budget_amendment_ref)
+                if budget_amendment_ref is not None else None)
+            timing_proposal = (Source.model_validate(timing_proposal_ref)
+                if timing_proposal_ref is not None else None)
+            resume_source = (Source.model_validate(resume_source_ref)
+                if resume_source_ref is not None else None)
+            ceiling_amendment = (Source.model_validate(ceiling_amendment_ref)
+                if ceiling_amendment_ref is not None else None)
+            total_ceiling_amendment = (Source.model_validate(total_ceiling_amendment_ref)
+                if total_ceiling_amendment_ref is not None else None)
+            working_allocation_amendment = (Source.model_validate(working_allocation_amendment_ref)
+                if working_allocation_amendment_ref is not None else None)
+            price_path = pricing.get('fresh_readback_path') or pricing.get('source')
+            price_sha = pricing.get('fresh_readback_sha256')
+            if price_sha is None and isinstance(price_path, str) and Path(price_path).is_file():
+                price_sha = _sha(Path(price_path))
+            price_source = (Source(path=str(price_path), sha256=price_sha)
+                if isinstance(price_path, str) and isinstance(price_sha, str) else None)
+            validate_o3_continuation_source(continuation, now=now, end=now,
+                resume_source=resume_source, budget_amendment=budget_amendment,
+                timing_proposal=timing_proposal, ceiling_amendment=ceiling_amendment,
+                retry_scope=exposure_amendment, price_source=price_source)
             validate_o3_legacy_usd_guard_source(correction)
             if exposure_amendment is not None:
                 validate_o4_retry_cap_removal_source(exposure_amendment)
+            o9_sources = (resume_source, budget_amendment, timing_proposal)
+            if any(value is None for value in o9_sources) != all(value is None for value in o9_sources):
+                raise ValueError("O9 resume, budget and timing sources must be supplied together")
+            if budget_amendment is not None and resume_source is not None:
+                if exposure_amendment is None:
+                    raise ValueError("O9 continuation also requires the preserved exact O4 exposure source")
+                validate_o9_resume_source(resume_source)
+                validate_o9_budget_amendment_source(budget_amendment)
+                timing_start, timing_dispatch_end, timing_execution_end = validate_continuation_timing_proposal_source(
+                    timing_proposal, budget_amendment=budget_amendment,
+                    resume_source=resume_source, ceiling_amendment=ceiling_amendment,
+                    retry_scope=exposure_amendment, price_source=price_source,
+                    now=now, end=now)
+                if timing_proposal.sha256 != '8106e4df9f07e62e0fa25d09e0c7062660c36bd327b49cd6f54b713e99b9ad77':
+                    acceptance = settings.get('stage_inputs', {}).get('acceptance', {})
+                    execution = _profile_execution_window(acceptance, 'acceptance')
+                    dispatch = _profile_dispatch_window(acceptance, 'acceptance', execution)
+                    as_utc = lambda value: stamp(_utc(value, 'O21 acceptance window'))
+                    if ((as_utc(execution['not_before_utc']), as_utc(execution['not_after_utc']))
+                            != (timing_start, timing_execution_end)
+                            or (as_utc(dispatch['not_before_utc']), as_utc(dispatch['not_after_utc']))
+                            != (timing_start, timing_dispatch_end)):
+                        raise ValueError('acceptance execution/dispatch windows differ from the exact O21 timing Source')
+            if ceiling_amendment is not None:
+                if budget_amendment is None:
+                    raise ValueError("O16 total-ceiling source requires the preserved exact O9 budget source")
+                validate_o16_ceiling_amendment_source(ceiling_amendment,
+                    prior_budget_amendment=budget_amendment)
+            if total_ceiling_amendment is not None:
+                from .financial_controls import validate_o32_total_ceiling_amendment_source
+                if budget_amendment is None or ceiling_amendment is None:
+                    raise ValueError("O32 total-ceiling source requires the preserved exact O9 and O16 sources")
+                validate_o32_total_ceiling_amendment_source(total_ceiling_amendment,
+                    prior_budget_amendment=budget_amendment,
+                    prior_ceiling_amendment=ceiling_amendment)
+            if working_allocation_amendment is not None:
+                from .financial_controls import validate_continuation_working_allocation_source
+                if (total_ceiling_amendment is None or budget_amendment is None
+                        or ceiling_amendment is None):
+                    raise ValueError("standing working-allocation source requires the preserved O9/O16/O32 source chain")
+                validate_continuation_working_allocation_source(working_allocation_amendment,
+                    total_ceiling_amendment=total_ceiling_amendment,
+                    prior_budget_amendment=budget_amendment,
+                    prior_ceiling_amendment=ceiling_amendment)
         except (TypeError, ValueError) as exc:
             raise ValueError("pricing S1/S3 guard sources do not match the exact approved continuation and correction") from exc
         scope_id = settings.get("ledger", {}).get("scope_id")
@@ -689,6 +1018,16 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
             "legacy_usd_guard_correction": correction.model_dump(), "scope_id": scope_id}
         if exposure_amendment is not None:
             planning_snapshot["continuation_exposure_amendment"] = exposure_amendment.model_dump()
+        if budget_amendment is not None:
+            planning_snapshot["continuation_budget_amendment"] = budget_amendment.model_dump()
+            planning_snapshot["continuation_timing_proposal"] = timing_proposal.model_dump()
+            planning_snapshot["continuation_resume_source"] = resume_source.model_dump()
+        if ceiling_amendment is not None:
+            planning_snapshot["continuation_ceiling_amendment"] = ceiling_amendment.model_dump()
+        if total_ceiling_amendment is not None:
+            planning_snapshot["continuation_total_ceiling_amendment"] = total_ceiling_amendment.model_dump()
+        if working_allocation_amendment is not None:
+            planning_snapshot["continuation_working_allocation_amendment"] = working_allocation_amendment.model_dump()
         if draft:
             return None, planning_snapshot
 
@@ -707,12 +1046,21 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
             if (card.ledger_scope_id != scope_id
                     or card.continuation_authorization != continuation
                     or card.continuation_exposure_amendment != exposure_amendment
+                    or card.continuation_budget_amendment != budget_amendment
+                    or card.continuation_timing_proposal != timing_proposal
+                    or card.continuation_resume_source != resume_source
+                    or card.continuation_ceiling_amendment != ceiling_amendment
+                    or card.continuation_total_ceiling_amendment != total_ceiling_amendment
+                    or card.continuation_working_allocation_amendment != working_allocation_amendment
                     or stamp(card.approved_at) > current
                     or not stamp(card.valid_from) <= current < stamp(card.valid_until)):
                 raise ValueError("typed continuation authority identity or window differs")
             _validate_o2_amendment(card, now=current, end=current)
         except (TypeError, ValueError) as exc:
-            raise ValueError("non-draft continuation requires the exact current EUR400 typed card") from exc
+            card_limit = ("EUR1000" if total_ceiling_amendment is not None else
+                "EUR700" if ceiling_amendment is not None else
+                "EUR500" if budget_amendment is not None else "EUR400")
+            raise ValueError(f"non-draft continuation requires the exact current {card_limit} typed card") from exc
         paid_snapshot = {"authority": card_source.model_dump(),
             "continuation_authorization": card.continuation_authorization.model_dump(),
             "financial_policy_amendment": card.financial_policy_amendment.model_dump(),
@@ -721,8 +1069,22 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
             "stage_id": card.stage_id, "scope_id": scope_id}
         if card.continuation_exposure_amendment is not None:
             paid_snapshot["continuation_exposure_amendment"] = card.continuation_exposure_amendment.model_dump()
+        if card.continuation_budget_amendment is not None:
+            paid_snapshot["continuation_budget_amendment"] = card.continuation_budget_amendment.model_dump()
+            paid_snapshot["continuation_timing_proposal"] = card.continuation_timing_proposal.model_dump()
+            paid_snapshot["continuation_resume_source"] = card.continuation_resume_source.model_dump()
+        if card.continuation_ceiling_amendment is not None:
+            paid_snapshot["continuation_ceiling_amendment"] = card.continuation_ceiling_amendment.model_dump()
+        if card.continuation_total_ceiling_amendment is not None:
+            paid_snapshot["continuation_total_ceiling_amendment"] = card.continuation_total_ceiling_amendment.model_dump()
+        if card.continuation_working_allocation_amendment is not None:
+            paid_snapshot["continuation_working_allocation_amendment"] = card.continuation_working_allocation_amendment.model_dump()
         return None, paid_snapshot
-    if continuation_ref is not None or guard_correction_ref is not None or exposure_amendment_ref is not None:
+    if (continuation_ref is not None or guard_correction_ref is not None
+            or exposure_amendment_ref is not None or budget_amendment_ref is not None
+            or timing_proposal_ref is not None or resume_source_ref is not None
+            or ceiling_amendment_ref is not None or total_ceiling_amendment_ref is not None
+            or working_allocation_amendment_ref is not None):
         raise ValueError("the zero-new-reserve continuation cannot be combined with a reserve-release request")
     if not isinstance(request, dict):
         raise ValueError("pricing.pending_eur_reserve_release must be an exact supported pending request for acceptance or calibration")
@@ -817,14 +1179,60 @@ def _reserve_release_policy(settings, stage: str | None, *, draft: bool,
     return requested_release, snapshot
 
 
+def _validated_day_funding_context(release_snapshot: dict[str, Any] | None, *, draft: bool) -> bool:
+    """Recognize only the exact DAY proposal/card emitted by its source validator."""
+    if not isinstance(release_snapshot, dict):
+        return False
+    if draft:
+        profile = release_snapshot.get("profile_id")
+        expected_case_limit = "90" if profile == DAY_27H_PROFILE else "85"
+        sources = ("directive", "o9_budget", "o16_ceiling", "o32_ceiling", "shared_history")
+        expected_keys = {"schema_version", "kind", "directive", "grant_identity_sha256",
+            "standing_policy_text_sha256", "o9_budget", "o16_ceiling", "o32_ceiling",
+            "shared_history", "scope_id", "profile_id", "case_limit_eur",
+            "reserve_release_eur", "funding_applied", "dispatch_authorized"}
+        if profile == DAY_27H_PROFILE:
+            sources += ("numeric_agreement",)
+            expected_keys.update({"numeric_agreement", "agreed_expected_case_eur"})
+        if (set(release_snapshot) != expected_keys
+                or release_snapshot.get("kind") != "non-authorizing-day-financial-proposal"
+                or profile not in DAY_PROFILES
+                or release_snapshot.get("case_limit_eur") != expected_case_limit
+                or release_snapshot.get("reserve_release_eur") != "0"
+                or release_snapshot.get("funding_applied") is not False
+                or release_snapshot.get("dispatch_authorized") is not False
+                or not isinstance(release_snapshot.get("scope_id"), str)
+                or not release_snapshot.get("scope_id")
+                or not re.fullmatch(r"[a-f0-9]{64}", str(release_snapshot.get("grant_identity_sha256", "")))
+                or not re.fullmatch(r"[a-f0-9]{64}", str(release_snapshot.get("standing_policy_text_sha256", "")))
+                or any(not isinstance(release_snapshot.get(key), dict)
+                    or not isinstance(release_snapshot[key].get("path"), str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", str(release_snapshot[key].get("sha256", "")))
+                    for key in sources)
+                or (profile == DAY_26H_PROFILE and "numeric_agreement" in release_snapshot)):
+            return False
+        return True
+    required = ("authority", "day_directive_source", "day_scope_source", "day_o9_budget_source",
+        "day_o16_ceiling_source", "day_o32_ceiling_source", "shared_history_snapshot", "caps")
+    return (bool(release_snapshot.get("day_grant_identity_sha256"))
+        and all(isinstance(release_snapshot.get(key), dict) for key in required)
+        and all(isinstance(release_snapshot.get(key), str) and release_snapshot.get(key)
+            for key in ("batch_id", "stage_id", "scope_id")))
+
+
 def _validate_funding_budget(amounts: dict[str, Decimal], pending_release: dict[str, str] | None,
                              release_snapshot: dict[str, Any] | None, *, draft: bool,
                              now: datetime) -> None:
     commitment = sum((amounts.get(k, Decimal(0)) for k in
         ("primary", "replacements", "tax", "uncertainty", "optional")), Decimal(0))
-    if (amounts.get("total_limit", Decimal(300)) != 300
+    from .financial_controls import has_cal_cost_source, has_cal_financial_authority
+    cal_draft = draft and has_cal_cost_source(release_snapshot, now=now)
+    cal_paid = not draft and has_cal_financial_authority(release_snapshot, now=now)
+    cal_path = cal_draft or cal_paid
+    day_path = _validated_day_funding_context(release_snapshot, draft=draft)
+    if (not cal_path and (amounts.get("total_limit", Decimal(300)) != 300
             or amounts.get("protected_buffer", Decimal(50)) != 50
-            or amounts.get("working_limit", Decimal(250)) != 250):
+            or amounts.get("working_limit", Decimal(250)) != 250)):
         raise ValueError("pricing.funding must preserve the $300 cap, $250 working limit and $50 protected buffer")
     if commitment > amounts.get("total_limit", Decimal(300)):
         from .financial_controls import (has_o3_continuation_cost_source,
@@ -833,7 +1241,7 @@ def _validate_funding_budget(amounts: dict[str, Decimal], pending_release: dict[
             pass  # A DRAFT is non-authorizing; typed O3 and EUR ledger checks follow.
         elif not draft and _has_source_bound_o3_continuation(release_snapshot, now=now):
             pass  # The exact card is checked again against retained exposure at admission.
-        else:
+        elif not cal_path and not day_path:
             raise ValueError("pricing.funding commitment exceeds the unchanged $300 USD limit without source-bound O3 continuation")
     if commitment > Decimal("250"):
         if pending_release is None:
@@ -841,9 +1249,13 @@ def _validate_funding_budget(amounts: dict[str, Decimal], pending_release: dict[
                 legacy_usd_budget_exceeded)
             if draft and has_o3_continuation_cost_source(release_snapshot, now=now):
                 pass
+            elif cal_draft:
+                pass  # Draft-only CAL proposal; exact card and shared EUR ledger gate activation.
+            elif day_path:
+                pass  # The source-validated DAY proposal/card gates the same cumulative declaration.
             elif draft:
                 raise ValueError("pricing.funding exceeds the $250 USD working limit without an explicit EUR 14 reserve-release request")
-            elif release_snapshot is None or legacy_usd_budget_exceeded(commitment, release_snapshot, now=now):
+            elif not cal_paid and not day_path and (release_snapshot is None or legacy_usd_budget_exceeded(commitment, release_snapshot, now=now)):
                 raise ValueError("pricing.funding exceeds the $250 USD working limit without a current source-bound continuation")
         if not draft:
             from .financial_controls import legacy_usd_budget_exceeded
@@ -864,30 +1276,41 @@ def _cost_payload(settings, root, *, stage: str | None = None, draft: bool = Fal
     checked = str(pricing.get("checked_on", ""))
     if date.fromisoformat(checked) > datetime.now(timezone.utc).date():
         raise ValueError("pricing.checked_on cannot be future-dated")
+    week_lifetime_cap = settings.get("stage_inputs", {}).get("week", {}).get(
+        "workflow_lifetime_cap_seconds", 1200)
+    if stage == "week" and (type(week_lifetime_cap) is not int or not 1200 <= week_lifetime_cap <= 21600):
+        raise ValueError("stage_inputs.week.workflow_lifetime_cap_seconds must be an integer from 1200 through 21600")
+    if stage == "week" and week_lifetime_cap > 1200 and pricing.get("week_workflow_lifetime_cap_seconds") != week_lifetime_cap:
+        raise ValueError("pricing.week_workflow_lifetime_cap_seconds must price the exact proposed WEEK workflow cap")
     workflow_profiles = set()
-    from .failure_waiver import source_waiver
-    acceptance_waived = source_waiver(settings) is not None
-    for configured_stage, inputs in settings.get("stage_inputs", {}).items():
-        if configured_stage not in STAGES or not isinstance(inputs, dict):
-            continue
-        profile_names = ("workflow_profile", "failure_workflow_profile")
-        if configured_stage == "acceptance" and acceptance_waived:
-            # The source-bound waiver selects only V-S1/V-S3, so the registered
-            # failure profile is not part of this reduced campaign's priced scope.
-            profile_names = ("workflow_profile",)
-        for name in profile_names:
-            profile = inputs.get(name)
-            if profile is not None:
-                workflow_profiles.add(profile)
+    if stage != "week":
+        from .failure_waiver import source_waiver
+        acceptance_waived = source_waiver(settings) is not None
+        for configured_stage, inputs in settings.get("stage_inputs", {}).items():
+            if configured_stage not in STAGES or not isinstance(inputs, dict):
+                continue
+            profile_names = ("workflow_profile", "failure_workflow_profile")
+            if configured_stage == "acceptance" and acceptance_waived:
+                # The source-bound waiver selects only V-S1/V-S3, so the registered
+                # failure profile is not part of this reduced campaign's priced scope.
+                profile_names = ("workflow_profile",)
+            for name in profile_names:
+                profile = inputs.get(name)
+                if profile is not None:
+                    workflow_profiles.add(profile)
     declared_profiles = pricing.get("workflow_profiles", [])
-    if (not isinstance(declared_profiles, list) or len(set(declared_profiles)) != len(declared_profiles)
+    if stage == "week":
+        # WEEK consumes the two original short-study templates only. Profiles
+        # and prices for unrelated stages are not part of its financial source.
+        selected_aliases = {"s1", "s3"}
+    elif (not isinstance(declared_profiles, list) or len(set(declared_profiles)) != len(declared_profiles)
             or set(declared_profiles) != workflow_profiles):
         if workflow_profiles:
             raise ValueError("pricing.workflow_profiles must exactly bind every selected finite workflow profile")
         if declared_profiles:
             raise ValueError("pricing.workflow_profiles must be empty when no validation profile is selected")
     templates = {}
-    if workflow_profiles:
+    if stage != "week" and workflow_profiles:
         selected_aliases = set()
         if ACCEPTANCE_PROFILE in workflow_profiles:
             selected_aliases.update({"s1_acceptance", "s3_acceptance"})
@@ -895,9 +1318,11 @@ def _cost_payload(settings, root, *, stage: str | None = None, draft: bool = Fal
             selected_aliases.update({"aws_failure", "azure_failure", "gcp_failure"})
         if CALIBRATION_PROFILE in workflow_profiles:
             selected_aliases.add("calibration")
+        if DAY_PROFILES & set(workflow_profiles):
+            selected_aliases.add("day")
         if not selected_aliases:
             raise ValueError("selected validation workflow profiles do not bind a finite priced config set")
-    else:
+    elif stage != "week":
         selected_aliases = set(CONFIGS)
     for alias, path in CONFIGS.items():
         if alias not in selected_aliases:
@@ -955,9 +1380,15 @@ def _cost_payload(settings, root, *, stage: str | None = None, draft: bool = Fal
         now=financial_check_time)
     support = _support_payloads(settings)
     aws_raw = (json.dumps(support["aws"], indent=2, sort_keys=True) + "\n").encode()
-    profile_bindings = [{"profile_id": profile, "stage": PROFILE_SPECS[profile]["stage"],
-        "lifetime_cap_seconds": PROFILE_SPECS[profile]["cap_seconds"],
-        "allowance": PROFILE_SPECS[profile]["allowance"]} for profile in sorted(workflow_profiles)]
+    profile_bindings = []
+    for profile in sorted(workflow_profiles):
+        spec = PROFILE_SPECS[profile]
+        binding = {"profile_id": profile, "stage": spec["stage"],
+            "lifetime_cap_seconds": spec["cap_seconds"], "allowance": spec["allowance"]}
+        if profile in DAY_PROFILES:
+            binding.update(coordination_reserve_seconds=spec["barrier_seconds"],
+                provider_registration_timeout_seconds=spec["provider_registration_seconds"])
+        profile_bindings.append(binding)
     result = {"schema_version": 1, "cost_input_id": pricing.get("id") or f"operator-prices-{checked}",
         "prices_checked_on": checked, "source_scope": [str(source)], "source_sha256": _sha(source),
         "source_identity_kind": "operator-reviewed-dated-price-source", "currency": "USD",
@@ -966,10 +1397,23 @@ def _cost_payload(settings, root, *, stage: str | None = None, draft: bool = Fal
         "provider_support": {"aws": {"sha256": hashlib.sha256(aws_raw).hexdigest(),
             "per_region_usd": str(support["aws"]["worst_planned_cost_per_region"])}},
         "provider_run_envelope_templates": templates}
+    if stage == "week":
+        result["workflow_lifetime_cap_seconds"] = week_lifetime_cap
     if pending_release is not None:
         # This declaration records a proposal only. FinancialAuthorization is
         # re-read and validated before any non-draft activation or reservation.
         result["normalization"] = {"reserve_release": pending_release}
+    if isinstance(release_snapshot, dict) and release_snapshot.get("kind") == "non-authorizing-day-financial-proposal":
+        result["day_financial_proposal"] = release_snapshot
+    if isinstance(pricing.get("cal_s1_scope"), dict):
+        result["calibration_financial_proposal"] = {
+            "kind": "non-authorizing-cal-s1-cost-proposal",
+            "cal_ceiling_amendment": pricing.get("cal_ceiling_amendment"),
+            "cal_prior_budget_amendment": pricing.get("cal_prior_budget_amendment"),
+            "scope_id": pricing["cal_s1_scope"].get("scope_id"),
+            "batch_id": pricing["cal_s1_scope"].get("batch_id"),
+            "stage_id": settings.get("_cal_frozen_stage_id"),
+            "reserve_release_eur": "0"}
     if workflow_profiles:
         result["workflow_profiles"] = profile_bindings
         result["refresh_required_before_paid_execution"] = False
@@ -1179,6 +1623,8 @@ def _frozen_config(data, alias, settings, entry_id):
         workflow_profile = stage_inputs.get("acceptance", {}).get("failure_workflow_profile")
     elif alias == "calibration":
         workflow_profile = stage_inputs.get("calibration", {}).get("workflow_profile")
+    elif alias == "day":
+        workflow_profile = stage_inputs.get("day", {}).get("workflow_profile")
     if workflow_profile is not None:
         data["admission"]["workflow_profile"] = workflow_profile
         data["admission"]["lifetime_cap_seconds"] = profile_spec(workflow_profile)["cap_seconds"]
@@ -1203,8 +1649,8 @@ def _frozen_config(data, alias, settings, entry_id):
 def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
                   results_root: Path, clock, *, draft: bool = False) -> dict[str, Any]:
     """Prepare identities durably; only read-only identity commands may run."""
-    if draft and plan.get("stage") not in {"acceptance", "calibration"}:
-        raise ValueError("unapproved drafts are currently supported only for acceptance and calibration")
+    if draft and plan.get("stage") not in {"acceptance", "calibration", "day", "week"}:
+        raise ValueError("unapproved drafts require a supported acceptance, calibration, DAY, or complete WEEK stage")
     errors = validate_stage_inputs(plan, settings, root, local_preparation=True, draft=draft)
     if errors:
         raise ValueError("; ".join(errors))
@@ -1217,13 +1663,16 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
     selected = _selected(plan, settings)
     selected_entry_ids = {entry_id for entry_id, _alias in selected}
     if auxiliary_opt_in:
-        expected_profile = ACCEPTANCE_PROFILE if stage == "acceptance" else CALIBRATION_PROFILE if stage == "calibration" else None
-        expected_entries = {"V-S1", "V-S3"} if stage == "acceptance" else {"CAL-S1"}
+        expected_profile = (ACCEPTANCE_PROFILE if stage == "acceptance" else
+            CALIBRATION_PROFILE if stage == "calibration" else
+            DAY_27H_PROFILE if stage == "day" else None)
+        expected_entries = ({"V-S1", "V-S3"} if stage == "acceptance" else
+            {"CAL-S1"} if stage == "calibration" else {"DAY"})
         if (not draft or expected_profile is None or inputs.get("workflow_profile") != expected_profile
                 or settings.get("providers", {}).get("azure", {}).get("subscription_id")
                     != "188a5848-76fb-4d57-8f2a-32c09284d486"
                 or selected_entry_ids != expected_entries):
-            raise ValueError("Azure auxiliary cleanup requires an unapproved supported-profile draft selecting exactly the normal pair or CAL-S1 in the reviewed subscription")
+            raise ValueError("Azure auxiliary cleanup requires an unapproved supported-profile draft selecting the exact normal pair, CAL-S1, or checkpointed DAY in the reviewed subscription")
     now = _now(clock)
     stage_id = f"{stage}-{now:%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
     private = Path(state_root) / stage_id
@@ -1232,7 +1681,13 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
     stage_private = private
     result = Path(results_root) / stage_id
     result.mkdir(parents=True)
-    cost_path = Path(state_root) / "cost-inputs.json"
+    if stage == "calibration":
+        settings["_cal_frozen_stage_id"] = stage_id
+    # A CAL-only finance binding has distinct reviewed scope and must not
+    # replace a retained acceptance/WEEK cost snapshot in the shared state root.
+    cost_path = (stage_private / "cost-inputs.json" if stage == "calibration"
+        and isinstance(settings.get("pricing", {}).get("cal_s1_scope"), dict)
+        else Path(state_root) / "cost-inputs.json")
     cost_payload = _cost_payload(settings, root, stage=stage, draft=draft)
     serialized = json.dumps(cost_payload, indent=2, sort_keys=True) + "\n"
     if cost_path.exists() and cost_path.read_text() != serialized:
@@ -1284,13 +1739,19 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
                 raise ValueError(f"unsupported workflow_profile for {stage}")
             data["admission"]["workflow_profile"] = profile
             data["admission"]["lifetime_cap_seconds"] = spec["cap_seconds"]
-            data["admission"]["requires_schedule"] = False
+            data["admission"]["requires_schedule"] = stage == "day"
             provider_registration = spec["provider_registration_seconds"]
             data["options"]["provisioning_timeout_seconds"] = spec["allowance"]["provision_seconds"]
             data["options"]["readiness_timeout_seconds"] = spec["allowance"]["readiness_seconds"]
             data["options"]["cleanup_timeout_seconds"] = spec["allowance"]["cleanup_seconds"]
         else:
             provider_registration = None
+            if stage == "week":
+                    week_cap = settings.get("stage_inputs", {}).get("week", {}).get(
+                        "workflow_lifetime_cap_seconds", 1200)
+                    data["admission"]["lifetime_cap_seconds"] = week_cap
+                    if week_cap > 1200:
+                        data["admission"]["week_workflow_lifetime_cap_seconds"] = week_cap
         priced_rows = cost_payload["provider_run_envelope_templates"][data["config_id"]]
         estimated = rounded_provider_cost_total({provider: priced_rows[provider]
             for provider in data["selected_providers"]})
@@ -1338,7 +1799,7 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
             launch_at = _utc(_profile_dispatch_window(inputs, "calibration",
                 _profile_execution_window(inputs, "calibration"))["not_before_utc"],
                 "calibration.dispatch_window_utc.not_before_utc")
-        if scheduled and launch_at <= now:
+        if scheduled and launch_at <= now and stage != "week":
             raise ValueError(f"{entry_id}: setup lead time is already missed; explicitly review new timing, no backfill")
         end = (scheduled or now) + timedelta(seconds=allowance["measurement_seconds"] + allowance["measurement_shutdown_seconds"] + allowance["retrieval_seconds"] + allowance["cleanup_seconds"])
         if _utc(settings["credential_refresh"]["valid_through_utc"], "credential_refresh.valid_through_utc") < end:
@@ -1395,6 +1856,17 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
         parent_path = Path(initialized.parent_manifest_path)
         if not parent_path.is_absolute():
             parent_path = root / parent_path
+        if stage == "week":
+            if (parent_path.is_symlink() or not parent_path.is_file()
+                    or any(parent.is_symlink() for parent in parent_path.parents)):
+                raise ValueError("initialized campaign parent must be a regular non-symlink file")
+            parent_bytes = parent_path.read_bytes()
+            parent_payload = json.loads(parent_bytes)
+            if (not isinstance(parent_payload, dict)
+                    or parent_payload.get("campaign_id") != initialized.campaign_id):
+                raise ValueError("initialized campaign parent does not match its generated campaign identity")
+            entry["frozen_parent_manifest_sha256"] = hashlib.sha256(parent_bytes).hexdigest()
+            entry["frozen_parent_campaign_id"] = initialized.campaign_id
         if auxiliary_opt_in:
             # Keep the live parent path in runtime/entry identity. The cohort
             # source hash binds a private byte-for-byte initialization snapshot,
@@ -1445,6 +1917,28 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
                 "bootstrap": _bootstrap(settings.get("prebuilt_bundle")), "guest_remote_root": "/var/lib/cnb/work",
                 "diagnostic_interfaces": {p: settings["providers"][p]["diagnostic_interfaces"] for p in providers}},
             "providers": provider_runtime, "approval_refs": approvals}
+        if stage == "calibration" and settings.get("calibration_plan_authority_source") is not None:
+            from .calibration_plan_authority import validate_instruction_source
+            source_ref = settings["calibration_plan_authority_source"]
+            if not isinstance(source_ref, dict) or set(source_ref) != {"path", "sha256"}:
+                raise ValueError("calibration_plan_authority_source must contain exactly path and sha256")
+            source_ref = {"path": str(_path(source_ref["path"],
+                "calibration_plan_authority_source.path", file=True)), "sha256": source_ref["sha256"]}
+            validate_instruction_source(source_ref)
+            runtime["calibration_plan_authority_source"] = dict(source_ref)
+            runtime["calibration_manual_review_fallback"] = False
+        if stage == "day" and settings.get("day_plan_authority_source") is not None:
+            from .calibration_plan_authority import validate_day_instruction_source
+            source_ref = settings["day_plan_authority_source"]
+            if not isinstance(source_ref, dict) or set(source_ref) != {"path", "sha256"}:
+                raise ValueError("day_plan_authority_source must contain exactly path and sha256")
+            source_ref = {"path": str(_path(source_ref["path"],
+                "day_plan_authority_source.path", file=True)), "sha256": source_ref["sha256"]}
+            if data["admission"].get("workflow_profile") not in DAY_PROFILES:
+                raise ValueError("automatic DAY plan authority requires a registered DAY profile")
+            validate_day_instruction_source(source_ref)
+            runtime["day_plan_authority_source"] = dict(source_ref)
+            runtime["day_manual_review_fallback"] = False
         if data["admission"].get("workflow_profile"):
             runtime.update(workflow_profile=data["admission"]["workflow_profile"],
                 provider_registration_timeout_seconds=provider_registration,
@@ -1459,20 +1953,49 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
                 "prepared_stage_path": str(stage_private / "prepared-stage.json"),
                 "bindings_path": str(stage_private / "observer-bindings.json"),
                 "launch_receipt_root": str(stage_private / "observer-launch-receipts")}
+        day_profile = data["admission"].get("workflow_profile")
+        checkpoint_input = settings.get("stage_inputs", {}).get("day", {}).get("day_checkpoint")
+        if day_profile == DAY_27H_PROFILE:
+            storage_review = _gate_rows(settings, "day", draft=draft)["size_export_review"].get("fields", {})
+            if (storage_review.get("guest_free_evidence_status") != "deferred_until_guest_boot"
+                    or storage_review.get("minimum_guest_free_bytes") != 17_381_195_776):
+                raise ValueError("diagnostic_day_27h_v1 requires its exact deferred guest-free floor")
+            runtime["guest_free_space_preflight"] = {
+                "minimum_free_bytes": 17_381_195_776,
+                "command_timeout_seconds": 30}
+            required_checkpoint = {"cadence_seconds", "maximum_checkpoint_bytes",
+                "maximum_source_bytes", "maximum_transfer_seconds",
+                "maximum_io_bytes_per_second", "maximum_attempts"}
+            if not isinstance(checkpoint_input, dict) or set(checkpoint_input) != required_checkpoint:
+                raise ValueError("diagnostic_day_27h_v1 requires exact source-bound off-VM checkpoint settings")
+            if (checkpoint_input["cadence_seconds"] != 900
+                    or checkpoint_input["maximum_checkpoint_bytes"] != 134217728
+                    or checkpoint_input["maximum_source_bytes"] != 2147483648
+                    or checkpoint_input["maximum_transfer_seconds"] != 90
+                    or checkpoint_input["maximum_attempts"] != 110
+                    or type(checkpoint_input["maximum_io_bytes_per_second"]) not in {int, float}
+                    or not math.isfinite(checkpoint_input["maximum_io_bytes_per_second"])
+                    or checkpoint_input["maximum_io_bytes_per_second"] <= 0):
+                raise ValueError("diagnostic_day_27h_v1 checkpoint settings differ from the fixed finite bounds")
+            checkpoint_root = stage_private / "day-checkpoints"
+            checkpoint_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if (checkpoint_root.is_symlink() or any(parent.is_symlink() for parent in checkpoint_root.parents)
+                    or checkpoint_root.resolve() != checkpoint_root.absolute()):
+                raise ValueError("DAY checkpoint scratch must be a real private per-run path")
+            runtime["day_checkpoint"] = {"enabled": True,
+                "destination_root": str(checkpoint_root), **checkpoint_input}
+        elif checkpoint_input is not None:
+            raise ValueError("off-VM checkpoint settings are restricted to diagnostic_day_27h_v1")
         if settings.get("archive_sink") is not None:
             runtime["archive_sink"] = copy.deepcopy(settings["archive_sink"])
             if stage in {"day", "week"}:
-                review = _gate_rows(settings, stage)["size_export_review"].get("fields", {})
+                review = _gate_rows(settings, stage, draft=draft)["size_export_review"].get("fields", {})
                 runtime["archive_sink"]["controller_quota_free_bytes"] = review["controller_quota_free_bytes"]
                 runtime["archive_sink"]["controller_quota_evidence_sha256"] = review["controller_quota_evidence_sha256"]
             if stage == "week" and "replay_quota_refresh" in runtime["archive_sink"]:
-                # Validation pins the operator-reviewed base roots. Each prepared
-                # stage receives private child roots, so bind the generated runtime
-                # to those exact children before hashing it into the entry.
                 runtime["archive_sink"]["replay_quota_refresh"] = _generated_week_replay_quota_scope(
                     runtime["archive_sink"]["replay_quota_refresh"],
-                    base_state=Path(settings["state_root"]),
-                    base_results=Path(settings["results_root"]),
+                    base_state=Path(settings["state_root"]), base_results=Path(settings["results_root"]),
                     generated_state=stage_private, generated_results=result,
                     repository_root=root, archive_sink=runtime["archive_sink"])
         runtime_path = private / entry["entry_id"] / "runtime.json"
@@ -1496,9 +2019,8 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
         "approval_refs": approvals, "cost_input_path": str(cost_path),
         "cost_input_sha256": _sha(cost_path),
         "backup_destination": settings.get("backup_destination"), "notification_hook": settings.get("notification_hook")}
-    stage_data["week_replay_quota_refresh_enabled"] = bool(stage == "week"
-        and isinstance(settings.get("archive_sink"), dict)
-        and "replay_quota_refresh" in settings["archive_sink"])
+    if plan.get("calendar_variant") is not None:
+        stage_data["calendar_variant"] = plan["calendar_variant"]
     if stage in {"day", "acceptance", "calibration", "week"}:
         stage_data.update(campaign_id=stage_id,
             observer_bindings_path=str(private / "observer-bindings.json"),
@@ -1564,6 +2086,34 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
                 raise ValueError(f"reused {entry['entry_id']} failure evidence does not match the exact prepared config/runtime sources")
             entry["reused_failure_check"] = {"source_path": str(source), "source_sha256": source_hash,
                 "attempt_id": old["attempt_id"]}
+    elif stage == "day":
+        entry = entries[0]
+        participants = [{"entry_id": entry["entry_id"], "provider": provider, "run_id": run_id}
+            for provider, run_id in sorted(entry["run_ids"].items())]
+        if entry["entry_id"] != "DAY" or len(participants) != 3:
+            raise ValueError("diagnostic-day start barrier requires exactly three initialized provider children")
+        start_barrier = {"schema_version": 1, "barrier_id": f"{stage_id}-day-measurement-start",
+            "expected_participants": participants,
+            "barrier_root": str(Path(state_root) / stage_id / "measurement-barriers" / "day-start")}
+        if runtime.get("workflow_profile") in DAY_PROFILES:
+            if runtime.get("day_plan_authority_source") is None:
+                raise ValueError("26-hour DAY profile requires the exact source-bound automatic plan path")
+            execution_window = _profile_execution_window(inputs, "day")
+            start_barrier.update(start_policy="independent_ready", execution_window=execution_window,
+                dispatch_window_utc=_profile_dispatch_window(inputs, "day", execution_window))
+            stage_data["day_plan_authority_source"] = dict(runtime["day_plan_authority_source"])
+            stage_data["dispatch_window_utc"] = start_barrier["dispatch_window_utc"]
+        else:
+            if runtime.get("day_plan_authority_source") is not None:
+                raise ValueError("automatic DAY plan authority is limited to the registered DAY profiles")
+        if runtime.get("workflow_profile") in DAY_PROFILES:
+            stage_data["measurement_start_barrier"] = start_barrier
+            runtime_path = Path(entry["runtime_config_path"])
+            runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
+            runtime["measurement_start_barrier"] = start_barrier
+            runtime["dispatch_window_utc"] = start_barrier["dispatch_window_utc"]
+            atomic_write_json(runtime_path, runtime)
+            entry["runtime_config_sha256"] = _sha(runtime_path)
     elif stage == "calibration":
         entry = entries[0]
         participants = [{"entry_id": entry["entry_id"], "provider": provider, "run_id": run_id}
@@ -1575,12 +2125,24 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
             "barrier_root": str(Path(state_root) / stage_id / "measurement-barriers" / "calibration-start")}
         if runtime.get("workflow_profile") == CALIBRATION_PROFILE:
             execution_window = _profile_execution_window(inputs, "calibration")
-            start_barrier.update(start_policy="all_ready", execution_window=execution_window,
+            source_ref = settings.get("calibration_plan_authority_source")
+            requested_start_policy = settings.get("stage_inputs", {}).get("calibration", {}).get(
+                "start_policy", "independent_ready" if source_ref is not None else "all_ready")
+            if requested_start_policy not in {"all_ready", "independent_ready"}:
+                raise ValueError("calibration start_policy must be all_ready or independent_ready")
+            if requested_start_policy == "independent_ready" and source_ref is None:
+                raise ValueError("independent-ready CAL requires the exact source-bound automatic plan authority")
+            if source_ref is not None and requested_start_policy != "independent_ready":
+                raise ValueError("Source 02 CAL authority requires independent-ready start policy")
+            start_barrier.update(start_policy=requested_start_policy, execution_window=execution_window,
                 dispatch_window_utc=_profile_dispatch_window(inputs, "calibration", execution_window),
-                ready_window_seconds=600)
+                **({"ready_window_seconds": 600} if requested_start_policy == "all_ready" else {}))
         else:
             start_barrier["start_utc"] = _utc(inputs["start_utc"], "calibration.start_utc").isoformat()
         stage_data["measurement_start_barrier"] = start_barrier
+        if runtime.get("calibration_plan_authority_source") is not None:
+            stage_data["calibration_plan_authority_source"] = dict(
+                runtime["calibration_plan_authority_source"])
         if runtime.get("workflow_profile") == CALIBRATION_PROFILE:
             stage_data["dispatch_window_utc"] = start_barrier["dispatch_window_utc"]
         runtime_path = Path(entry["runtime_config_path"])
@@ -1591,14 +2153,16 @@ def prepare_stage(plan: dict, settings: dict, root: Path, state_root: Path,
         atomic_write_json(runtime_path, runtime)
         entry["runtime_config_sha256"] = _sha(runtime_path)
     if auxiliary_opt_in:
-        expected_entries = {"V-S1", "V-S3"} if stage == "acceptance" else {"CAL-S1"}
+        expected_entries = ({"V-S1", "V-S3"} if stage == "acceptance" else
+            {"CAL-S1"} if stage == "calibration" else {"DAY"})
         if {owner["entry_id"] for owner in azure_cleanup_owners} != expected_entries:
-            raise ValueError("Azure auxiliary cleanup draft must bind exactly the supported S1/S3 or CAL-S1 owner set")
+            raise ValueError("Azure auxiliary cleanup draft must bind exactly the supported S1/S3, CAL-S1, or DAY owner set")
         cohort_id = f"{stage_id}-azure-shared-cleanup"
         cohort_root = private / "azure-shared-cleanup-state"
         manifest_path = private / "azure-auxiliary-cleanup-scope.json"
         card_path = Path(approvals["azure_shared_cleanup"])
-        profile = "normal_pair" if stage == "acceptance" else "calibration_self"
+        profile = ("normal_pair" if stage == "acceptance" else
+            "calibration_self" if stage == "calibration" else "diagnostic_day_27h")
         watcher_group = "/subscriptions/188a5848-76fb-4d57-8f2a-32c09284d486/resourceGroups/NetworkWatcherRG"
         watcher_id = watcher_group + "/providers/Microsoft.Network/networkWatchers/NetworkWatcher_swedencentral"
         selected_entries = [entry for entry in entries if entry["entry_id"] in expected_entries]
@@ -1652,7 +2216,7 @@ def activate_prepared_stage(prepared: dict, settings: dict, root: Path, *, prefl
     if not isinstance(prepared, dict) or prepared.get("status") != "DRAFT_UNAPPROVED":
         raise ValueError("only an explicitly unapproved prepared-stage draft can be activated")
     stage, stage_id = prepared.get("stage"), prepared.get("stage_id")
-    if stage not in {"acceptance", "calibration"} or not isinstance(stage_id, str) or not stage_id:
+    if stage not in {"acceptance", "calibration", "day", "week"} or not isinstance(stage_id, str) or not stage_id:
         raise ValueError("prepared draft identity is incomplete")
     entries = prepared.get("entries")
     if not isinstance(entries, list) or not entries:
@@ -1667,7 +2231,12 @@ def activate_prepared_stage(prepared: dict, settings: dict, root: Path, *, prefl
     if _sha(cost_path) != prepared.get("cost_input_sha256"):
         raise ValueError("prepared cost input changed")
     aliases = {entry["config_alias"]: entry["source_config_path"] for entry in entries}
-    errors = validate_stage_inputs({"stage": stage, "configs": aliases}, settings, Path(root),
+    if stage == "calibration":
+        settings["_cal_frozen_stage_id"] = stage_id
+    validation_plan = {"stage": stage, "configs": aliases}
+    if prepared.get("calendar_variant") is not None:
+        validation_plan["calendar_variant"] = prepared["calendar_variant"]
+    errors = validate_stage_inputs(validation_plan, settings, Path(root),
         local_preparation=True, draft=False)
     if errors:
         raise ValueError("draft prerequisites remain incomplete: " + "; ".join(errors))
@@ -1751,7 +2320,11 @@ def activate_prepared_stage(prepared: dict, settings: dict, root: Path, *, prefl
     if refs != prepared.get("approval_refs"):
         raise ValueError("activated approval paths differ from preallocated draft references")
     activated = copy.deepcopy(prepared)
-    if stage == "acceptance":
+    if stage == "week":
+        # WEEK drafts omit launch policy until all source-bound gates have
+        # passed. Bind the exact paired S1/S3 policy to the activated stage.
+        activated["dispatch_policy"] = _weekly_dispatch_policy(settings, refs)
+    elif stage == "acceptance":
         activated["dispatch_policy"] = _acceptance_dispatch_policy(settings, refs)
     activated["status"] = "READY_FOR_ADMISSION"
     activated["approval_files_created"] = True

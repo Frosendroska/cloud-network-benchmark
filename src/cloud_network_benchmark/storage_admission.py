@@ -28,7 +28,8 @@ def validate_controller_quota_evidence(free_bytes: int, evidence_path: Path, evi
 
 def validate_storage_review(stage: str, review: Mapping, *, minimum_free_bytes: int,
                             results_path: Path, disk_free: Callable[[Path], int] | None = None,
-                            storage_mode: str = "local", restore_path: Path | None = None) -> dict:
+                            storage_mode: str = "local", restore_path: Path | None = None,
+                            workflow_profile: str | None = None) -> dict:
     """Fail closed unless measured source and destination projections fit.
 
     WEEK projects 168 closed child-run directories; DAY projects one 24-hour
@@ -53,11 +54,18 @@ def validate_storage_review(stage: str, review: Mapping, *, minimum_free_bytes: 
             "controller_reserve_bytes",
             "maximum_guest_archive_bytes", "controller_quota_free_bytes",
             "controller_quota_evidence_path", "controller_quota_evidence_sha256"}
+    deferred_guest = (stage == "day" and workflow_profile == "diagnostic_day_27h_v1"
+        and review.get("guest_free_evidence_status") == "deferred_until_guest_boot"
+        and type(review.get("minimum_guest_free_bytes")) is int
+        and review.get("minimum_guest_free_bytes") == 17_381_195_776)
+    if deferred_guest:
+        required_fields.remove("measured_guest_free_bytes")
+        required_fields |= {"guest_free_evidence_status", "minimum_guest_free_bytes"}
     missing = sorted(required_fields - set(review))
     if missing:
         raise ValueError("storage review missing measured fields: " + ", ".join(missing))
     integers = required_fields - {"archive_manifest_sha256", "archive_checksum_verified",
-        "controller_quota_evidence_path", "controller_quota_evidence_sha256"}
+        "controller_quota_evidence_path", "controller_quota_evidence_sha256", "guest_free_evidence_status"}
     for field in integers:
         if type(review[field]) is not int or review[field] < 0:
             raise ValueError(f"storage review {field} must be a nonnegative integer")
@@ -77,7 +85,7 @@ def validate_storage_review(stage: str, review: Mapping, *, minimum_free_bytes: 
     if count < 1 or review["expected_archive_bytes"] <= 0 or review["expected_archive_bytes"] > count * FAT32_FILE_LIMIT:
         raise ValueError("expected_archive_part_count does not cover archive bytes under FAT32 limits")
     guest_required = review["max_guest_raw_bytes"] + review["guest_headroom_bytes"]
-    if review["measured_guest_free_bytes"] < guest_required:
+    if not deferred_guest and review["measured_guest_free_bytes"] < guest_required:
         raise ValueError("measured guest free space does not cover projected per-guest output and headroom")
     if storage_mode == "local":
         destination_required = (review["expected_raw_bytes"] + review["expected_archive_bytes"]
@@ -91,7 +99,12 @@ def validate_storage_review(stage: str, review: Mapping, *, minimum_free_bytes: 
         reserve = review["controller_reserve_bytes"]
         maximum_guest_archive = review["maximum_guest_archive_bytes"]
         guest_required += maximum_guest_archive
-        if review["measured_guest_free_bytes"] < guest_required:
+        if deferred_guest:
+            exact_floor = (guest_required + review["maximum_archive_part_bytes"] + 134_217_728)
+            if (review["minimum_guest_free_bytes"] != exact_floor
+                    or exact_floor != 17_381_195_776):
+                raise ValueError("deferred DAY guest-free floor does not cover raw output, archive, headroom and bounded staging")
+        elif review["measured_guest_free_bytes"] < guest_required:
             raise ValueError("measured guest free space does not cover raw output, compressed archive and headroom")
         validate_controller_quota_evidence(review["controller_quota_free_bytes"],
             review["controller_quota_evidence_path"], review["controller_quota_evidence_sha256"])
@@ -129,6 +142,8 @@ def validate_storage_review(stage: str, review: Mapping, *, minimum_free_bytes: 
             "controller_peak_required_bytes": controller_peak,
             "restore_destination_required_bytes": restore_required,
             "observed_restore_free_bytes": observed_restore_free,
-            "guest_required_free_bytes": guest_required,
+            "guest_free_evidence_status": ("deferred_until_guest_boot" if deferred_guest else "measured"),
+            "observed_guest_free_bytes": (None if deferred_guest else review["measured_guest_free_bytes"]),
+            "guest_required_free_bytes": (review["minimum_guest_free_bytes"] if deferred_guest else guest_required),
             "destination_required_free_bytes": destination_required,
             "observed_destination_free_bytes": observed_free}

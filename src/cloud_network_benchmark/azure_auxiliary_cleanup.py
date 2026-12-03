@@ -655,7 +655,9 @@ def _finite_monotonic(value: Any, label: str) -> float:
 
 def _validate_precreation_baseline(baseline: dict[str, Any], owner: dict[str, Any], spec: dict[str, Any]) -> None:
     from datetime import datetime, timezone
-    expected_profile = "all_cloud_acceptance_v1" if spec["profile"] == "normal_pair" else "all_cloud_calibration_v1"
+    expected_profile = {"normal_pair": "all_cloud_acceptance_v1",
+        "calibration_self": "all_cloud_calibration_v1",
+        "diagnostic_day_27h": "diagnostic_day_27h_v1"}[spec["profile"]]
     try:
         started = datetime.fromisoformat(baseline["capture_started_at_utc"].replace("Z", "+00:00"))
         finished = datetime.fromisoformat(baseline["capture_finished_at_utc"].replace("Z", "+00:00"))
@@ -724,7 +726,7 @@ def validate_spec(spec: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Azure auxiliary cleanup runtime binding is malformed")
     if type(spec["schema_version"]) is not int or spec["schema_version"] != 1:
         raise ValueError("Azure auxiliary cleanup schema is unsupported")
-    if spec["profile"] not in {"normal_pair", "calibration_self"}:
+    if spec["profile"] not in {"normal_pair", "calibration_self", "diagnostic_day_27h"}:
         raise ValueError("Azure auxiliary cleanup profile is unsupported")
     if (not isinstance(spec["cohort_id"], str)
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", spec["cohort_id"])
@@ -861,7 +863,8 @@ def validate_spec(spec: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("Azure auxiliary cleanup owner IDs differ from the exact bound subscription/deployment")
     if len({owner_key(owner) for owner in owners}) != expected_count:
         raise ValueError("Azure auxiliary cleanup owners are not unique")
-    expected_entries = {"V-S1", "V-S3"} if spec["profile"] == "normal_pair" else {"CAL-S1"}
+    expected_entries = ({"V-S1", "V-S3"} if spec["profile"] == "normal_pair" else
+        {"CAL-S1"} if spec["profile"] == "calibration_self" else {"DAY"})
     if {owner["entry_id"] for owner in owners} != expected_entries:
         raise ValueError("Azure auxiliary cleanup owner set is outside the exact normal or CAL scope")
     if member_entries != expected_entries:

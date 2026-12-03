@@ -22,6 +22,20 @@ ACTIVATED_STATUS = "READY_FOR_ADMISSION"
 
 def validate_fixed_batch_scope(stages: list[dict[str, Any]]) -> None:
     """Enforce the one authorized pre-DAY batch shape before writing a card draft."""
+    if len(stages) == 1 and stages[0].get("stage") == "day":
+        entries = stages[0].get("entries", [])
+        if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+            raise ValueError("DAY draft requires one DAY entry with all three provider child runs")
+        run_ids = entries[0].get("run_ids")
+        if (entries[0].get("entry_id") != "DAY"
+                or not isinstance(run_ids, dict) or set(run_ids) != {"aws", "azure", "gcp"}):
+            raise ValueError("DAY draft requires one DAY entry with all three provider child runs")
+        run_id_values = list(run_ids.values())
+        if any(not isinstance(run_id, str) or not run_id for run_id in run_id_values):
+            raise ValueError("DAY draft requires three unique provider child run IDs")
+        if len(set(run_id_values)) != 3:
+            raise ValueError("DAY draft requires three unique provider child run IDs")
+        return
     by_stage = {stage.get("stage"): stage for stage in stages}
     if len(stages) != 2 or set(by_stage) != {"acceptance", "calibration"}:
         raise ValueError("fixed pre-DAY draft requires exactly acceptance and calibration stages")

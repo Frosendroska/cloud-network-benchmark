@@ -1,4 +1,4 @@
-"""Finite, opt-in timing bounds for the all-cloud validation campaign.
+"""Finite, opt-in workflow bounds for source-bound multi-cloud campaigns.
 
 These are conservative admission ceilings, not observed durations. They do
 not require waiting for the cap when work finishes early.
@@ -11,6 +11,9 @@ from copy import deepcopy
 ACCEPTANCE_PROFILE = "all_cloud_acceptance_v1"
 CALIBRATION_PROFILE = "all_cloud_calibration_v1"
 FAILURE_PROFILE = "all_cloud_failure_acceptance_v1"
+DAY_26H_PROFILE = "diagnostic_day_26h_v1"
+DAY_27H_PROFILE = "diagnostic_day_27h_v1"
+DAY_PROFILES = frozenset({DAY_26H_PROFILE, DAY_27H_PROFILE})
 PROFILE_SPECS = {
     ACCEPTANCE_PROFILE: {
         "stage": "acceptance", "mode": "acceptance", "cap_seconds": 4200,
@@ -45,6 +48,30 @@ PROFILE_SPECS = {
             "measurement_seconds": 100, "measurement_shutdown_seconds": 15,
             "retrieval_seconds": 300, "cleanup_seconds": 660,
             "provider_leads_seconds": {"aws": 720, "azure": 720, "gcp": 720},
+        },
+        "provider_registration_seconds": 300,
+    },
+    DAY_26H_PROFILE: {
+        "stage": "day", "mode": "diagnostic_day", "cap_seconds": 93600,
+        "barrier_seconds": 60,
+        "allowance": {
+            "registration_seconds": 900, "provision_seconds": 900,
+            "readiness_seconds": 600, "stabilization_seconds": 60,
+            "measurement_seconds": 86430, "measurement_shutdown_seconds": 15,
+            "retrieval_seconds": 1800, "cleanup_seconds": 660,
+            "provider_leads_seconds": {"aws": 360, "azure": 120, "gcp": 30},
+        },
+        "provider_registration_seconds": 300,
+    },
+    DAY_27H_PROFILE: {
+        "stage": "day", "mode": "diagnostic_day", "cap_seconds": 97200,
+        "barrier_seconds": 60,
+        "allowance": {
+            "registration_seconds": 900, "provision_seconds": 900,
+            "readiness_seconds": 600, "stabilization_seconds": 60,
+            "measurement_seconds": 86430, "measurement_shutdown_seconds": 15,
+            "retrieval_seconds": 5400, "cleanup_seconds": 660,
+            "provider_leads_seconds": {"aws": 360, "azure": 120, "gcp": 30},
         },
         "provider_registration_seconds": 300,
     },

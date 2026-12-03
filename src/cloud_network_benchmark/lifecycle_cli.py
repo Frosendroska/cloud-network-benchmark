@@ -7,7 +7,7 @@ import hashlib
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -82,6 +82,18 @@ def _safe_diagnostic_payload(value: Any, *, byte_limit: int = 512) -> dict[str, 
         "diagnostic_truncated": len(sanitized_bytes) > byte_limit,
         "source_scan_truncated": len(source_prefix) < source_bytes}
 
+
+def _bind_week_financial_authorization(runtime: dict[str, Any], *, source_path: Path,
+                                      source_sha256: str, evidence_id: str,
+                                      authority_ref: dict[str, Any], receipt_ref: dict[str, Any] | None = None) -> None:
+    """Bind the frozen WEEK financial card while retaining other gate sources."""
+    evidence = runtime.get("approval_evidence", {})
+    if not isinstance(evidence, dict):
+        raise ValueError("runtime approval evidence must be an object")
+    runtime["approval_evidence"] = {**evidence, "paid_authorization": {
+        "evidence_id": evidence_id, "source_path": str(source_path), "source_sha256": source_sha256},
+        "week_plan_authority": authority_ref,
+        **({"week_financial_freshness_receipt": receipt_ref} if receipt_ref is not None else {})}
 
 def _prepare_failure_projection(run_id: str, provider: str, outcome: Any) -> dict[str, Any] | None:
     """Project bounded failed-prepare diagnostics, never raw console/request data."""
@@ -161,8 +173,6 @@ def _prepare_failure_projection(run_id: str, provider: str, outcome: Any) -> dic
         "commands": commands, "commands_truncated": len(command_rows) > 32}
 
 
-
-
 def _measurement_failure_projection(run_id: str, provider: str, outcome: Any) -> dict[str, Any] | None:
     """Project bounded failed-measurement evidence without changing its outcome."""
     if (getattr(outcome, "stage", None) != "measure"
@@ -219,6 +229,42 @@ def _measurement_failure_projection(run_id: str, provider: str, outcome: Any) ->
         projected["outcome_source"] = {"source_bytes": len(source_bytes),
             "source_sha256": hashlib.sha256(source_bytes).hexdigest()}
     return projected
+
+
+def _close_failure_projection(run_id: str, provider: str, outcome: Any) -> dict[str, Any] | None:
+    """Project bounded close-stage failure evidence without inventing a cause."""
+    if (getattr(outcome, "stage", None) != "close"
+            or getattr(outcome, "succeeded", None) is not False):
+        return None
+    evidence = getattr(outcome, "evidence", None)
+    if not isinstance(evidence, dict):
+        evidence = {}
+    diagnostics = evidence.get("diagnostics", {})
+    rows = {}
+    if isinstance(diagnostics, dict):
+        for role in ("vm_a", "vm_b"):
+            value = diagnostics.get(role)
+            if value is None:
+                continue
+            failures = getattr(value, "failures", ()) or ()
+            rows[role] = {"state": _bounded_diagnostic(getattr(value, "state", None), 40),
+                "closed_at": _bounded_diagnostic(getattr(value, "closed_at", None), 48),
+                "failure_count": len(failures),
+                "failures": [_bounded_diagnostic(item, 240) for item in failures[:8]]}
+    listeners = evidence.get("listeners")
+    observations = getattr(listeners, "observations", {}) if listeners is not None else {}
+    listener_rows = {}
+    if isinstance(observations, dict):
+        for name, value in list(observations.items())[:8]:
+            if isinstance(value, dict):
+                listener_rows[_bounded_diagnostic(name, 40)] = {
+                    key: _bounded_diagnostic(value.get(key), 120)
+                    for key in ("ActiveState", "LoadState", "MainPID", "closure_timestamp_basis", "closed_at_utc")
+                    if value.get(key) is not None}
+    return {"run_id": run_id, "provider": provider, "stage": "close",
+        "failure": _safe_diagnostic_payload(evidence.get("failure")),
+        "diagnostics": rows, "listeners": listener_rows,
+        "measurement_ended_at": _bounded_diagnostic(evidence.get("measurement_ended_at"), 48)}
 
 
 def _retrieve_failure_projection(run_id: str, provider: str, outcome: Any) -> dict[str, Any] | None:
@@ -336,14 +382,62 @@ def _verified_replay_entry(*, capsule_path: Path, capsule_sha256: str,
     if len(entries) != 1:
         raise ValueError("runtime does not identify exactly one registered campaign entry")
     entry = entries[0]
+    capsule_children = capsule.get("child_manifests")
+    capsule_provider_results = capsule.get("provider_results")
+    capsule_archives = capsule.get("archives")
+    if (not isinstance(capsule_children, dict) or not isinstance(capsule_provider_results, dict)
+            or not isinstance(capsule_archives, dict) or not capsule_archives):
+        raise ValueError("replay capsule provider records are malformed")
     capsule_runs = {provider: str(child.get("run_id"))
-        for provider, child in capsule.get("child_manifests", {}).items() if isinstance(child, dict)}
-    if not capsule_runs or entry.get("run_ids") != capsule_runs:
-        raise ValueError("registered campaign run ids differ from the replay capsule")
-    parent_relative = Path(capsule.get("parent_path", ""))
-    if parent_relative.is_absolute() or ".." in parent_relative.parts:
-        raise ValueError("replay capsule parent path is unsafe")
-    capsule_parent = (repository_root / parent_relative).resolve(strict=True)
+        for provider, child in capsule_children.items() if isinstance(child, dict)}
+    all_capsule_providers = set(capsule_provider_results)
+    registered_runs = entry.get("run_ids")
+    partial_week = capsule.get("week_partial") is True
+    if (not capsule_runs or not isinstance(registered_runs, dict)
+            or set(registered_runs) != all_capsule_providers
+            or any(registered_runs.get(provider) != run_id for provider, run_id in capsule_runs.items())
+            or not set(capsule_runs) <= all_capsule_providers
+            or set(capsule_runs) != set(capsule_archives)
+            or (not partial_week and set(capsule_runs) != all_capsule_providers)):
+        raise ValueError("registered campaign run ids differ from the replay capsule provider set")
+    if partial_week:
+        if stage.get("stage") != "week" or capsule.get("comparison_eligibility") not in {
+                None, "ineligible_partial_provider_archive"}:
+            raise ValueError("partial provider replay is restricted to a WEEK capsule")
+    approved_root_text = capsule.get("approved_results_root")
+    if partial_week and approved_root_text != str(results_root):
+        raise ValueError("partial WEEK replay must bind the prepared stage results root")
+
+    def capsule_source(value: str, label: str) -> Path:
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"replay capsule {label} path is missing")
+        if value.startswith("@approved-results/"):
+            if approved_root_text != str(results_root):
+                raise ValueError("capsule approved results root differs from the prepared stage")
+            relative = Path(value.removeprefix("@approved-results/"))
+            if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+                raise ValueError(f"replay capsule {label} path is unsafe")
+            unresolved = results_root / relative
+            if any(parent.is_symlink() for parent in (unresolved, *unresolved.parents)
+                    if parent == results_root or results_root in parent.parents):
+                raise ValueError(f"replay capsule {label} contains a symlink component")
+            target = unresolved.resolve(strict=True)
+            if target != results_root and results_root not in target.parents:
+                raise ValueError(f"replay capsule {label} escapes the prepared results root")
+            return target
+        relative = Path(value)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(f"replay capsule {label} path is unsafe")
+        unresolved = repository_root / relative
+        if any(parent.is_symlink() for parent in (unresolved, *unresolved.parents)
+                if parent == repository_root or repository_root in parent.parents):
+            raise ValueError(f"replay capsule {label} contains a symlink component")
+        target = unresolved.resolve(strict=True)
+        if target != repository_root and repository_root not in target.parents:
+            raise ValueError(f"replay capsule {label} escapes the repository")
+        return target
+
+    capsule_parent = capsule_source(capsule.get("parent_path"), "parent manifest")
     registered_parent = Path(entry.get("parent_manifest_path", "")).resolve(strict=True)
     if capsule_parent != registered_parent:
         raise ValueError("registered parent manifest differs from replay capsule")
@@ -357,16 +451,17 @@ def _verified_replay_entry(*, capsule_path: Path, capsule_sha256: str,
             or Path(replay_ref.get("path", "")).resolve(strict=True) != capsule_path.resolve(strict=True)):
         raise ValueError("campaign journal does not bind this capsule to a closed archive-pending entry")
     result_paths = capsule.get("result_paths")
-    if not isinstance(result_paths, dict) or set(result_paths) != set(capsule_runs):
+    child_paths = capsule.get("child_paths")
+    if (not isinstance(result_paths, dict) or not isinstance(child_paths, dict)
+            or set(result_paths) != set(capsule_runs) or set(child_paths) != set(capsule_runs)):
         raise ValueError("replay capsule result roots do not match its registered provider set")
-    for relative in result_paths.values():
-        if not isinstance(relative, str):
-            raise ValueError("replay capsule has an invalid result path")
-        result_path = (repository_root / relative).resolve(strict=True)
-        try:
-            result_path.relative_to(results_root)
-        except ValueError as exc:
-            raise ValueError("replay capsule result path is outside the registered stage results root") from exc
+    for provider in capsule_runs:
+        for mapping, label in ((result_paths, "result"), (child_paths, "child manifest")):
+            target = capsule_source(mapping[provider], label)
+            try:
+                target.relative_to(results_root)
+            except ValueError as exc:
+                raise ValueError(f"replay capsule {label} is outside the registered stage results root") from exc
     return entry_id, results_root
 
 
@@ -447,6 +542,38 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--private-root", required=True, type=Path)
             command.add_argument("--controller-session", required=True)
             command.add_argument("--execution-scope", choices=("paid_request",), required=True)
+            command.add_argument("--acceptance-plan-authority", type=Path)
+            command.add_argument("--acceptance-plan-authority-sha256")
+            command.add_argument("--acceptance-stage-id")
+            command.add_argument("--acceptance-entry-id")
+            command.add_argument("--acceptance-draft-sha256")
+            command.add_argument("--acceptance-scope-sha256")
+            command.add_argument("--acceptance-implementation-source-sha256")
+            command.add_argument("--acceptance-config-sha256")
+            command.add_argument("--acceptance-runtime-sha256")
+            command.add_argument("--acceptance-schedule-sha256")
+            command.add_argument("--acceptance-scheduled-start")
+            command.add_argument("--calibration-plan-authority", type=Path)
+            command.add_argument("--calibration-plan-authority-sha256")
+            command.add_argument("--day-plan-authority", type=Path)
+            command.add_argument("--day-plan-authority-sha256")
+            command.add_argument("--week-plan-authority", type=Path)
+            command.add_argument("--week-plan-authority-sha256")
+            command.add_argument("--week-stage-id")
+            command.add_argument("--week-entry-id")
+            command.add_argument("--week-entry-config-sha256")
+            command.add_argument("--week-entry-runtime-sha256")
+            command.add_argument("--week-entry-schedule-sha256")
+            command.add_argument("--week-scheduled-start")
+            command.add_argument("--week-launch-at")
+            command.add_argument("--week-campaign-scope-sha256")
+            command.add_argument("--week-draft-sha256")
+            command.add_argument("--week-financial-source", type=Path)
+            command.add_argument("--week-financial-source-sha256")
+            command.add_argument("--week-financial-freshness-receipt", type=Path)
+            command.add_argument("--week-financial-freshness-receipt-sha256")
+            command.add_argument("--week-source-transition-plan", type=Path)
+            command.add_argument("--week-source-transition-plan-sha256")
     cleanup = commands.add_parser("cleanup")
     cleanup.add_argument("--recovery", required=True, type=Path)
     cleanup.add_argument("--runtime-config", type=Path,
@@ -489,6 +616,10 @@ class CountingRunner:
         self.delegate = delegate
         self.actions = []
 
+    @property
+    def supports_concurrent_commands(self):
+        return bool(getattr(self.delegate, "supports_concurrent_commands", False))
+
     def run(self, request):
         self.actions.append(request.action_id)
         return self.delegate.run(request)
@@ -512,8 +643,221 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                 if not path.is_file() or path.is_symlink():
                     raise ValueError(f"required local input is unavailable: {path.name}")
             resolved, _ = resolve_campaign(args.config, Path.cwd())
+            transition_ref = None
+            if args.action == "run":
+                transition_values = (args.week_source_transition_plan,
+                    args.week_source_transition_plan_sha256)
+                if any(value is not None for value in transition_values):
+                    if any(value is None for value in transition_values):
+                        raise ValueError("WEEK source-transition command reference is incomplete")
+                    transition_ref = {"path": str(args.week_source_transition_plan),
+                        "sha256": args.week_source_transition_plan_sha256}
             runtime = load_runtime_config(args.runtime_config,
-                selected_providers={str(provider) for provider in resolved.selected_providers})
+                selected_providers={str(provider) for provider in resolved.selected_providers},
+                week_source_transition_ref=transition_ref)
+            if args.action == "run":
+                authority_args = (args.acceptance_plan_authority, args.acceptance_plan_authority_sha256,
+                    args.acceptance_stage_id, args.acceptance_entry_id, args.acceptance_draft_sha256,
+                    args.acceptance_scope_sha256, args.acceptance_implementation_source_sha256,
+                    args.acceptance_config_sha256, args.acceptance_runtime_sha256,
+                    args.acceptance_scheduled_start)
+                if any(value is not None for value in authority_args):
+                    if any(value is None for value in authority_args):
+                        raise ValueError("acceptance plan authority command binding is incomplete")
+                    if args.acceptance_entry_id not in {"V-S1", "V-S3"}:
+                        raise ValueError("machine saved-plan authority is limited to S1/S3 entries")
+                    runtime["acceptance_plan_authority"] = {"authority_ref": {
+                        "path": str(args.acceptance_plan_authority), "sha256": args.acceptance_plan_authority_sha256,
+                        "repository_root": str(Path.cwd())},
+                        "stage_id": args.acceptance_stage_id, "entry_id": args.acceptance_entry_id,
+                        "draft_sha256": args.acceptance_draft_sha256,
+                        "scope_sha256": args.acceptance_scope_sha256,
+                        "implementation_source_sha256": args.acceptance_implementation_source_sha256,
+                        "config_sha256": args.acceptance_config_sha256,
+                        "runtime_sha256": args.acceptance_runtime_sha256,
+                        "schedule_sha256": args.acceptance_schedule_sha256,
+                        "scheduled_start": args.acceptance_scheduled_start or None,
+                        "repository_root": str(Path.cwd()), "private_root": str(args.private_root)}
+                cal_args = (args.calibration_plan_authority,
+                    args.calibration_plan_authority_sha256)
+                if any(value is not None for value in cal_args):
+                    if any(value is None for value in cal_args):
+                        raise ValueError("CAL plan authority command binding is incomplete")
+                    if runtime.get("workflow_profile") != "all_cloud_calibration_v1":
+                        raise ValueError("CAL plan authority is limited to the all-cloud CAL profile")
+                    from .calibration_plan_authority import _digest, AUTHORITY_TYPE
+                    authority_path = Path(args.calibration_plan_authority)
+                    if _digest(authority_path) != args.calibration_plan_authority_sha256:
+                        raise ValueError("CAL plan authority changed before lifecycle start")
+                    authority = json.loads(authority_path.read_text(encoding="utf-8"))
+                    if authority.get("source_ref") != runtime.get("calibration_plan_authority_source"):
+                        raise ValueError("CAL plan authority Source differs from the frozen runtime Source")
+                    if (authority.get("config_sha256") != _digest(args.config)
+                            or authority.get("runtime_sha256") != _digest(args.runtime_config)
+                            or authority.get("entry_id") != "CAL-S1"
+                            or authority.get("stage_id") != runtime.get("observer", {}).get("stage_id")):
+                        raise ValueError("CAL plan authority differs from the launched config, runtime or stage")
+                    runtime["calibration_plan_authority"] = {
+                        "authority_type": AUTHORITY_TYPE,
+                        "authority_ref": {"path": str(authority_path),
+                            "sha256": args.calibration_plan_authority_sha256}}
+                elif (runtime.get("calibration_plan_authority_source") is not None
+                        or runtime.get("workflow_profile") == "all_cloud_calibration_v1"
+                        and runtime.get("measurement_start_barrier", {}).get("start_policy") == "independent_ready"):
+                    raise ValueError("source-bound automatic CAL must not fall back to manual plan review")
+                day_args = (args.day_plan_authority, args.day_plan_authority_sha256)
+                if any(value is not None for value in day_args):
+                    if any(value is None for value in day_args):
+                        raise ValueError("DAY plan authority command binding is incomplete")
+                    if runtime.get("workflow_profile") not in {"diagnostic_day_26h_v1", "diagnostic_day_27h_v1"}:
+                        raise ValueError("DAY plan authority is limited to the registered DAY profiles")
+                    from .calibration_plan_authority import _digest, DAY_AUTHORITY_TYPE
+                    authority_path = Path(args.day_plan_authority)
+                    if _digest(authority_path) != args.day_plan_authority_sha256:
+                        raise ValueError("DAY plan authority changed before lifecycle start")
+                    authority = json.loads(authority_path.read_text(encoding="utf-8"))
+                    if authority.get("source_ref") != runtime.get("day_plan_authority_source"):
+                        raise ValueError("DAY plan authority Source differs from the frozen runtime Source")
+                    if (authority.get("authority_type") != DAY_AUTHORITY_TYPE
+                            or authority.get("config_sha256") != _digest(args.config)
+                            or authority.get("runtime_sha256") != _digest(args.runtime_config)
+                            or authority.get("entry_id") != "DAY"
+                            or authority.get("stage_id") != runtime.get("observer", {}).get("stage_id")):
+                        raise ValueError("DAY plan authority differs from the launched config, runtime or stage")
+                    schedule_sha = _digest(args.schedule) if args.schedule is not None else None
+                    if authority.get("schedule_sha256") != schedule_sha:
+                        raise ValueError("DAY plan authority differs from the launched frozen schedule")
+                    if args.schedule is not None:
+                        matches = [row for row in load_schedule(args.schedule,
+                            config_paths={resolved.config_id: args.config}, repository_root=Path.cwd())
+                            if row.entry_id == args.row_id]
+                        if len(matches) != 1 or authority.get("scheduled_start") != (
+                                matches[0].scheduled_start.astimezone(timezone.utc).isoformat()):
+                            raise ValueError("DAY plan authority differs from the launched schedule row")
+                    runtime["day_plan_authority"] = {
+                        "authority_type": DAY_AUTHORITY_TYPE,
+                        "authority_ref": {"path": str(authority_path),
+                            "sha256": args.day_plan_authority_sha256}}
+                elif (runtime.get("day_plan_authority_source") is not None
+                        or runtime.get("workflow_profile") in {"diagnostic_day_26h_v1", "diagnostic_day_27h_v1"}
+                        and runtime.get("measurement_start_barrier", {}).get("start_policy") == "independent_ready"):
+                    raise ValueError("source-bound automatic DAY must not fall back to manual plan review")
+            if args.action == "run":
+                week_values = (args.week_plan_authority, args.week_plan_authority_sha256,
+                    args.week_stage_id, args.week_entry_id, args.week_entry_config_sha256,
+                    args.week_entry_runtime_sha256, args.week_entry_schedule_sha256,
+                    args.week_scheduled_start, args.week_campaign_scope_sha256, args.week_launch_at,
+                    args.week_draft_sha256, args.week_financial_source,
+                    args.week_financial_source_sha256)
+                if any(value is not None for value in week_values):
+                    if (args.action != "run" or any(value is None for value in week_values)
+                            or not args.week_entry_id.startswith("M-S")
+                            or ((args.week_financial_freshness_receipt is None)
+                                != (args.week_financial_freshness_receipt_sha256 is None))):
+                        raise ValueError("WEEK plan authority requires a complete original-entry lifecycle binding")
+                    authority_path = args.week_plan_authority.absolute()
+                    if (authority_path.is_symlink() or not authority_path.is_file()
+                            or hashlib.sha256(authority_path.read_bytes()).hexdigest() != args.week_plan_authority_sha256):
+                        raise ValueError("WEEK campaign authority is missing or changed")
+                    authority_doc = json.loads(authority_path.read_text(encoding="utf-8"))
+                    freshness_policy = authority_doc.get("financial_freshness_policy")
+                    from .week_plan_authority import (FINANCIAL_FRESHNESS_POLICY,
+                        FROZEN_REVIEWED_WEEK_PRICE_POLICY)
+                    frozen_review = (isinstance(freshness_policy, dict)
+                        and freshness_policy.get("policy_id") == FROZEN_REVIEWED_WEEK_PRICE_POLICY)
+                    dynamic_freshness = (isinstance(freshness_policy, dict)
+                        and freshness_policy.get("policy_id") == FINANCIAL_FRESHNESS_POLICY)
+                    if (authority_doc.get("authority_type") != "paired-week-full-campaign-v2"
+                            or not (frozen_review or dynamic_freshness)):
+                        raise ValueError("WEEK machine authority requires an explicit reviewed-price or freshness policy")
+                    receipt_path = args.week_financial_freshness_receipt
+                    receipt_sha = args.week_financial_freshness_receipt_sha256
+                    from .week_plan_authority import _ledger_source_identity
+                    ledger_source_identity = _ledger_source_identity(
+                        runtime.get("ledger", {}).get("path", ""),
+                        runtime.get("ledger", {}).get("scope_id", ""))
+                    lifetime = int(resolved.admission.lifetime_cap_seconds)
+                    validation_now = (run_clock.utc_now() if hasattr(run_clock, "utc_now")
+                        else run_clock() if callable(run_clock) else datetime.now(timezone.utc))
+                    end = validation_now + timedelta(seconds=lifetime)
+                    if frozen_review:
+                        if receipt_path is not None or receipt_sha is not None:
+                            raise ValueError("frozen-reviewed WEEK authority does not permit a manufactured freshness receipt")
+                        receipt_ref = None
+                        from .financial_controls import FinancialAuthorization, Source
+                        from .week_plan_authority import validate_frozen_reviewed_price_policy
+                        card_source = Source(path=str(args.week_financial_source.absolute()),
+                            sha256=args.week_financial_source_sha256)
+                        card = FinancialAuthorization.model_validate(card_source.json())
+                        validate_frozen_reviewed_price_policy(freshness_policy, authority=authority_doc,
+                            card=card, now=validation_now,
+                            end=datetime.fromisoformat(authority_doc["validity_utc"]["not_after_utc"].replace("Z", "+00:00")))
+                    else:
+                        expected_receipt = Path(freshness_policy.get("receipt_directory", "")) / f"{args.week_entry_id}.json"
+                        if (receipt_path is None or receipt_sha is None
+                                or receipt_path.absolute() != expected_receipt.absolute()
+                                or receipt_path.is_symlink() or not receipt_path.is_file()
+                                or hashlib.sha256(receipt_path.read_bytes()).hexdigest() != receipt_sha):
+                            raise ValueError("WEEK authority requires the exact source-bound receipt for this original entry")
+                        from .week_plan_authority import validate_financial_freshness_receipt
+                        frozen_entry = next((row for row in authority_doc.get("campaign_entries", [])
+                            if isinstance(row, dict) and row.get("entry_id") == args.week_entry_id), None)
+                        if (frozen_entry is None or frozen_entry.get("scheduled_start") != args.week_scheduled_start
+                                or frozen_entry.get("launch_at") != args.week_launch_at):
+                            raise ValueError("WEEK launch and measurement anchors differ from the frozen original entry")
+                        authority_context = {"path": str(authority_path),
+                            "sha256": args.week_plan_authority_sha256, "stage_id": args.week_stage_id,
+                            "entry_id": args.week_entry_id, "campaign_scope_sha256": args.week_campaign_scope_sha256,
+                            "draft_sha256": args.week_draft_sha256,
+                            "financial_source_path": str(args.week_financial_source.absolute()),
+                            "financial_source_sha256": args.week_financial_source_sha256,
+                            "cost_input_sha256": authority_doc.get("cost_input_sha256"),
+                            "approved_project_ceiling_eur": authority_doc.get("approved_project_ceiling_eur"),
+                            "workflow_lifetime_cap_seconds": authority_doc.get("workflow_lifetime_cap_seconds"),
+                            "ledger_source_identity": ledger_source_identity,
+                            "financial_freshness_policy": freshness_policy}
+                        validate_financial_freshness_receipt(receipt_path=receipt_path,
+                            receipt_sha256=receipt_sha, authority_ref=authority_context,
+                            entry_id=args.week_entry_id, now=datetime.now(timezone.utc), end=end)
+                        receipt_ref = {"path": str(receipt_path.absolute()), "sha256": receipt_sha,
+                            "entry_id": args.week_entry_id}
+                    if (hashlib.sha256(args.config.read_bytes()).hexdigest() != args.week_entry_config_sha256
+                            or hashlib.sha256(args.runtime_config.read_bytes()).hexdigest() != args.week_entry_runtime_sha256
+                            or args.schedule is None or args.schedule.is_symlink() or not args.schedule.is_file()
+                            or hashlib.sha256(args.schedule.read_bytes()).hexdigest() != args.week_entry_schedule_sha256
+                            or args.row_id != args.week_entry_id
+                            or not isinstance(args.week_scheduled_start, str)):
+                        raise ValueError("WEEK lifecycle inputs differ from the frozen original entry")
+                    runtime["week_plan_authority"] = {"path": str(authority_path),
+                        "sha256": args.week_plan_authority_sha256,
+                        "authority_id": authority_doc.get("authority_id"),
+                        "batch_id": authority_doc.get("batch_id"), "stage_id": args.week_stage_id,
+                        "entry_id": args.week_entry_id, "config_sha256": args.week_entry_config_sha256,
+                        "runtime_sha256": args.week_entry_runtime_sha256,
+                        "schedule_sha256": args.week_entry_schedule_sha256,
+                        "scheduled_start": args.week_scheduled_start,
+                        "launch_at": args.week_launch_at,
+                        "campaign_scope_sha256": args.week_campaign_scope_sha256,
+                        "draft_sha256": args.week_draft_sha256,
+                        "financial_source_path": str(args.week_financial_source.absolute()),
+                        "financial_source_sha256": args.week_financial_source_sha256,
+                        "cost_input_sha256": authority_doc.get("cost_input_sha256"),
+                        "approved_project_ceiling_eur": authority_doc.get("approved_project_ceiling_eur"),
+                        "workflow_lifetime_cap_seconds": authority_doc.get("workflow_lifetime_cap_seconds"),
+                        "ledger_source_identity": ledger_source_identity,
+                        "financial_freshness_policy": freshness_policy,
+                        "financial_freshness_receipt_path": receipt_ref["path"] if receipt_ref else None,
+                        "financial_freshness_receipt_sha256": receipt_ref["sha256"] if receipt_ref else None,
+                        "financial_end_utc": end.isoformat() if freshness_policy is not None else None}
+                    # The frozen campaign authority carries the exact paid card
+                    # reviewed at activation. Bind that source into the lifecycle
+                    # admission request; the original runtime snapshot intentionally
+                    # remains immutable and cannot contain a card created afterward.
+                    _bind_week_financial_authorization(runtime,
+                        source_path=args.week_financial_source.absolute(),
+                        source_sha256=args.week_financial_source_sha256,
+                        evidence_id=f"week-machine-authority:{args.week_plan_authority_sha256}",
+                        authority_ref=runtime["week_plan_authority"], receipt_ref=receipt_ref)
             report = preview_lifecycle(config_path=args.config, repository_root=Path.cwd(),
                 schedule_path=args.schedule, row_id=args.row_id, cost_inputs_path=args.cost_inputs,
                 now=datetime.now(timezone.utc))
@@ -574,21 +918,44 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                             archives = {}
                             result_roots = {}
                             child_manifest_paths = {}
+                            week_authority = runtime.get("week_plan_authority")
+                            mode_value = getattr(resolved.mode, "value", resolved.mode)
+                            week_provider_export = (
+                                mode_value == "short_study"
+                                and isinstance(week_authority, dict)
+                                and week_authority.get("authority_id")
+                                and week_authority.get("sha256")
+                                and week_authority.get("stage_id") == args.week_stage_id
+                                and week_authority.get("entry_id") == args.week_entry_id
+                                and set(runtime.get("providers", {})) == set(lifecycle.provider_results)
+                                and set(children) == set(lifecycle.provider_results))
+                            cleanup_closed = all(item.cleanup_state in {"succeeded", "not_required"}
+                                for item in lifecycle.provider_results.values())
                             for provider, provider_result in lifecycle.provider_results.items():
                                 retrieve = provider_result.values.get("retrieve")
                                 retrieval = getattr(retrieve, "evidence", None)
                                 receipt = getattr(retrieval, "archive_status", None)
-                                if not isinstance(receipt, dict) or receipt.get("status") != "verified":
-                                    raise ValueError("archive sink did not return a verified complete provider receipt")
-                                archives[provider] = receipt
-                                child_ref = next(row for row in initialized.child_runs
-                                    if str(row.provider) == provider)
-                                child_path = Path(child_ref.manifest_path)
-                                result_root = Path(child_ref.result_path)
-                                if not child_path.is_absolute(): child_path = Path.cwd() / child_path
-                                if not result_root.is_absolute(): result_root = Path.cwd() / result_root
-                                child_manifest_paths[provider] = child_path.resolve(strict=True)
-                                result_roots[provider] = result_root.resolve(strict=True)
+                                if isinstance(receipt, dict) and receipt.get("status") == "verified":
+                                    archives[provider] = receipt
+                                    child_ref = next(row for row in initialized.child_runs
+                                        if str(row.provider) == provider)
+                                    child_path = Path(child_ref.manifest_path)
+                                    result_root = Path(child_ref.result_path)
+                                    if not child_path.is_absolute(): child_path = Path.cwd() / child_path
+                                    if not result_root.is_absolute(): result_root = Path.cwd() / result_root
+                                    child_manifest_paths[provider] = child_path.resolve(strict=True)
+                                    result_roots[provider] = result_root.resolve(strict=True)
+                            partial_week = set(archives) != set(lifecycle.provider_results)
+                            if partial_week and not week_provider_export:
+                                raise ValueError("archive sink did not return a verified complete provider receipt")
+                            if partial_week and not cleanup_closed:
+                                raise ValueError("partial provider archive requires the validated full WEEK authority and closed cleanup for every provider")
+                            if not archives:
+                                raise ValueError("archive sink returned no verified provider archive")
+                            if set(lifecycle.provider_results) != set(children):
+                                raise ValueError("provider archive set differs from the initialized campaign run set")
+                            if not cleanup_closed:
+                                raise ValueError("archive replay requires closed cleanup for every selected provider")
                             capsule_root = Path(runtime["archive_sink"]["archive_root"]) / "replay-capsules"
                             capsule_root.mkdir(parents=True, exist_ok=True)
                             capsule_path = capsule_root / f"{initialized.campaign_id}-{lifecycle.reservation_evidence.reservation_id.value}.json"
@@ -597,7 +964,9 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                                 child_manifest_paths=child_manifest_paths,
                                 result_roots=result_roots, provider_results=lifecycle.provider_results,
                                 reservation=lifecycle.reservation_evidence, repository_root=Path.cwd(),
-                                maximum_capsule_bytes=runtime["archive_sink"]["maximum_capsule_bytes"])
+                                maximum_capsule_bytes=runtime["archive_sink"]["maximum_capsule_bytes"],
+                                results_root=Path(args.results_root).resolve(strict=True),
+                                allow_partial_week=bool(partial_week and week_provider_export))
                         else:
                             validations = finalize_production_batch(
                                 parent_path=runtime["initialized_campaign_manifest"], children=children,
@@ -609,7 +978,8 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                     for value in validations.values())
                 unevaluated = {"f11_reservation_not_evaluated", "paid_acceptance_prerequisites_not_evaluated",
                     "provider_expiry_not_registered", "complete_workflow_allowance_not_supplied"}
-                report.update(status=("archive_pending_validation" if lifecycle.completed and replay_capsule else
+                report.update(status=("archive_pending_validation" if replay_capsule and (lifecycle.completed
+                        or bool(replay_capsule.get("week_partial"))) else
                     "complete" if lifecycle.completed and data_valid else
                     "rejected" if lifecycle.admission_status != "reserved" else "failed"),
                     reason_codes=sorted((({"post_cleanup_validation_failed"} if finalization_failure else set()) | set(lifecycle.admission_reasons)
@@ -618,15 +988,20 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                     execution_scope=args.execution_scope, campaign_id=initialized.campaign_id,
                     run_ids={k: v.run_id for k, v in children.items()},
                     admission_status=lifecycle.admission_status,
+                    registration_gate_started_monotonic=lifecycle.registration_gate_started_monotonic,
                     reservation_id=(lifecycle.reservation_evidence.reservation_id.value
                         if lifecycle.reservation_evidence is not None else None),
                     providers={provider: {"execution_state": item.execution_state,
                         "cleanup_state": item.cleanup_state, "primary_failure": item.primary_failure,
+                        "stage_diagnostics": item.stage_diagnostics,
                         "prepare_failure_evidence": _prepare_failure_projection(
                             children[provider].run_id, provider, item.values.get("prepare"))
                             if provider in children else None,
                         "measurement_failure_evidence": _measurement_failure_projection(
                             children[provider].run_id, provider, item.values.get("measure"))
+                            if provider in children else None,
+                        "close_failure_evidence": _close_failure_projection(
+                            children[provider].run_id, provider, item.values.get("close"))
                             if provider in children else None,
                         "retrieve_failure_evidence": _retrieve_failure_projection(
                             children[provider].run_id, provider, item.values.get("retrieve"))
@@ -674,6 +1049,12 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
             sink = runtime.get("archive_sink")
             if sink is None:
                 raise ValueError("runtime config has no archive sink")
+            observer = runtime.get("observer")
+            if not isinstance(observer, dict):
+                raise ValueError("archive replay requires the registered observer entry identity")
+            entry_id, results_root = _verified_replay_entry(capsule_path=args.capsule,
+                capsule_sha256=args.capsule_sha256, observer=observer,
+                repository_root=Path.cwd())
             replay_options = {}
             if args.prune_verified_scratch:
                 if args.quota_evidence is None or not args.quota_evidence_sha256:
@@ -681,12 +1062,6 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                 if not re.fullmatch(r"[a-f0-9]{64}", args.quota_evidence_sha256):
                     raise ValueError("quota evidence SHA-256 must be a lowercase SHA-256 digest")
                 quota = _read_replay_quota_evidence(args.quota_evidence, args.quota_evidence_sha256)
-                observer = runtime.get("observer")
-                if not isinstance(observer, dict):
-                    raise ValueError("opt-in replay pruning requires the registered observer entry identity")
-                entry_id, results_root = _verified_replay_entry(capsule_path=args.capsule,
-                    capsule_sha256=args.capsule_sha256, observer=observer,
-                    repository_root=Path.cwd())
                 if quota["reserve_bytes"] < int(sink["minimum_controller_free_bytes"]):
                     raise ValueError("fresh quota reserve is below the frozen runtime controller minimum")
                 replay_options = {"prune_verified_scratch": True,
@@ -708,6 +1083,7 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
                 archive_staging_root=sink["staging_directory"],
                 materialization_root=args.restore_path, repository_root=Path.cwd(),
                 maximum_part_bytes=sink["maximum_staging_bytes"],
+                approved_results_root=results_root,
                 minimum_free_bytes=replay_options.get("minimum_free_bytes",
                     sink["minimum_controller_free_bytes"]), **{key: value for key, value in replay_options.items()
                         if key != "minimum_free_bytes"})
@@ -770,13 +1146,17 @@ def main(argv: Sequence[str] | None = None, *, cleanup_actions=None, reconcile=N
             "error":str(exc),"external_calls":len(runner.actions) if runner is not None else 0}
         if lifecycle is not None:
             error_report.update(primary_failure=lifecycle.primary_failure,
+                registration_gate_started_monotonic=lifecycle.registration_gate_started_monotonic,
                 campaign_id=initialized.campaign_id,run_ids={key:value.run_id for key,value in children.items()},
                 providers={key:{"execution_state":value.execution_state,"cleanup_state":value.cleanup_state,
                     "primary_failure":value.primary_failure,"secondary_failures":value.secondary_failures,
+                    "stage_diagnostics":value.stage_diagnostics,
                     "prepare_failure_evidence":_prepare_failure_projection(
                         children[key].run_id,key,value.values.get("prepare")) if key in children else None,
                     "measurement_failure_evidence":_measurement_failure_projection(
                         children[key].run_id,key,value.values.get("measure")) if key in children else None,
+                    "close_failure_evidence":_close_failure_projection(
+                        children[key].run_id,key,value.values.get("close")) if key in children else None,
                     "retrieve_failure_evidence":_retrieve_failure_projection(
                         children[key].run_id,key,value.values.get("retrieve")) if key in children else None,
                     "archive_status":_archive_status_projection(value)}

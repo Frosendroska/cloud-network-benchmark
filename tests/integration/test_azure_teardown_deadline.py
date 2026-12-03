@@ -59,10 +59,10 @@ def configured_cleanup(repository_root: Path, tmp_path: Path, *, remaining=500.0
     return d, o, mono, wall
 
 
-def terraform_destroy(options, runner, clock):
+def terraform_destroy(options, runner, clock, *, workdir="expiry", action="expiry_destroy"):
     return azure_provider._tf(Path(options.cleanup_timing_path.parent), options, runner,
-        lambda: clock["mono"], "terraform/azure/expiry", "destroy", "-auto-approve",
-        "-input=false", action="expiry_destroy")
+        lambda: clock["mono"], f"terraform/azure/{workdir}", "destroy", "-auto-approve",
+        "-input=false", action=action)
 
 
 def test_expiry_destroy_can_use_more_than_120_seconds_within_original_cleanup_budget(
@@ -132,3 +132,67 @@ def test_replayed_destroy_keeps_original_deadline_and_other_azure_commands_keep_
     assert json.loads(opts.cleanup_timing_path.read_text(encoding="utf-8")) == original
     assert replay.requests[0].timeout_seconds == pytest.approx(310.0)
     assert probe.requests[0].timeout_seconds <= 120.0
+
+
+def configured_week_cleanup(repository_root: Path, tmp_path: Path, *, mono_deadline=400.0,
+                            utc_seconds=300.0):
+    d = deployment(repository_root, "exp-003-placement-optimization.yaml")
+    o = options(tmp_path, d.admission.priority).model_copy(update={
+        "week_plan_authority": {"entry_id": "week-entry"},
+        "command_timeout_seconds": 120.0,
+        "cap_deadline_monotonic": 1000.0,
+        "cleanup_timing_path": tmp_path / "unused-cleanup-timing.json",
+        "week_cleanup_deadline_monotonic": mono_deadline,
+        "week_cleanup_deadline_utc": datetime(2026, 11, 24, tzinfo=UTC)
+            + timedelta(seconds=utc_seconds),
+    })
+    return d, o
+
+
+def test_week_pair_destroy_uses_original_cleanup_window_beyond_120_seconds(
+        repository_root: Path, tmp_path: Path):
+    _, opts = configured_week_cleanup(repository_root, tmp_path)
+    clock = {"mono": 100.0}
+    wall = datetime(2026, 11, 24, tzinfo=UTC)
+    token = azure_provider._EXPLICIT_UTC_NOW.set(
+        lambda: wall + timedelta(seconds=clock["mono"] - 100.0))
+    try:
+        runner = DeadlineRunner(clock=clock, elapsed=125.0)
+        result = terraform_destroy(opts, runner, clock, workdir="pair", action="pair_destroy")
+    finally:
+        azure_provider._EXPLICIT_UTC_NOW.reset(token)
+    assert result.outcome == "succeeded"
+    assert runner.requests[0].timeout_seconds == pytest.approx(300.0)
+
+
+def test_week_pair_destroy_stays_inside_original_monotonic_and_utc_deadlines(
+        repository_root: Path, tmp_path: Path):
+    _, opts = configured_week_cleanup(repository_root, tmp_path, mono_deadline=220.0,
+        utc_seconds=120.0)
+    clock = {"mono": 100.0}
+    wall = datetime(2026, 11, 24, tzinfo=UTC)
+    token = azure_provider._EXPLICIT_UTC_NOW.set(
+        lambda: wall + timedelta(seconds=clock["mono"] - 100.0))
+    try:
+        runner = DeadlineRunner(clock=clock, elapsed=125.0)
+        with pytest.raises(RuntimeError, match="pair_destroy failed with timed_out"):
+            terraform_destroy(opts, runner, clock, workdir="pair", action="pair_destroy")
+    finally:
+        azure_provider._EXPLICIT_UTC_NOW.reset(token)
+    assert runner.requests[0].timeout_seconds == pytest.approx(120.0)
+    assert runner.cancelled_and_reaped
+
+
+def test_week_non_destroy_commands_keep_120_second_cap(repository_root: Path, tmp_path: Path):
+    _, opts = configured_week_cleanup(repository_root, tmp_path)
+    clock = {"mono": 100.0}
+    wall = datetime(2026, 11, 24, tzinfo=UTC)
+    token = azure_provider._EXPLICIT_UTC_NOW.set(
+        lambda: wall + timedelta(seconds=clock["mono"] - 100.0))
+    try:
+        runner = DeadlineRunner(clock=clock, elapsed=0.0)
+        azure_provider._command(runner, opts, tmp_path, ["az", "group", "exists"],
+            "cleanup_probe", lambda: clock["mono"])
+    finally:
+        azure_provider._EXPLICIT_UTC_NOW.reset(token)
+    assert runner.requests[0].timeout_seconds == pytest.approx(120.0)

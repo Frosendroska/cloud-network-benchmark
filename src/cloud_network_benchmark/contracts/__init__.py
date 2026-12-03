@@ -8,7 +8,7 @@ from .admission import (
     ReservationRequest,
     ScheduleEntry,
 )
-from .artifacts import ARTIFACTS, ArtifactInput, ArtifactLayout, ArtifactRecord
+from .artifacts import ARTIFACTS, ArtifactInput, ArtifactLayout, ArtifactRecord, SealedPrefixReceipt
 from .campaign import (
     BenchmarkPlan,
     CampaignConfiguration,

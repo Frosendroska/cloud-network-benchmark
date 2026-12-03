@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from io import StringIO
 
 import pytest
 
@@ -14,6 +15,8 @@ import json
 import subprocess
 import sys
 import multiprocessing
+import threading
+import time
 import cloud_network_benchmark.admission as admission_module
 import fcntl
 import hashlib
@@ -28,6 +31,25 @@ ROOT = Path(__file__).parents[2]
 def ledger(path):
     return BudgetLedger(path, scope_id="offline-scope", utc_now=lambda: datetime(2026, 10, 22, tzinfo=timezone.utc),
         monotonic_now=lambda: 1.0, controller_session_id="session-1")
+
+
+def test_ledger_write_preserves_canonical_json_bytes(tmp_path):
+    book = ledger(tmp_path / "ledger.json")
+    state = {"revision": 0, "nested": {"z": [1, True, None], "a": "synthetic π"}}
+    expected_state = {**state, "revision": 1}
+    expected = StringIO()
+    json.dump(expected_state, expected, sort_keys=True, separators=(",", ":"))
+
+    book._write(state)
+
+    assert state["revision"] == 1
+    assert book.path.read_bytes() == expected.getvalue().encode("utf-8")
+
+
+def _inspect_ledger_in_child(path, started, acquired):
+    started.set()
+    ledger(Path(path)).inspect()
+    acquired.set()
 
 
 def _reserve_same_claim_in_process(args):
@@ -138,6 +160,120 @@ def test_explicit_initialization_persists_scoped_private_ledger(tmp_path):
     assert path.stat().st_mode & 0o777 == 0o600
     with pytest.raises(ValueError, match="exclusive"):
         book.initialize(costs)
+
+
+def test_source_validation_cache_is_lock_local_and_rechecks_changes_next_operation(
+        tmp_path, monkeypatch):
+    from cloud_network_benchmark.financial_controls import FinancialError, Source
+    from cloud_network_benchmark.admission import _release_ledger_lock
+
+    book = ledger(tmp_path / "ledger.json")
+    book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    source_path = tmp_path / "source.json"
+    # Match the several-megabyte closed-ledger anchor used by bounded-successor
+    # validation; this must fit inside the operation-local cache.
+    original = {"shape": {"items": ["original"]}, "padding": "x" * 5_437_197}
+    source_path.write_text(json.dumps(original), encoding="utf-8")
+    ref = Source(path=str(source_path), sha256=hashlib.sha256(source_path.read_bytes()).hexdigest())
+    real_read_bytes = Path.read_bytes
+    reads = 0
+
+    def counted_read(path):
+        nonlocal reads
+        if path == source_path:
+            reads += 1
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", counted_read)
+    fd = book._lock()
+    try:
+        first = ref.json()
+        first["shape"]["items"].append("caller mutation")
+        assert ref.json() == original
+        assert ref.read() == json.dumps(original).encode()
+        assert reads == 1
+        source_path.write_text(json.dumps({"shape": {"items": ["changed"]}}), encoding="utf-8")
+        assert ref.json() == original
+        assert reads == 1
+    finally:
+        _release_ledger_lock(fd)
+
+    fd = book._lock()
+    try:
+        with pytest.raises(FinancialError, match="financial_source_changed"):
+            ref.read()
+    finally:
+        _release_ledger_lock(fd)
+    assert reads == 2
+
+    source_path.write_text(json.dumps(original), encoding="utf-8")
+    fd = book._lock()
+    try:
+        assert ref.json() == original
+    finally:
+        _release_ledger_lock(fd)
+    assert reads == 3
+
+
+def test_repeated_historical_timing_payload_validation_avoids_defensive_copy_churn(
+        tmp_path, monkeypatch):
+    import cloud_network_benchmark.financial_controls as controls
+    from cloud_network_benchmark.financial_controls import FinancialError, Source
+    from cloud_network_benchmark.admission import _release_ledger_lock
+
+    book = ledger(tmp_path / "ledger.json")
+    book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    source_path = tmp_path / "successor-timing.json"
+    payload = {
+        "kind": "derived-bounded-successor-timing-proposal-v2",
+        "prior_timing_sources_history_only": [
+            {"classification": "historical_only_not_revived_or_current_launch_authority",
+             "path": f"/immutable/history/O{index + 1}/timing.json",
+             "sha256": f"{index:064x}",
+             "dispatch_window_utc": {"not_before_utc": "2026-11-29T10:00:00Z",
+                                     "not_after_utc": "2026-11-29T11:00:00Z"},
+             "execution_window_utc": {"not_before_utc": "2026-11-29T10:00:00Z",
+                                      "not_after_utc": "2026-11-29T12:00:00Z"}}
+            for index in range(48)],
+        "padding": "historical-payload" * 512,
+    }
+    source_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    ref = Source(path=str(source_path),
+        sha256=hashlib.sha256(source_path.read_bytes()).hexdigest())
+    real_deepcopy = controls.deepcopy
+    copied = 0
+
+    def counted_deepcopy(value):
+        nonlocal copied
+        copied += 1
+        return real_deepcopy(value)
+
+    monkeypatch.setattr(controls, "deepcopy", counted_deepcopy)
+    fd = book._lock()
+    try:
+        validated = [ref._json_for_validation() for _ in range(32)]
+        assert all(value is validated[0] for value in validated)
+        assert validated[0]["prior_timing_sources_history_only"] == payload[
+            "prior_timing_sources_history_only"]
+        assert copied == 0
+
+        public_payload = ref.json()
+        public_payload["prior_timing_sources_history_only"].clear()
+        assert ref.json()["prior_timing_sources_history_only"] == payload[
+            "prior_timing_sources_history_only"]
+        assert validated[0]["prior_timing_sources_history_only"] == payload[
+            "prior_timing_sources_history_only"]
+        assert copied == 2
+    finally:
+        _release_ledger_lock(fd)
+
+    source_path.write_text(json.dumps({"kind": "changed"}), encoding="utf-8")
+    fd = book._lock()
+    try:
+        with pytest.raises(FinancialError, match="financial_source_changed"):
+            ref._json_for_validation()
+    finally:
+        _release_ledger_lock(fd)
 
 
 def test_initialization_refuses_dangling_ledger_symlink(tmp_path):
@@ -309,6 +445,110 @@ def test_final_billing_and_all_provider_absence_release_only_proved_unused_fundi
         book.reconcile(Reconciliation("conflicting-aws-final",rid,Provider.AWS,
             hashlib.sha256(b"conflicting-final").hexdigest(),incurred_usd=Decimal("0.09"),actual=True,
             billing_final=True,occurred_at=datetime(2026,10,22,0,4,tzinfo=timezone.utc),source_path="local/conflict.json"))
+
+
+
+def test_source_verified_final_settlement_reduces_shared_exposure_but_open_cleanup_does_not(tmp_path):
+    from cloud_network_benchmark.financial_controls import check_shared_finances, FinancialError
+    path = tmp_path / "settled-ledger.json"
+    book = ledger(path)
+    costs = load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json")
+    book.initialize(costs)
+    _reserve_same_claim_in_process((str(path), "F11-settled-budget"))
+    state = book.inspect()
+    rid, rec = next(iter(state["reservations"].items()))
+    provider_costs = {name: str(sum((Decimal(component["amount_usd"]) for component in
+        rec["plan"]["cost_envelopes"][name]["components"].values()), Decimal("0")))
+        for name in rec["plan"]["providers"]}
+    gross = sum((Decimal(value) for value in provider_costs.values()), Decimal("0"))
+    rec["financial"] = {"authority": {"path": costs.source_path, "sha256": costs.payload_sha256},
+        "scope_id": "offline-scope", "rate": "1", "gross_eur": str(gross), "cash_eur": str(gross),
+        "external_gross_eur": "0", "external_cash_eur": "0", "providers_eur": provider_costs,
+        "batch_id": "F11-test", "stage_id": "F11-test",
+        "caps": {"project_eur": "10", "working_eur": "10", "protected_eur": "0",
+            "personal_cash_eur": "10", "run_eur": "10", "batch_eur": "10", "stage_eur": "10",
+            "providers_eur": {name: "10" for name in provider_costs}}}
+    book._write(state)
+    now = datetime(2026, 10, 22, 0, 1, tzinfo=timezone.utc)
+    for provider in (Provider.AWS, Provider.AZURE, Provider.GCP):
+        cleanup = tmp_path / f"cleanup-{provider.value}.json"
+        cleanup.write_text(f"closed:{provider.value}", encoding="utf-8")
+        book.reconcile(Reconciliation(f"settled-cleanup-{provider.value}", rid, provider,
+            hashlib.sha256(cleanup.read_bytes()).hexdigest(), cleanup_verified_absent=True,
+            billable_resources_present=False, occurred_at=now, source_path=str(cleanup),
+            absence_evidence_id=f"absence-{provider.value}",
+            absent_resource_ids=(f"{provider.value}:vm-a", f"{provider.value}:vm-b", f"{provider.value}:expiry")))
+        billing = tmp_path / f"billing-{provider.value}.json"
+        billing.write_text(f"final:{provider.value}:0.01", encoding="utf-8")
+        book.reconcile(Reconciliation(f"settled-billing-{provider.value}", rid, provider,
+            hashlib.sha256(billing.read_bytes()).hexdigest(), incurred_usd=Decimal("0.01"), actual=True,
+            billing_final=True, billing_amount_kind="cumulative", occurred_at=now,
+            source_path=str(billing)))
+    settled = book.inspect()
+    snapshot = dict(settled["reservations"][rid]["financial"])
+    snapshot["gross_eur"] = snapshot["cash_eur"] = "0"
+    snapshot["caps"] = dict(snapshot["caps"], working_eur="0.10", personal_cash_eur="0.10",
+        project_eur="0.10", providers_eur={name: "1.00" for name in snapshot["providers_eur"]},
+        batch_eur="1.00", stage_eur="1.00", protected_eur="0")
+    check_shared_finances(settled, snapshot, remaining_usd=Decimal("0"))
+
+    unknown_billing = json.loads(json.dumps(settled))
+    unknown_billing["reservations"][rid]["provider_billing"]["aws"]["final"] = False
+    with pytest.raises(FinancialError, match="financial_project_ceiling_exceeded"):
+        check_shared_finances(unknown_billing, snapshot, remaining_usd=Decimal("0"))
+
+    missing_source = json.loads(json.dumps(settled))
+    missing_source_path = Path(missing_source["events"]["settled-billing-aws"]["payload"]["source_path"])
+    original_source = missing_source_path.read_bytes()
+    missing_source_path.unlink()
+    try:
+        with pytest.raises(FinancialError, match="financial_project_ceiling_exceeded"):
+            check_shared_finances(missing_source, snapshot, remaining_usd=Decimal("0"))
+    finally:
+        missing_source_path.write_bytes(original_source)
+
+    reopened = json.loads(json.dumps(settled))
+    reopened["reservations"][rid]["provider_cleanup"]["gcp"] = False
+    reopened["reservations"][rid]["cleanup_open"] = True
+    reopened["cleanup_open"].append(rid)
+    with pytest.raises(FinancialError, match="financial_project_ceiling_exceeded"):
+        check_shared_finances(reopened, snapshot, remaining_usd=Decimal("0"))
+
+
+def test_shared_projection_counts_returned_funding_once_with_settled_actuals():
+    from cloud_network_benchmark.financial_controls import record_exposure_eur, liability
+    providers = ("aws", "azure", "gcp")
+    record = {"reserved_cost_usd": "100", "incurred_usd": "1", "provider_billing": {},
+        "plan": {"providers": providers, "cost_envelopes": {
+            "aws": {"components": {"vm": {"amount_usd": "40"}}},
+            "azure": {"components": {"vm": {"amount_usd": "30"}}},
+            "gcp": {"components": {"vm": {"amount_usd": "30"}}}}}}
+    financial = {"gross_eur": "100", "rate": "1", "providers_eur":
+        {"aws": "40", "azure": "30", "gcp": "30"}}
+    exposure = record_exposure_eur(record, financial, rate=Decimal("1"),
+        settlement_actuals={"aws": Decimal("1"), "azure": Decimal("0"), "gcp": Decimal("0")})
+    future_returned_funding = liability(Decimal("99"))
+    assert exposure["gross_eur"] == Decimal("1.00")
+    assert exposure["providers_eur"] == {"aws": Decimal("1.00"), "azure": Decimal("0.00"),
+        "gcp": Decimal("0.00")}
+    assert exposure["gross_eur"] + future_returned_funding == Decimal("100.00")
+    assert Decimal("100") + future_returned_funding == Decimal("199.00")
+
+
+def test_settled_actual_above_reservation_is_counted_once():
+    from cloud_network_benchmark.financial_controls import record_exposure_eur
+    providers = ("aws", "azure", "gcp")
+    record = {"reserved_cost_usd": "100", "incurred_usd": "120", "provider_billing": {},
+        "plan": {"providers": providers, "cost_envelopes": {
+            "aws": {"components": {"vm": {"amount_usd": "40"}}},
+            "azure": {"components": {"vm": {"amount_usd": "30"}}},
+            "gcp": {"components": {"vm": {"amount_usd": "30"}}}}}}
+    financial = {"gross_eur": "100", "rate": "1", "providers_eur":
+        {"aws": "40", "azure": "30", "gcp": "30"}}
+    exposure = record_exposure_eur(record, financial, rate=Decimal("1"),
+        settlement_actuals={"aws": Decimal("120"), "azure": Decimal("0"), "gcp": Decimal("0")})
+    assert exposure["gross_eur"] == Decimal("120.00")
+    assert sum(exposure["providers_eur"].values()) == Decimal("120.00")
 
 
 @pytest.mark.parametrize("actual", [True, False])
@@ -995,6 +1235,253 @@ def test_lock_timeout_is_bounded_and_never_resets_lock_marker(tmp_path):
         fcntl.flock(fd,fcntl.LOCK_UN)
         os.close(fd)
     assert book.inspect()["revision"]==1
+
+
+def test_same_process_ledger_lock_waiters_are_fifo_across_instances(tmp_path):
+    path = tmp_path / "ledger.json"
+    first_ledger = ledger(path)
+    first_ledger.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    waiting_ledger = ledger(path)
+    later_ledger = ledger(path)
+    holder_fd = first_ledger._lock()
+    gate_fd = os.open(path.with_name("ledger.json.lock"), os.O_RDWR)
+    try:
+        gate = admission_module._ledger_lock_gate(gate_fd)
+    finally:
+        os.close(gate_fd)
+    with gate.condition:
+        baseline_ticket = gate.next_ticket
+
+    first_acquired = threading.Event()
+    later_acquired = threading.Event()
+    release_first = threading.Event()
+    release_later = threading.Event()
+    order = []
+    errors = []
+
+    def waiter(book, label, acquired, release):
+        fd = None
+        try:
+            fd = book._lock()
+            order.append(label)
+            acquired.set()
+            if not release.wait(2):
+                raise AssertionError("test did not release FIFO lock waiter")
+        except BaseException as exc:
+            errors.append(exc)
+            acquired.set()
+        finally:
+            if fd is not None:
+                admission_module._release_ledger_lock(fd)
+
+    first = threading.Thread(target=waiter,
+        args=(waiting_ledger, "first", first_acquired, release_first), daemon=True)
+    later = threading.Thread(target=waiter,
+        args=(later_ledger, "later", later_acquired, release_later), daemon=True)
+    first.start()
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        with gate.condition:
+            if gate.next_ticket >= baseline_ticket + 1:
+                break
+        time.sleep(.001)
+    else:
+        admission_module._release_ledger_lock(holder_fd)
+        holder_fd = None
+        first.join(2)
+        raise AssertionError("first waiter did not join the same-inode FIFO gate")
+    later.start()
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        with gate.condition:
+            if gate.next_ticket >= baseline_ticket + 2:
+                break
+        time.sleep(.001)
+    else:
+        admission_module._release_ledger_lock(holder_fd)
+        holder_fd = None
+        release_first.set()
+        first.join(2)
+        later.join(2)
+        raise AssertionError("later waiter did not join the same-inode FIFO gate")
+
+    admission_module._release_ledger_lock(holder_fd)
+    holder_fd = None
+    try:
+        assert first_acquired.wait(1)
+        assert order == ["first"]
+        assert not later_acquired.is_set()
+        release_first.set()
+        assert later_acquired.wait(1)
+        assert order == ["first", "later"]
+        assert not errors
+    finally:
+        release_first.set()
+        release_later.set()
+        first.join(2)
+        later.join(2)
+        if holder_fd is not None:
+            admission_module._release_ledger_lock(holder_fd)
+
+
+def test_interrupted_ledger_lock_waiter_closes_fd_and_releases_ticket(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.json"
+    book = ledger(path)
+    book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    holder_fd = book._lock()
+    lock_path = path.with_name("ledger.json.lock")
+    gate_fd = os.open(lock_path, os.O_RDWR)
+    try:
+        gate = admission_module._ledger_lock_gate(gate_fd)
+    finally:
+        os.close(gate_fd)
+
+    opened = []
+    original_open = os.open
+
+    def track_lock_open(file, flags, *args, **kwargs):
+        result = original_open(file, flags, *args, **kwargs)
+        if os.fspath(file) == str(lock_path):
+            opened.append(result)
+        return result
+
+    def interrupt_wait(timeout=None):
+        raise KeyboardInterrupt("synthetic cancellation")
+
+    monkeypatch.setattr(admission_module.os, "open", track_lock_open)
+    monkeypatch.setattr(gate.condition, "wait", interrupt_wait)
+    caught = []
+
+    def cancelled_waiter():
+        try:
+            book.inspect()
+        except BaseException as exc:
+            caught.append(exc)
+
+    thread = threading.Thread(target=cancelled_waiter, daemon=True)
+    thread.start()
+    thread.join(1)
+    assert not thread.is_alive()
+    assert len(caught) == 1 and isinstance(caught[0], KeyboardInterrupt)
+    assert opened
+    with pytest.raises(OSError):
+        os.fstat(opened[-1])
+
+    monkeypatch.undo()
+    admission_module._release_ledger_lock(holder_fd)
+    assert book.inspect()["revision"] == 1
+
+
+def test_expired_fifo_head_cannot_enter_after_queue_deadline(tmp_path):
+    gate = admission_module._FifoLedgerLockGate()
+    first = gate.enter(time.monotonic() + 1)
+    expired = []
+
+    def queued_waiter():
+        try:
+            gate.enter(time.monotonic() + .03)
+        except BaseException as exc:
+            expired.append(exc)
+
+    thread = threading.Thread(target=queued_waiter, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        with gate.condition:
+            if gate.next_ticket == 2:
+                break
+        time.sleep(.001)
+    else:
+        gate.release(first)
+        thread.join(1)
+        raise AssertionError("waiter did not join FIFO queue")
+
+    time.sleep(.04)
+    gate.release(first)
+    thread.join(1)
+    assert not thread.is_alive()
+    assert len(expired) == 1 and isinstance(expired[0], TimeoutError)
+    fresh = gate.enter(time.monotonic() + 1)
+    gate.release(fresh)
+
+
+def test_ledger_flock_remains_cross_process_exclusive_after_fork(tmp_path):
+    path = tmp_path / "ledger.json"
+    book = ledger(path)
+    book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    fd = book._lock()
+    context = multiprocessing.get_context("fork")
+    started = context.Event()
+    acquired = context.Event()
+    child = context.Process(target=_inspect_ledger_in_child,
+        args=(str(path), started, acquired))
+    child.start()
+    try:
+        assert started.wait(1)
+        assert not acquired.wait(.05)
+    finally:
+        admission_module._release_ledger_lock(fd)
+    assert acquired.wait(2)
+    child.join(2)
+    assert child.exitcode == 0
+
+
+def test_timed_out_ledger_fifo_ticket_closes_fd_and_does_not_block_next(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.json"
+    book = ledger(path)
+    assert book.lock_timeout_seconds == 30.0
+    book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    holder_fd = book._lock()
+    short = BudgetLedger(path, scope_id="offline-scope",
+        utc_now=lambda: datetime(2026, 10, 22, tzinfo=timezone.utc),
+        monotonic_now=lambda: 1.0, controller_session_id="session-1",
+        lock_timeout_seconds=.05)
+    opened = []
+    original_open = os.open
+    lock_path = path.with_name("ledger.json.lock")
+
+    def track_lock_open(file, flags, *args, **kwargs):
+        result = original_open(file, flags, *args, **kwargs)
+        if os.fspath(file) == str(lock_path):
+            opened.append(result)
+        return result
+
+    monkeypatch.setattr(admission_module.os, "open", track_lock_open)
+    try:
+        with pytest.raises(TimeoutError, match="lock timeout"):
+            short.inspect()
+        assert opened
+        with pytest.raises(OSError):
+            os.fstat(opened[-1])
+    finally:
+        admission_module._release_ledger_lock(holder_fd)
+    assert book.inspect()["revision"] == 1
+
+
+def test_ledger_marker_failure_closes_fd_and_releases_fifo_ticket(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.json"
+    book = ledger(path)
+    book.initialize(load_cost_inputs(ROOT / "tests/fixtures/f11/cost-inputs.json"))
+    lock_path = path.with_name("ledger.json.lock")
+    lock_path.write_text('{"schema_version":1,"scope_id":"wrong"}', encoding="utf-8")
+    opened = []
+    original_open = os.open
+
+    def track_lock_open(file, flags, *args, **kwargs):
+        result = original_open(file, flags, *args, **kwargs)
+        if os.fspath(file) == str(lock_path):
+            opened.append(result)
+        return result
+
+    monkeypatch.setattr(admission_module.os, "open", track_lock_open)
+    with pytest.raises(ValueError, match="ledger_unavailable"):
+        book.inspect()
+    assert opened
+    with pytest.raises(OSError):
+        os.fstat(opened[-1])
+    lock_path.write_text(json.dumps({"schema_version": 1, "scope_id": "offline-scope"}),
+        encoding="utf-8")
+    assert book.inspect()["revision"] == 1
 
 
 def test_same_session_can_hold_two_independent_primary_reservations(tmp_path):

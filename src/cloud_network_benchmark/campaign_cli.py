@@ -21,15 +21,17 @@ def _parser() -> argparse.ArgumentParser:
         item.add_argument("--plan", required=True, type=Path)
         item.add_argument("--settings", type=Path)
         item.add_argument("--execute", action="store_true", help="required to detach the user-space campaign supervisor")
-    draft = commands.add_parser("draft", help="freeze the fixed acceptance/calibration batch for review; does not authorize execution")
+    draft = commands.add_parser("draft", help="freeze a WEEK campaign or acceptance/calibration batch for review; does not authorize execution")
     draft.add_argument("--plan", required=True, action="append", type=Path,
-                       help="provide one acceptance and one calibration plan")
+                       help="provide one complete WEEK plan or one acceptance and one calibration plan")
     draft.add_argument("--settings", type=Path)
     draft.add_argument("--output", required=True, type=Path)
     activate = commands.add_parser("activate", help="recheck and dispatch one stage from an authorized frozen draft")
     activate.add_argument("--draft", required=True, type=Path)
     activate.add_argument("--stage-id", required=True)
     activate.add_argument("--settings", type=Path)
+    activate.add_argument("--acceptance-plan-authority", type=Path,
+                          help="opt-in source-bound paired S1/S3 saved-plan authority")
     activate.add_argument("--execute", action="store_true",
                           help="required to activate and dispatch after genuine approval and all gates pass")
     status = commands.add_parser("status")
@@ -49,6 +51,15 @@ def _parser() -> argparse.ArgumentParser:
     archive.add_argument("--stage-id", required=True)
     archive.add_argument("--entry-id", required=True)
     archive.add_argument("--receipt", required=True, type=Path)
+    partial_archive = commands.add_parser("recover-week-partial-archive",
+        help="verify an immutable legacy partial-WEEK log and replay its archived providers")
+    partial_archive.add_argument("--settings", type=Path)
+    partial_archive.add_argument("--stage-id", required=True)
+    partial_archive.add_argument("--entry-id", required=True)
+    partial_archive.add_argument("--log-sha256", required=True)
+    partial_archive.add_argument("--log-bytes", required=True, type=int)
+    partial_archive.add_argument("--capsule-sha256", required=True)
+    partial_archive.add_argument("--capsule-bytes", required=True, type=int)
     export_repair = commands.add_parser("reconcile-export", help="preserve and rebuild one failed cleanup-closed local export")
     export_repair.add_argument("--settings", type=Path)
     export_repair.add_argument("--stage-id", required=True)
@@ -72,7 +83,8 @@ def main(argv: Sequence[str] | None = None, *, driver: CampaignDriver | None = N
             result = campaign.draft(args.plan, settings_path=args.settings, output_path=args.output)
         elif args.action == "activate":
             result = campaign.activate_frozen_draft(args.draft, stage_id=args.stage_id,
-                settings_path=args.settings, execute=args.execute)
+                settings_path=args.settings, execute=args.execute,
+                acceptance_plan_authority_path=args.acceptance_plan_authority)
         elif args.action == "run":
             result = campaign.run_active(args.state_root)
         else:
@@ -91,6 +103,11 @@ def main(argv: Sequence[str] | None = None, *, driver: CampaignDriver | None = N
             elif args.action == "reconcile-archive":
                 result = campaign.reconcile_archive(Path(settings["state_root"]), args.stage_id,
                     args.entry_id, args.receipt)
+            elif args.action == "recover-week-partial-archive":
+                result = campaign.recover_partial_week_archive(Path(settings["state_root"]),
+                    args.stage_id, args.entry_id, expected_log_sha256=args.log_sha256,
+                    expected_log_bytes=args.log_bytes, expected_capsule_sha256=args.capsule_sha256,
+                    expected_capsule_bytes=args.capsule_bytes)
             elif args.action == "reconcile-export":
                 result = campaign.reconcile_export(Path(settings["state_root"]), args.stage_id,
                     args.entry_id, args.preserve_to)
@@ -101,6 +118,8 @@ def main(argv: Sequence[str] | None = None, *, driver: CampaignDriver | None = N
         if args.action in {"status", "resume"}:
             return 0
         if args.action == "reconcile-export":
+            return 0
+        if args.action == "recover-week-partial-archive":
             return 0
         if args.action == "run":
             # A returned status means the durable journal handled the campaign

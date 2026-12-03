@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping
 
 
 QUOTA_BINARY = Path("/usr/bin/quota")
+ZFS_BINARY = Path("/usr/sbin/zfs")
 QUOTA_TIMEOUT_SECONDS = 10
 QUOTA_MAX_OUTPUT_BYTES = 16 * 1024
 QUOTA_MAX_AGE_SECONDS = 900
@@ -38,7 +39,7 @@ def validate_replay_quota_scope(value: Any) -> dict[str, Any]:
     """Validate the exact, command-free WEEK replay identity and path scope."""
     expected = {"user", "uid", "device", "mountpoint", "filesystem_paths",
         "minimum_available_bytes"}
-    if not isinstance(value, dict) or set(value) != expected:
+    if not isinstance(value, dict) or set(value) not in (expected, expected | {"capacity_backend", "zfs_dataset"}):
         raise ValueError("archive_sink.replay_quota_refresh must contain exactly the pinned user, uid, device, mountpoint, and filesystem_paths")
     user, uid, device, mountpoint, paths = (value["user"], value["uid"], value["device"],
         value["mountpoint"], value["filesystem_paths"])
@@ -59,8 +60,18 @@ def validate_replay_quota_scope(value: Any) -> dict[str, Any]:
         normalized.append(raw)
     if mountpoint not in normalized:
         raise ValueError("WEEK replay quota filesystem_paths must include the pinned mountpoint")
-    return {"user": user, "uid": uid, "device": device, "mountpoint": mountpoint,
+    result = {"user": user, "uid": uid, "device": device, "mountpoint": mountpoint,
         "filesystem_paths": normalized, "minimum_available_bytes": value["minimum_available_bytes"]}
+    if "capacity_backend" in value:
+        dataset = value.get("zfs_dataset")
+        if (value["capacity_backend"] != "zfs" or not isinstance(dataset, str)
+                or not re.fullmatch(r"[A-Za-z0-9_./:-]{1,255}", dataset)
+                or ".." in dataset.split("/")):
+            raise ValueError("ZFS replay quota scope requires the explicit zfs backend and a valid dataset")
+        if device != dataset:
+            raise ValueError("ZFS replay quota device must exactly name the pinned dataset")
+        result.update(capacity_backend="zfs", zfs_dataset=dataset)
+    return result
 
 
 def replay_quota_scope_sha256(scope: Mapping[str, Any]) -> str:
@@ -149,6 +160,74 @@ def _run_quota(argv: list[str], *, timeout: int, env: dict[str, str]):
         stderr=subprocess.DEVNULL, timeout=timeout, check=False, env=env)
 
 
+def _parse_zfs_output(output: str, *, dataset: str, user: str, uid: int,
+                      mountpoint: str) -> dict[str, Any]:
+    """Parse one fixed property readback; retain exact property/source evidence."""
+    if not isinstance(output, str) or not output or len(output.encode("utf-8")) > QUOTA_MAX_OUTPUT_BYTES:
+        raise ReplayQuotaError("ZFS output is empty or exceeds the fixed output bound")
+    props: dict[str, list[str]] = {}
+    wanted = {"available", "used", "mountpoint", "quota", "refquota", f"userquota@{user}",
+        f"userquota@{uid}", f"userused@{user}", f"userused@{uid}"}
+    for line in output.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 4 or fields[0] != dataset or fields[1] not in wanted or fields[1] in props:
+            raise ReplayQuotaError("ZFS output contains an unexpected or duplicate property row")
+        source = fields[3]
+        if (source not in {"-", "local", "default", "received", "temporary"}
+                and re.fullmatch(r"inherited from [A-Za-z0-9_./:-]{1,255}", source) is None):
+            raise ReplayQuotaError("ZFS property source is missing or malformed")
+        props[fields[1]] = [fields[2], fields[3]]
+    if props.get("mountpoint", [None])[0] != mountpoint:
+        raise ReplayQuotaError("ZFS dataset mountpoint differs from the pinned mountpoint")
+    if "available" not in props or "used" not in props:
+        raise ReplayQuotaError("ZFS dataset available property is missing")
+    def amount(name: str, *, unlimited: bool = False) -> int | None:
+        row = props.get(name)
+        if row is None:
+            if unlimited: return None
+            raise ReplayQuotaError(f"ZFS property {name} is missing")
+        raw, _source = row
+        if unlimited and raw == "0": return None
+        if not raw.isdigit() or len(raw) > 19:
+            raise ReplayQuotaError(f"ZFS property {name} is malformed")
+        return int(raw)
+    available = amount("available")
+    limits = ["quota", "refquota"]
+    if any(n not in props for n in limits):
+        raise ReplayQuotaError("ZFS dataset quota/refquota properties are missing")
+    dataset_remaining = [amount(n, unlimited=True) for n in limits]
+    dataset_used = amount("used")
+    # Do not infer free capacity from an unlimited sentinel. Dataset available is
+    # independently reported by ZFS; finite limits only tighten that bound.
+    identity_property = next((key for key in (str(uid), user)
+        if f"userquota@{key}" in props and f"userused@{key}" in props), None)
+    if identity_property is None:
+        raise ReplayQuotaError("ZFS user quota and used properties are missing for the pinned identity")
+    for key in (str(uid), user):
+        quota_present = f"userquota@{key}" in props
+        used_present = f"userused@{key}" in props
+        if quota_present != used_present:
+            raise ReplayQuotaError("ZFS user quota and used properties are incomplete for one identity form")
+    if str(uid) != user and f"userquota@{user}" in props and f"userquota@{str(uid)}" in props:
+        if (props[f"userquota@{str(uid)}"][0] != props[f"userquota@{user}"][0]
+                or props[f"userused@{str(uid)}"][0] != props[f"userused@{user}"][0]):
+            raise ReplayQuotaError("ZFS uid and username quota readbacks contradict one another")
+    user_remaining = None
+    limit = amount(f"userquota@{identity_property}", unlimited=True)
+    used = amount(f"userused@{identity_property}")
+    if limit is not None:
+        if used >= limit: raise ReplayQuotaError("ZFS user quota is full")
+        user_remaining = limit - used
+    finite_remaining = [n - dataset_used for n in dataset_remaining if n is not None]
+    candidates = [available, *finite_remaining]
+    if user_remaining is not None: candidates.append(user_remaining)
+    free = min(candidates)
+    if free <= 0: raise ReplayQuotaError("ZFS capacity readback provides no positive available bytes")
+    return {"available_bytes": free, "zfs_available_bytes": available,
+        "dataset_remaining_bytes": min(finite_remaining) if finite_remaining else None,
+        "user_remaining_bytes": user_remaining, "properties": props}
+
+
 def _write_exclusive(path: Path, payload: bytes) -> None:
     if path.parent.is_symlink() or not path.parent.is_dir() or path.is_symlink():
         raise ReplayQuotaError("quota observation directory or receipt path is unsafe")
@@ -198,10 +277,18 @@ def sample_replay_quota(*, scope_value: Mapping[str, Any], entry_id: str,
         raise ReplayQuotaError("controller uid/euid/user differs from the pinned quota identity")
     mount_device, root_devices = validate_filesystem_devices(scope)
 
-    if QUOTA_BINARY.is_symlink() or not QUOTA_BINARY.is_file() or not os.access(QUOTA_BINARY, os.X_OK):
-        raise ReplayQuotaError("trusted /usr/bin/quota executable is unavailable or unsafe")
-    argv = [str(QUOTA_BINARY), "--user", "--verbose", "--no-wrap", "--raw-grace",
-        "--show-mntpoint", f"--filesystem={scope['mountpoint']}", scope["user"]]
+    is_zfs = scope.get("capacity_backend") == "zfs"
+    binary = ZFS_BINARY if is_zfs else QUOTA_BINARY
+    if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ReplayQuotaError(f"trusted {binary} executable is unavailable or unsafe")
+    if is_zfs:
+        properties = ["available", "used", "mountpoint", "quota", "refquota",
+            f"userquota@{scope['uid']}", f"userused@{scope['uid']}",
+            f"userquota@{scope['user']}", f"userused@{scope['user']}"]
+        argv = [str(binary), "get", "-Hp", "-o", "name,property,value,source", ",".join(properties), scope["zfs_dataset"]]
+    else:
+        argv = [str(binary), "--user", "--verbose", "--no-wrap", "--raw-grace",
+            "--show-mntpoint", f"--filesystem={scope['mountpoint']}", scope["user"]]
     started = (now or (lambda: datetime.now(timezone.utc)))().astimezone(timezone.utc)
     started_monotonic = time.monotonic()
     try:
@@ -227,8 +314,17 @@ def sample_replay_quota(*, scope_value: Mapping[str, Any], entry_id: str,
     output_bytes = stdout.encode("utf-8")
     if len(output_bytes) > QUOTA_MAX_OUTPUT_BYTES:
         raise ReplayQuotaError("trusted quota command output exceeds the fixed output bound")
-    parsed = parse_quota_output(stdout, user=scope["user"], uid=scope["uid"],
-        device=scope["device"], mountpoint=scope["mountpoint"])
+    parsed = (_parse_zfs_output(stdout, dataset=scope["zfs_dataset"], user=scope["user"],
+        uid=scope["uid"], mountpoint=scope["mountpoint"]) if is_zfs else
+        parse_quota_output(stdout, user=scope["user"], uid=scope["uid"],
+            device=scope["device"], mountpoint=scope["mountpoint"]))
+    statvfs_available_bytes = None
+    if is_zfs:
+        stat = os.statvfs(scope["mountpoint"])
+        statvfs_available_bytes = stat.f_bavail * stat.f_frsize
+        if statvfs_available_bytes <= 0:
+            raise ReplayQuotaError("ZFS scoped filesystem has no positive statvfs availability")
+        parsed["available_bytes"] = min(parsed["available_bytes"], statvfs_available_bytes)
     receipt = {"schema_version": 1, "purpose": "week_archive_replay_user_quota",
         "entry_id": entry_id, "runtime_config_sha256": runtime_config_sha256,
         "scope_sha256": replay_quota_scope_sha256(scope), "user": scope["user"],
@@ -240,6 +336,9 @@ def sample_replay_quota(*, scope_value: Mapping[str, Any], entry_id: str,
         "return_code": completed.returncode, "stdout": stdout,
         "stdout_sha256": hashlib.sha256(output_bytes).hexdigest(),
         "parsed_quota": parsed, "measured_free_bytes": parsed["available_bytes"],
+        **({"capacity_backend": "zfs", "zfs_dataset": scope["zfs_dataset"],
+            "property_output_sha256": hashlib.sha256(output_bytes).hexdigest(),
+            "sample_statvfs_available_bytes": statvfs_available_bytes} if is_zfs else {}),
         "minimum_available_bytes": scope["minimum_available_bytes"],
         **dict(frozen_policy)}
     encoded = (json.dumps(receipt, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -291,6 +390,7 @@ def load_replay_quota_receipt(*, path: Path, expected_sha256: str,
     age = (current.astimezone(timezone.utc) - measured.astimezone(timezone.utc)).total_seconds()
     if age < 0 or age > QUOTA_MAX_AGE_SECONDS:
         raise ReplayQuotaError("replay quota receipt is future-dated or more than 15 minutes old")
+    is_zfs = scope.get("capacity_backend") == "zfs"
     parsed = payload.get("parsed_quota")
     if (not isinstance(parsed, dict) or type(payload.get("measured_free_bytes")) is not int
             or payload.get("measured_free_bytes") != parsed.get("available_bytes")
@@ -299,13 +399,37 @@ def load_replay_quota_receipt(*, path: Path, expected_sha256: str,
     stdout = payload.get("stdout")
     if not isinstance(stdout, str):
         raise ReplayQuotaError("replay quota receipt does not retain textual command output")
-    parsed_again = parse_quota_output(stdout, user=scope["user"], uid=scope["uid"],
-        device=scope["device"], mountpoint=scope["mountpoint"])
+    parsed_again = (_parse_zfs_output(stdout, dataset=scope["zfs_dataset"], user=scope["user"],
+        uid=scope["uid"], mountpoint=scope["mountpoint"]) if is_zfs else
+        parse_quota_output(stdout, user=scope["user"], uid=scope["uid"],
+            device=scope["device"], mountpoint=scope["mountpoint"]))
+    if is_zfs:
+        binary = ZFS_BINARY
+        if (binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK)
+                or payload.get("capacity_backend") != "zfs"
+                or payload.get("zfs_dataset") != scope["zfs_dataset"]
+                or payload.get("property_output_sha256") != hashlib.sha256(stdout.encode("utf-8")).hexdigest()):
+            raise ReplayQuotaError("ZFS receipt binary, dataset, or property output binding is invalid")
+        argv = [str(binary), "get", "-Hp", "-o", "name,property,value,source", ",".join([
+            "available", "used", "mountpoint", "quota", "refquota", f"userquota@{scope['uid']}",
+            f"userused@{scope['uid']}", f"userquota@{scope['user']}", f"userused@{scope['user']}"]), scope["zfs_dataset"]]
+        if payload.get("command_argv") != argv:
+            raise ReplayQuotaError("ZFS receipt command is not the fixed scoped readback")
+        stat = os.statvfs(scope["mountpoint"])
+        sample_statvfs = payload.get("sample_statvfs_available_bytes")
+        if (type(sample_statvfs) is not int or sample_statvfs <= 0
+                or parsed.get("available_bytes") != min(parsed_again["available_bytes"], sample_statvfs)):
+            raise ReplayQuotaError("ZFS receipt does not bind its sample-time filesystem availability")
+        current_statvfs = stat.f_bavail * stat.f_frsize
+        if current_statvfs < scope["minimum_available_bytes"]:
+            raise ReplayQuotaError("current ZFS filesystem availability is below the frozen WEEK storage minimum")
     stdout_bytes = stdout.encode("utf-8")
     if (hashlib.sha256(stdout_bytes).hexdigest() != payload.get("stdout_sha256")
-            or parsed_again != parsed or payload.get("command_argv") != [str(QUOTA_BINARY),
+            or (({**parsed_again, "available_bytes": parsed["available_bytes"]} != parsed)
+                if is_zfs else parsed_again != parsed)
+            or (not is_zfs and payload.get("command_argv") != [str(QUOTA_BINARY),
                 "--user", "--verbose", "--no-wrap", "--raw-grace", "--show-mntpoint",
-                f"--filesystem={scope['mountpoint']}", scope["user"]]
+                f"--filesystem={scope['mountpoint']}", scope["user"]])
             or payload.get("return_code") != 0):
         raise ReplayQuotaError("replay quota receipt command, output digest, or parsed fields are invalid")
     return payload

@@ -82,7 +82,6 @@ class ReducedCommandRouter:
         self._plan_protocol: Any = None
         self._delegate = _LeafDelegate(self)
         self.azure_recoverable_cloud_init = {"lock": threading.Lock(), "results": []}
-        self.azure_recoverable_cloud_init_results: list[dict[str, Any]] = []
 
     def install_plan_protocol(self, protocol: Any) -> None:
         """Install ``ReducedPlanProtocol`` for exact GCP/Azure plan/show calls."""
@@ -183,6 +182,7 @@ class ReducedCommandRouter:
                 raise ValueError("remote pair does not match an observed provider deployment")
             provider = leaf_key[0]
             responder = self._remote_for(provider, connection.run_id, connection.deployment_id)
+            responder.cal_bootstrap_config = kwargs["bootstrap_config"]
             responder.private_a, responder.private_b = connection.private_ipv4_a, connection.private_ipv4_b
             responder.public_a, responder.public_b = connection.vm_a.host, connection.vm_b.host
             responder.native_base_time = self.clock.utc_now()
@@ -240,8 +240,6 @@ class ReducedCommandRouter:
             responder.protocol_elapsed = 60
             responder.azure_recoverable_cloud_init = (
                 self.azure_recoverable_cloud_init if provider == "azure" else None)
-            responder.azure_recoverable_cloud_init_results = (
-                self.azure_recoverable_cloud_init_results if provider == "azure" else None)
             base = self.remote_root / run_id / deployment_id
             responder.workspace_roots = {role: base / role for role in ("vm_a", "vm_b")}
             responder.native_root = responder.workspace_roots["vm_a"]

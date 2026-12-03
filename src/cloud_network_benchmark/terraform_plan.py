@@ -14,6 +14,7 @@ import fcntl
 from pathlib import Path
 import tempfile
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .contracts.execution import CommandRequest, CommandResult
@@ -135,6 +136,64 @@ def _review_request_matches(directory: Path, binding: dict) -> None:
 def _review_is_closed(directory: Path) -> bool:
     return any((directory / name).exists() or (directory / name).is_symlink()
                for name in ("review-cancelled.json", "failure.json", "accepted-review.json"))
+
+
+def _recheck_machine_decision(path: Path, expected_sha256: str, expected: dict[str, Any]) -> None:
+    """Require the durable machine decision bytes to remain exact before apply."""
+    _same(_hash(path), expected_sha256, "machine plan decision receipt hash")
+    try:
+        saved = json.loads(path.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PlanReviewError("machine plan decision receipt is unreadable before apply") from exc
+    _same(saved, expected, "machine plan decision receipt")
+
+
+def _persist_machine_decision(private_root: Path, provider: str,
+        binding: dict[str, Any], receipt: dict[str, Any]) -> tuple[Path, str]:
+    """Store the accepted decision below the immutable entry private root."""
+    root = Path(private_root)
+    if (not root.is_absolute() or root.is_symlink() or not root.is_dir()
+            or any(parent.is_symlink() for parent in root.parents)):
+        raise PlanReviewError("machine decision private root must be an absolute non-symlink directory")
+    if provider not in {"aws", "azure", "gcp"}:
+        raise PlanReviewError("machine decision provider is unsupported")
+    root = root.resolve(strict=True)
+    directory = root / "machine-plan-decisions"
+    provider_directory = directory / provider
+    for target in (directory, provider_directory):
+        try:
+            target.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        if target.is_symlink() or not target.is_dir():
+            raise PlanReviewError("machine decision directory is not a private regular directory")
+        if target.stat().st_mode & 0o777 != 0o700:
+            raise PlanReviewError("machine decision directory permissions are not private")
+    binding_sha256 = hashlib.sha256(_json(binding)).hexdigest()
+    receipt_bytes = _json(receipt)
+    document = {"schema_version": 1, "provider": provider,
+        "binding_sha256": binding_sha256, "binding": binding,
+        "decision_sha256": hashlib.sha256(receipt_bytes).hexdigest(),
+        "decision": receipt}
+    path = provider_directory / f"{binding_sha256}.json"
+    _private(path, _json(document))
+    return path, _hash(path)
+
+
+def _recheck_persisted_machine_decision(path: Path, expected_sha256: str,
+        binding: dict[str, Any], receipt: dict[str, Any], provider: str) -> None:
+    """Verify the canonical durable copy still contains the exact binding and decision."""
+    _same(_hash(path), expected_sha256, "persisted machine decision hash")
+    try:
+        saved = json.loads(path.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PlanReviewError("persisted machine decision is unreadable before apply") from exc
+    expected_receipt = _json(receipt)
+    expected = {"schema_version": 1, "provider": provider,
+        "binding_sha256": hashlib.sha256(_json(binding)).hexdigest(),
+        "binding": binding, "decision_sha256": hashlib.sha256(expected_receipt).hexdigest(),
+        "decision": receipt}
+    _same(saved, expected, "persisted machine decision")
 
 
 def _fields(actual: dict, expected: dict, label: str) -> None:
@@ -381,7 +440,8 @@ def reviewed_apply(request: CommandRequest, run: Callable[[CommandRequest], Comm
                    command_timeout_seconds: int | None = None,
                    apply_timeout_seconds: float | None = None,
                    before_apply: Callable[[], float] | None = None,
-                   review_admission_path: Path | None = None) -> CommandResult:
+                   review_admission_path: Path | None = None,
+                   machine_authority: dict[str, Any] | None = None) -> CommandResult:
     """Plan -> JSON/scope -> bounded operator inspection -> same saved-plan apply."""
     if (apply_timeout_seconds is None) != (before_apply is None):
         raise PlanReviewError("split saved-apply deadlines require both a stage ceiling and a fresh-fit callback")
@@ -438,33 +498,96 @@ def reviewed_apply(request: CommandRequest, run: Callable[[CommandRequest], Comm
         binding = {"action_id": request.action_id, "root": str(root), "state": str(state), "state_sha256": state_hash,
                    "plan_sha256": binary_hash, "json_sha256": _hash(json_path), "variables_sha256": inputs_hash,
                    "source_sha256": sources_hash, "scope": scope}
-        if review_admission_path is not None:
-            lock_fd = _review_admission_lock(review_admission_path, review_runtime_deadline)
-            review_deadline = min(review_runtime_deadline, time.monotonic() + (review_seconds if review_seconds > 0 else request.timeout_seconds))
+        machine_decision_path = None
+        machine_decision_sha256 = None
+        persisted_machine_decision_path = None
+        persisted_machine_decision_sha256 = None
+        if machine_authority is not None:
+            # Deterministic plan admission is bounded by the real request/stage
+            # deadline. A human-review duration is not an authority for this path.
+            review_window = request.timeout_seconds
+            review_deadline = deadline
+            if time.monotonic() >= review_deadline:
+                raise PlanReviewError("machine saved-plan admission window expired before decision")
+            binding.update(review_window_seconds=review_window,
+                review_deadline_utc_epoch=_deadline_epoch(review_deadline),
+                review_published_at_utc_epoch=time.time())
+            if machine_authority.get("authority_type") == "paired-week-full-campaign-v2":
+                from .week_plan_authority import machine_decision
+                try:
+                    receipt = machine_decision(authority_ref=machine_authority, binding=binding,
+                        variables=json.loads(variables.read_bytes()), provider=provider,
+                        entry_id=machine_authority.get("entry_id"),
+                        stage_id=machine_authority.get("stage_id"), now=datetime.now(timezone.utc))
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    raise PlanReviewError("WEEK machine authority denied this fresh saved plan") from exc
+            else:
+                common = {"authority_ref": machine_authority["authority_ref"],
+                    "binding": binding, "variables": json.loads(variables.read_bytes()),
+                    "provider": provider, "entry_id": machine_authority["entry_id"],
+                    "stage_id": machine_authority["stage_id"],
+                    "draft_sha256": machine_authority["draft_sha256"],
+                    "scope_sha256": machine_authority["scope_sha256"],
+                    "implementation_source_sha256": machine_authority["implementation_source_sha256"],
+                    "config_sha256": machine_authority["config_sha256"],
+                    "runtime_sha256": machine_authority["runtime_sha256"],
+                    "schedule_sha256": machine_authority.get("schedule_sha256"),
+                    "scheduled_start": machine_authority.get("scheduled_start"),
+                    "now": datetime.now(timezone.utc)}
+                if machine_authority.get("authority_type") in {
+                    "cal-replacement-saved-plan-v1", "day-diagnostic-saved-plan-v1"}:
+                    from .calibration_plan_authority import machine_decision
+                    receipt = machine_decision(**common, private_root=Path(machine_authority["private_root"]))
+                else:
+                    from .acceptance_plan_authority import machine_decision
+                    receipt = machine_decision(**common,
+                        private_root=Path(machine_authority["private_root"]),
+                        reservation_expires_at=machine_authority["reservation_expires_at"])
+            machine_decision_path = directory / "machine-plan-decision.json"
+            _private(machine_decision_path, _json(receipt))
+            machine_decision_sha256 = _hash(machine_decision_path)
+            (persisted_machine_decision_path,
+                persisted_machine_decision_sha256) = _persist_machine_decision(
+                    Path(machine_authority["private_root"]), provider, binding, receipt)
         else:
-            # A zero review_seconds is the legacy mode: operator review is
-            # bounded by the original request deadline. Positive values set
-            # a shorter manual-review window, still capped by that deadline.
-            review_window = review_seconds if review_seconds > 0 else request.timeout_seconds
-            review_deadline = min(deadline, time.monotonic() + review_window)
-        if time.monotonic() >= review_deadline:
-            raise PlanReviewError("saved-plan review window expired before request publication")
-        if review_seconds > 0:
-            binding.update(review_window_seconds=review_seconds,
-                review_deadline_utc_epoch=_deadline_epoch(review_deadline))
-            binding["review_published_at_utc_epoch"] = time.time()
-        _private(directory / "review-request.json", _json(binding))
-        if review_seconds > 0 and time.time() >= original_review_cutoff(directory, binding):
-            raise PlanReviewError("original review cutoff elapsed before request publication completed")
-        receipt = await_review(directory, binding, review_deadline)
-        if time.monotonic() >= review_deadline or time.monotonic() >= deadline or _review_is_closed(directory):
-            raise PlanReviewError("original apply deadline elapsed or review cutoff/cancellation before acceptance")
-        _review_request_matches(directory, binding)
+            if review_admission_path is not None:
+                lock_fd = _review_admission_lock(review_admission_path, review_runtime_deadline)
+                review_deadline = min(review_runtime_deadline, time.monotonic() + (review_seconds if review_seconds > 0 else request.timeout_seconds))
+            else:
+                # A zero review_seconds is the legacy mode: operator review is
+                # bounded by the original request deadline. Positive values set
+                # a shorter manual-review window, still capped by that deadline.
+                review_window = review_seconds if review_seconds > 0 else request.timeout_seconds
+                review_deadline = min(deadline, time.monotonic() + review_window)
+            if time.monotonic() >= review_deadline:
+                raise PlanReviewError("saved-plan review window expired before request publication")
+            if review_seconds > 0:
+                binding.update(review_window_seconds=review_seconds,
+                    review_deadline_utc_epoch=_deadline_epoch(review_deadline))
+                binding["review_published_at_utc_epoch"] = time.time()
+            _private(directory / "review-request.json", _json(binding))
+            if review_seconds > 0 and time.time() >= original_review_cutoff(directory, binding):
+                raise PlanReviewError("original review cutoff elapsed before request publication completed")
+            receipt = await_review(directory, binding, review_deadline)
+        if machine_authority is None and time.monotonic() >= review_deadline:
+            raise PlanReviewError("saved-plan review cutoff elapsed before acceptance")
+        if time.monotonic() >= deadline:
+            raise PlanReviewError("original apply deadline elapsed before saved-plan admission")
+        if machine_authority is None:
+            if _review_is_closed(directory):
+                raise PlanReviewError("operator review was cancelled or closed before acceptance")
+            _review_request_matches(directory, binding)
         _same((_hash(binary), _hash(json_path), _hash(variables), source_hash(root), _hash(state) if state.exists() or state.is_symlink() else None),
               (binary_hash, binding["json_sha256"], inputs_hash, sources_hash, state_hash), "reviewed artifact hashes")
-        if time.monotonic() >= review_deadline or time.monotonic() >= deadline or _review_is_closed(directory):
+        if (time.monotonic() >= deadline or (machine_authority is None
+                and (time.monotonic() >= review_deadline or _review_is_closed(directory)))):
             raise PlanReviewError("original apply deadline elapsed or review cutoff/cancellation before acceptance")
-        _private(directory / "accepted-review.json", _json(receipt))
+        if machine_authority is not None:
+            _recheck_machine_decision(machine_decision_path, machine_decision_sha256, receipt)
+            _recheck_persisted_machine_decision(persisted_machine_decision_path,
+                persisted_machine_decision_sha256, binding, receipt, provider)
+        _private(directory / ("accepted-review.json" if machine_authority is None
+            else "accepted-machine-plan-decision.json"), _json(receipt))
         if lock_fd is not None:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
@@ -493,6 +616,25 @@ def reviewed_apply(request: CommandRequest, run: Callable[[CommandRequest], Comm
         _private(directory / "apply-result.json", _json({"action_id": result.action_id, "outcome": str(result.outcome), "exit_code": result.exit_code}))
         return result
     except BaseException as exc:
+        if (machine_authority is not None
+                and machine_authority.get("authority_type") == "paired-week-full-campaign-v2"
+                and "binding" in locals()):
+            denied_path = directory / "machine-plan-decision.json"
+            if not denied_path.exists() and not denied_path.is_symlink():
+                try:
+                    _private(denied_path, _json({"decision": "denied",
+                        "decision_type": "week_machine_plan_scope_admission",
+                        "authority_sha256": machine_authority.get("sha256"),
+                        "stage_id": machine_authority.get("stage_id"),
+                        "entry_id": machine_authority.get("entry_id"),
+                        "provider": provider,
+                        "checked_hashes": {key: binding.get(key) for key in (
+                            "source_sha256", "state_sha256", "variables_sha256",
+                            "plan_sha256", "json_sha256")},
+                        "allowed_scope": binding.get("scope"),
+                        "denial_reasons": [type(exc).__name__]}))
+                except (OSError, ValueError, TypeError):
+                    pass
         _private(directory / "failure.json", _json({"category": "terraform_plan_review", "error_type": type(exc).__name__}))
         cancelled_path = directory / "review-cancelled.json"
         if (lock_fd is not None and (directory / "review-request.json").exists()
