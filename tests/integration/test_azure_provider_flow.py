@@ -4994,8 +4994,18 @@ def test_partial_registration_is_cleaned_from_journal_without_registered_expiry_
     cleanup_runner=CleanupRunner(d,o,now,account_present=account_present,present_children=children)
     result=destroy(d,o,cleanup_runner,clock=lambda:2.,utc_now=lambda:now+timedelta(seconds=1))
     assert result.cleanup_state=="succeeded"
-    deleted={r.action_type.removeprefix("expiry_").removesuffix("_delete") for r in cleanup_runner.requests if r.action_type.endswith("_delete") and not r.action_type.endswith("_before_delete")}
-    assert deleted==children
+    actions = [request.action_type for request in cleanup_runner.requests]
+    deleted = {action.removeprefix("expiry_").removesuffix("_delete")
+        for action in actions if action.endswith("_delete") and not action.endswith("_before_delete")}
+    owned_roles = {"owned_role_assignment", "owned_role_definition"} if account_present else set()
+    assert deleted == children | owned_roles
+    if owned_roles:
+        assert actions.index("expiry_pre_delete_role_definition_readback") < actions.index(
+            "expiry_owned_role_assignment_delete")
+        assert actions.index("expiry_post_delete_role_assignment_inventory") < actions.index(
+            "expiry_owned_role_definition_delete")
+        assert actions.index("expiry_owned_role_definition_delete") < actions.index(
+            "azure_owned_expiry_role_definition_absence")
 
 
 def test_cleanup_result_export_redacts_bounded_private_pem_sentinel(repository_root:Path,tmp_path:Path):
