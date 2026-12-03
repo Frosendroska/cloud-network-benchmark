@@ -23,8 +23,6 @@ def settings(tmp_path, **changes):
         "complete_workflow_cost_handoff": StructuredEvidence(value={"source_path": "tracking/run-register-2026-10-23.csv", "source_sha256": "a" * 64, "prices_checked_on": "2026-10-23", "estimated_total_usd": 9.5, "units": {"boot_disk_gib": 32, "public_ipv4": "hour", "transfer": "GiB"}}),
         "support_cost_evidence": StructuredEvidence(value={"id": "gcp-template-placement-support-2026-10-23", "prices_checked_on": "2026-10-23", "source_path": "tests/fixtures/gcp/zero-support-cost-source.md", "source_sha256": "ec0caa3e3b553d14e1e4d60bdd0bd325e6cf8eaf583da3cd9c3884ce310bbcaf", "template_support_cost_usd": 0, "placement_policy_support_cost_usd": 0, "rationale": "No separate per-template or placement-policy support fee is charged."}),
         "complete_workflow_remaining_seconds": 600.0,
-        "registration_workflow_seconds": 90.0,
-        "post_registration_workflow_seconds": 510.0,
     }
     data.update(changes)
     return GcpRuntimeSettings(**data)
@@ -55,24 +53,6 @@ def test_runtime_rejects_invalid_complete_cost_total(tmp_path, estimate):
 def test_runtime_rejects_nonfinite_complete_workflow_estimate(tmp_path):
     with pytest.raises(ValidationError):
         settings(tmp_path, complete_workflow_remaining_seconds=float("inf"))
-
-
-@pytest.mark.parametrize("estimate", [0, -1, float("inf"), 600.0, 500.0])
-def test_runtime_rejects_malformed_post_registration_workflow_estimate(tmp_path, estimate):
-    with pytest.raises(ValidationError):
-        settings(tmp_path, post_registration_workflow_seconds=estimate)
-
-
-def test_legacy_gcp_cleanup_settings_keep_full_remainder_as_post_registration(tmp_path):
-    from cloud_network_benchmark.lifecycle_cleanup import _gcp_cleanup_settings
-
-    data = settings(tmp_path).model_dump(mode="python")
-    data.pop("registration_workflow_seconds")
-    data.pop("post_registration_workflow_seconds")
-    adapted = _gcp_cleanup_settings(data)
-
-    assert adapted.registration_workflow_seconds == 0
-    assert adapted.post_registration_workflow_seconds == adapted.complete_workflow_remaining_seconds == 600
 
 
 def test_runtime_rejects_malformed_dated_support_cost_source(tmp_path):
@@ -241,37 +221,165 @@ def test_guest_hostkey_requires_authenticated_identity_and_writes_private_known_
     assert all(request.argv[0].endswith("gcloud") for request in runner.calls)
 
 
-def test_guest_hostkey_selects_valid_key_from_multiple_cli_algorithm_rows(tmp_path):
+def test_guest_hostkey_polls_only_exact_missing_namespace_within_provision_deadline(tmp_path):
     from datetime import datetime, timezone
-    import base64, struct, json
+    import base64, json, struct, time
     from cloud_network_benchmark.providers.gcp import GcpProviderDriver
     from cloud_network_benchmark.contracts.execution import CommandResult
 
-    def ssh_string(value):
-        return struct.pack(">I", len(value)) + value
+    identity = {"id": "123456789", "name": "attempt-a", "zone": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a", "selfLink": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a/instances/attempt-a", "networkInterfaces": [{"networkIP": "10.80.1.10", "accessConfigs": [{"natIP": "8.8.8.8"}]}]}
+    blob = base64.b64encode(struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + b"h" * 32).decode()
 
-    rsa_blob = base64.b64encode(
-        ssh_string(b"ssh-rsa") + ssh_string(b"\x01\x00\x01") + ssh_string(b"\x80" + b"r" * 31)
-    ).decode()
-    ed25519_blob = base64.b64encode(
-        ssh_string(b"ssh-ed25519") + ssh_string(b"e" * 32)
-    ).decode()
+    class Runner:
+        def __init__(self):
+            self.guest_reads = 0
+            self.actions = []
+
+        def run(self, request):
+            self.actions.append(request.action_id)
+            now = datetime.now(timezone.utc)
+            if request.action_id == "gcp-guest-hostkeys":
+                self.guest_reads += 1
+                if self.guest_reads == 1:
+                    stderr = ("ERROR: (gcloud.compute.instances.get-guest-attributes) "
+                              "HTTPError 404: The resource 'hostkeys/' of type "
+                              "'Guest Attribute' was not found.")
+                    return CommandResult(action_id=request.action_id, outcome="failed", started_at=now,
+                        finished_at=now, duration_seconds=0.0, exit_code=1, stdout="", stderr=stderr)
+                stdout = json.dumps([{"namespace": "hostkeys", "key": "ssh-ed25519", "value": blob}])
+            else:
+                stdout = json.dumps(identity)
+            return CommandResult(action_id=request.action_id, outcome="succeeded", started_at=now,
+                finished_at=now, duration_seconds=0.0, exit_code=0, stdout=stdout, stderr="")
+
+    runner = Runner()
+    driver = GcpProviderDriver(runner, settings(tmp_path))
+    driver._deadline = time.monotonic() + 5.0
+    driver.GUEST_ATTRIBUTE_POLL_INTERVAL_SECONDS = 0.001
+    key = driver._trusted_hostkey("attempt-a", "europe-west3-a", identity)
+
+    assert runner.guest_reads == 2
+    assert runner.actions == ["gcp-hostkey-instance-before", "gcp-guest-hostkeys",
+                              "gcp-guest-hostkeys", "gcp-hostkey-instance-after"]
+    assert key.startswith("ssh-ed25519 ")
+    assert (tmp_path / "state" / "attempt" / "known_hosts").exists()
+
+
+def test_guest_hostkey_readiness_stops_at_original_deadline_and_on_other_errors(tmp_path):
+    from datetime import datetime, timezone
+    import json, time
+    from cloud_network_benchmark.providers.gcp import GcpProviderDriver, GcpProviderError
+    from cloud_network_benchmark.contracts.execution import CommandResult
+
+    identity = {"id": "123456789", "name": "attempt-a", "zone": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a", "selfLink": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a/instances/attempt-a", "networkInterfaces": [{"networkIP": "10.80.1.10", "accessConfigs": [{"natIP": "8.8.8.8"}]}]}
+
+    class Runner:
+        def __init__(self, stderr, outcome="failed", exit_code=1):
+            self.stderr, self.outcome, self.exit_code, self.guest_reads = stderr, outcome, exit_code, 0
+        def run(self, request):
+            now = datetime.now(timezone.utc)
+            if request.action_id == "gcp-guest-hostkeys":
+                self.guest_reads += 1
+                return CommandResult(action_id=request.action_id, outcome=self.outcome, started_at=now,
+                    finished_at=now, duration_seconds=0.0, exit_code=self.exit_code, stdout="", stderr=self.stderr)
+            return CommandResult(action_id=request.action_id, outcome="succeeded", started_at=now,
+                finished_at=now, duration_seconds=0.0, exit_code=0, stdout=json.dumps(identity), stderr="")
+
+    exact_404 = ("ERROR: (gcloud.compute.instances.get-guest-attributes) HTTPError 404: "
+                 "The resource 'hostkeys/' of type 'Guest Attribute' was not found.")
+    cases = (
+        ("exact-404-deadline", exact_404, "failed", 1, 0.01, "command_timeout"),
+        ("permission-403", "ERROR: (gcloud.compute.instances.get-guest-attributes) HTTPError 403: access denied", "failed", 1, 5.0, "gcp_api_read"),
+        ("mixed-403-and-404", exact_404 + "\nERROR: (gcloud.compute.instances.get-guest-attributes) HTTPError 403: access denied", "failed", 1, 5.0, "gcp_api_read"),
+        ("wrong-resource-path", "ERROR: (gcloud.compute.instances.get-guest-attributes) HTTPError 404: The resource 'hostkeys/key' of type 'Guest Attribute' was not found.", "failed", 1, 5.0, "gcp_api_read"),
+        ("timeout-with-404", exact_404, "timed_out", None, 5.0, "gcp_api_read"),
+    )
+    for case, stderr, outcome, exit_code, timeout, expected_category in cases:
+        runner = Runner(stderr, outcome=outcome, exit_code=exit_code)
+        driver = GcpProviderDriver(runner, settings(tmp_path / case))
+        driver._deadline = time.monotonic() + timeout
+        with pytest.raises(GcpProviderError) as failure:
+            driver._trusted_hostkey("attempt-a", "europe-west3-a", identity)
+        assert failure.value.category == expected_category
+        assert runner.guest_reads == 1
+        assert not (tmp_path / case / "state" / "attempt" / "known_hosts").exists()
+
+
+def test_guest_hostkey_readiness_does_not_accept_a_different_vm_after_poll(tmp_path):
+    from datetime import datetime, timezone
+    import base64, json, struct, time
+    from cloud_network_benchmark.providers.gcp import GcpProviderDriver, GcpProviderError
+    from cloud_network_benchmark.contracts.execution import CommandResult
+
+    identity = {"id": "123456789", "name": "attempt-a", "zone": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a", "selfLink": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a/instances/attempt-a", "networkInterfaces": [{"networkIP": "10.80.1.10", "accessConfigs": [{"natIP": "8.8.8.8"}]}]}
+    blob = base64.b64encode(struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + b"h" * 32).decode()
+
+    class Runner:
+        def __init__(self): self.guest_reads = 0
+        def run(self, request):
+            now = datetime.now(timezone.utc)
+            if request.action_id == "gcp-guest-hostkeys":
+                self.guest_reads += 1
+                if self.guest_reads == 1:
+                    stderr = ("ERROR: (gcloud.compute.instances.get-guest-attributes) "
+                              "HTTPError 404: The resource 'hostkeys/' of type "
+                              "'Guest Attribute' was not found.")
+                    return CommandResult(action_id=request.action_id, outcome="failed", started_at=now,
+                        finished_at=now, duration_seconds=0.0, exit_code=1, stdout="", stderr=stderr)
+                stdout = json.dumps([{"namespace": "hostkeys", "key": "ssh-ed25519", "value": blob}])
+            else:
+                observed = dict(identity)
+                if request.action_id == "gcp-hostkey-instance-after": observed["id"] = "123456790"
+                stdout = json.dumps(observed)
+            return CommandResult(action_id=request.action_id, outcome="succeeded", started_at=now,
+                finished_at=now, duration_seconds=0.0, exit_code=0, stdout=stdout, stderr="")
+
+    runner = Runner()
+    driver = GcpProviderDriver(runner, settings(tmp_path))
+    driver._deadline = time.monotonic() + 5.0
+    driver.GUEST_ATTRIBUTE_POLL_INTERVAL_SECONDS = 0.001
+    with pytest.raises(GcpProviderError, match="identity changed after host-key read"):
+        driver._trusted_hostkey("attempt-a", "europe-west3-a", identity)
+    assert runner.guest_reads == 2
+    assert not (tmp_path / "state" / "attempt" / "known_hosts").exists()
+
+
+@pytest.mark.parametrize(("response_kind", "expected_category"), [
+    ("null", "gcp_api_read"),
+    ("object", "gcp_api_read"),
+    ("wrapped-envelope", "gcp_api_read"),
+    ("empty-list", "hostkey_unavailable"),
+    ("wrong-namespace", "hostkey_unavailable"),
+])
+def test_guest_hostkey_requires_cli_item_list_and_rejects_invalid_rows(tmp_path, response_kind, expected_category):
+    from datetime import datetime, timezone
+    import base64, json, struct
+    from cloud_network_benchmark.providers.gcp import GcpProviderDriver, GcpProviderError
+    from cloud_network_benchmark.contracts.execution import CommandResult
+
+    identity = {"id": "123456789", "name": "attempt-a", "zone": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a", "selfLink": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a/instances/attempt-a", "networkInterfaces": [{"networkIP": "10.80.1.10", "accessConfigs": [{"natIP": "8.8.8.8"}]}]}
+    blob = base64.b64encode(struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + b"h" * 32).decode()
+    valid_row = {"namespace": "hostkeys", "key": "ssh-ed25519", "value": blob}
+    payloads = {
+        "null": None,
+        "object": {},
+        "wrapped-envelope": {"queryValue": {"items": [valid_row]}},
+        "empty-list": [],
+        "wrong-namespace": [{**valid_row, "namespace": "other"}],
+    }
 
     class Runner:
         def run(self, request):
             now = datetime.now(timezone.utc)
-            if "get-guest-attributes" in request.argv:
-                payload = [
-                    {"namespace": "hostkeys", "key": "ssh-rsa", "value": rsa_blob},
-                    {"namespace": "hostkeys", "key": "ssh-ed25519", "value": ed25519_blob},
-                ]
-            else:
-                payload = {"id": "123456789", "name": "attempt-a", "zone": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a", "selfLink": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a/instances/attempt-a", "networkInterfaces": [{"networkIP": "10.80.1.10", "accessConfigs": [{"natIP": "8.8.8.8"}]}]}
-            return CommandResult(action_id=request.action_id, outcome="succeeded", started_at=now, finished_at=now, duration_seconds=0.0, exit_code=0, stdout=json.dumps(payload), stderr="")
+            stdout = json.dumps(payloads[response_kind] if request.action_id == "gcp-guest-hostkeys" else identity)
+            return CommandResult(action_id=request.action_id, outcome="succeeded", started_at=now,
+                finished_at=now, duration_seconds=0.0, exit_code=0, stdout=stdout, stderr="")
 
     driver = GcpProviderDriver(Runner(), settings(tmp_path))
-    initial = {"id": "123456789", "name": "attempt-a", "zone": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a", "selfLink": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a/instances/attempt-a", "networkInterfaces": [{"networkIP": "10.80.1.10", "accessConfigs": [{"natIP": "8.8.8.8"}]}]}
-    assert driver._trusted_hostkey("attempt-a", "europe-west3-a", initial) == f"ssh-rsa {rsa_blob}"
+    with pytest.raises(GcpProviderError) as failure:
+        driver._trusted_hostkey("attempt-a", "europe-west3-a", identity)
+    assert failure.value.category == expected_category
+    assert not (tmp_path / "state" / "attempt" / "known_hosts").exists()
 
 
 def test_guest_hostkey_rejects_changed_key_for_same_private_address(tmp_path):
@@ -328,31 +436,3 @@ def test_guest_hostkey_rejects_malformed_blob_and_changed_management_address(tmp
     changed=GcpProviderDriver(Runner(changed=True),settings(tmp_path/"changed"))
     with pytest.raises(GcpProviderError,match="identity changed after"):
         changed._trusted_hostkey("attempt-a","europe-west3-a",base)
-
-
-@pytest.mark.parametrize("entries", [
-    [],
-    [{"namespace": "other", "key": "ssh-ed25519", "value": "not-a-key"}],
-    [{"namespace": "hostkeys", "key": "ssh-ed25519-cert-v01@openssh.com", "value": "not-a-key"}],
-    {"queryValue": {"items": [{"namespace": "hostkeys", "key": "ssh-ed25519", "value": "not-a-key"}]}},
-    [
-        {"namespace": "hostkeys", "key": "ssh-ed25519", "value": "first"},
-        {"namespace": "hostkeys", "key": "ssh-ed25519", "value": "second"},
-    ],
-])
-def test_guest_hostkey_rejects_missing_or_invalid_cli_items(tmp_path, entries):
-    from datetime import datetime, timezone
-    import json
-    from cloud_network_benchmark.providers.gcp import GcpProviderDriver, GcpProviderError
-    from cloud_network_benchmark.contracts.execution import CommandResult
-
-    base = {"id": "123456789", "name": "attempt-a", "zone": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a", "selfLink": "https://compute.googleapis.com/compute/v1/projects/cnb-test-12345/zones/europe-west3-a/instances/attempt-a", "networkInterfaces": [{"networkIP": "10.80.1.10", "accessConfigs": [{"natIP": "8.8.8.8"}]}]}
-    class Runner:
-        def run(self, request):
-            now = datetime.now(timezone.utc)
-            payload = entries if "get-guest-attributes" in request.argv else base
-            return CommandResult(action_id=request.action_id, outcome="succeeded", started_at=now, finished_at=now, duration_seconds=0, exit_code=0, stdout=json.dumps(payload), stderr="")
-
-    driver = GcpProviderDriver(Runner(), settings(tmp_path))
-    with pytest.raises(GcpProviderError, match="guest attributes|no valid OpenSSH"):
-        driver._trusted_hostkey("attempt-a", "europe-west3-a", base)

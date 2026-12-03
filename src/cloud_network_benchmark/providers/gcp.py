@@ -12,7 +12,7 @@ import uuid
 from threading import local
 import time
 from datetime import datetime, timedelta, timezone
-from math import isclose, isfinite
+from math import isfinite
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qsl, urlparse
@@ -23,6 +23,7 @@ from ..contracts.admission import ExpiryEvidence, ExpiryRequest, ReservationEvid
 from ..contracts.common import CleanupState, Evidence, FailureEvidence, StrictModel, StructuredEvidence, StringEvidence
 from ..contracts.deployment import ProviderDeploymentInput, ProviderDeploymentOutput, ProviderVmOutput, RemoteConnectionData, IdentityContext
 from ..contracts.execution import CommandRequest, CommandResult, CommandRunner
+from ..validation_profiles import provider_lead_seconds
 
 SAFETY_LEAD_SECONDS = 30
 CONTROLLER_SESSION_ID = str(uuid.uuid4())
@@ -30,10 +31,23 @@ NETWORK_LIMIT = {"maximum_gbit_per_second": 10, "is_ceiling_not_observation": Tr
 REGION_ZONES = {
     "europe-west3": ("europe-west3-a", "europe-west3-b"),
     "europe-west2": ("europe-west2-a",),
-    "europe-north1": ("europe-north1-a", "europe-north1-b", "europe-north1-c"),
+    "europe-north1": ("europe-north1-c",),
 }
 BASELINE_IMAGE_REGIONS = frozenset({"europe-west3", "europe-west2"})
 NORTHERN_IMAGE_REGIONS = frozenset({"europe-north1"})
+GCP_CLEANUP_INVENTORY_COMMANDS = (
+    ("gcp-inventory-all-zones", ("compute", "instances", "list")),
+    ("gcp-disk-inventory-all-zones", ("compute", "disks", "list")),
+    ("gcp-addresses-inventory-all-scopes", ("compute", "addresses", "list")),
+    ("gcp-subnet-inventory-all-scopes", ("compute", "networks", "subnets", "list")),
+    ("gcp-instance_templates-inventory-all-scopes", ("compute", "instance-templates", "list")),
+    ("gcp-networks-inventory-all-scopes", ("compute", "networks", "list")),
+    ("gcp-firewalls-inventory-all-scopes", ("compute", "firewall-rules", "list")),
+    ("gcp-routes-inventory-all-scopes", ("compute", "routes", "list")),
+    ("gcp-policy-inventory-all-scopes", ("compute", "resource-policies", "list")),
+)
+GCP_CLEANUP_COMMAND_IDS = frozenset({"gcp-pair-destroy", "gcp-protection-destroy",
+    *(action for action, _ in GCP_CLEANUP_INVENTORY_COMMANDS)})
 
 
 def validate_ubuntu_image_identities(images: dict[str, str], *, selected_regions: set[str] | None = None) -> None:
@@ -65,10 +79,14 @@ class GcpRuntimeSettings(StrictModel):
     complete_workflow_cost_handoff: StructuredEvidence
     support_cost_evidence: StructuredEvidence
     complete_workflow_remaining_seconds: float = Field(gt=0)
-    registration_workflow_seconds: float = Field(ge=0)
-    post_registration_workflow_seconds: float = Field(gt=0)
+    workflow_cap_started_monotonic: float | None = Field(default=None, gt=0)
+    registration_allowance_seconds: float = Field(default=0, ge=0)
+    provision_allowance_seconds: float = Field(default=0, ge=0)
     primary_review_decision: Optional[StructuredEvidence] = None
     plan_review_timeout_seconds: int = Field(default=0, ge=0, le=600)
+    plan_review_admission_path: Optional[Path] = Field(default=None, exclude_if=lambda value: value is None)
+    acceptance_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
+    week_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
     command_timeout_seconds: int = Field(default=120, gt=0, le=1800)
     registration_timeout_seconds: int = Field(default=180, gt=0, le=600)
 
@@ -96,25 +114,13 @@ class GcpRuntimeSettings(StrictModel):
             raise ValueError("complete workflow estimate must be finite")
         return value
 
-    @field_validator("registration_workflow_seconds")
-    @classmethod
-    def finite_registration_time(cls, value: float) -> float:
-        if not isfinite(value):
-            raise ValueError("registration workflow estimate must be finite")
-        return value
-
-    @field_validator("post_registration_workflow_seconds")
-    @classmethod
-    def finite_post_registration_time(cls, value: float) -> float:
-        if not isfinite(value):
-            raise ValueError("post-registration workflow estimate must be finite")
-        return value
-
     @model_validator(mode="after")
     def source_complete(self) -> "GcpRuntimeSettings":
-        if not isclose(self.complete_workflow_remaining_seconds - self.post_registration_workflow_seconds,
-                       self.registration_workflow_seconds, rel_tol=0, abs_tol=1e-9):
-            raise ValueError("complete workflow allowance must equal registration plus post-registration work")
+        if self.workflow_cap_started_monotonic is not None and (
+                not isfinite(self.workflow_cap_started_monotonic)
+                or self.registration_allowance_seconds <= 0
+                or self.provision_allowance_seconds <= 0):
+            raise ValueError("profiled GCP review requires its original cap anchor and stage allowances")
         validate_ubuntu_image_identities(self.images)
         handoff = self.complete_workflow_cost_handoff.value or {}
         for field in ("source_path", "source_sha256", "prices_checked_on", "estimated_total_usd", "units"):
@@ -173,8 +179,13 @@ class GcpProviderError(RuntimeError):
 
 
 class GcpProviderDriver:
-    def __init__(self, runner: CommandRunner, settings: GcpRuntimeSettings, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
+    GUEST_ATTRIBUTE_POLL_INTERVAL_SECONDS = 1.0
+
+    def __init__(self, runner: CommandRunner, settings: GcpRuntimeSettings,
+                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc), *,
+                 monotonic_clock: Callable[[], float] = time.monotonic) -> None:
         self.runner, self.settings, self.clock = runner, settings, clock
+        self.monotonic_clock = monotonic_clock
         self._command_context = local()
 
     @property
@@ -186,6 +197,38 @@ class GcpProviderDriver:
         self._command_context.deadline = value
 
     @property
+    def _cleanup_deadline_utc(self) -> datetime | None:
+        return getattr(self._command_context, "cleanup_deadline_utc", None)
+
+    @_cleanup_deadline_utc.setter
+    def _cleanup_deadline_utc(self, value: datetime | None) -> None:
+        self._command_context.cleanup_deadline_utc = value
+
+    @property
+    def _cleanup_clock_binding(self) -> float | None:
+        return getattr(self._command_context, "cleanup_clock_binding", None)
+
+    @_cleanup_clock_binding.setter
+    def _cleanup_clock_binding(self, value: float | None) -> None:
+        self._command_context.cleanup_clock_binding = value
+
+    @property
+    def _cleanup_absence_deadline_utc(self) -> datetime | None:
+        return getattr(self._command_context, "cleanup_absence_deadline_utc", None)
+
+    @_cleanup_absence_deadline_utc.setter
+    def _cleanup_absence_deadline_utc(self, value: datetime | None) -> None:
+        self._command_context.cleanup_absence_deadline_utc = value
+
+    @property
+    def _cleanup_routine_deadline_utc(self) -> datetime | None:
+        return getattr(self._command_context, "cleanup_routine_deadline_utc", None)
+
+    @_cleanup_routine_deadline_utc.setter
+    def _cleanup_routine_deadline_utc(self, value: datetime | None) -> None:
+        self._command_context.cleanup_routine_deadline_utc = value
+
+    @property
     def _active_attempt(self) -> Path | None:
         return getattr(self._command_context, "attempt", None)
 
@@ -195,28 +238,50 @@ class GcpProviderDriver:
 
     def register_expiry(self, deployment: ProviderDeploymentInput, request: ExpiryRequest) -> ExpiryEvidence:
         self._deadline = None
+        self._provider_stop_deadline = None
         reservation = self._validate(deployment, request)
         if deployment.scenario in {"cross_zone", "inter_region"}:
             self._validate_review(deployment)
-        trigger = reservation.expires_at.value - timedelta(seconds=SAFETY_LEAD_SECONDS)
+        lead = provider_lead_seconds(deployment.admission.workflow_profile, "gcp", SAFETY_LEAD_SECONDS)
+        trigger = reservation.expires_at.value - timedelta(seconds=lead)
         attempt = self._attempt_dir(deployment)
         self._active_attempt = attempt
         journal = self._load(attempt, deployment)
+        self._fit(deployment, reservation, trigger, self._remaining_workflow_seconds(deployment, "registration"))
         if journal.get("registered"):
             if journal.get("controller_session_id") != CONTROLLER_SESSION_ID:
                 raise GcpProviderError("an earlier controller session cannot reuse registered protection; resolve the attempt through cleanup", category="cleanup_open")
             if journal.get("binding_sha256") != self._binding_fingerprint(deployment):
                 raise GcpProviderError("registered attempt no longer matches its immutable inputs", category="state_identity_mismatch")
-            self._fit(reservation, trigger, self.settings.post_registration_workflow_seconds)
             return ExpiryEvidence.model_validate(journal["expiry"])
         if journal.get("registration_may_have_started"):
             raise GcpProviderError("an earlier interrupted registration cannot be restarted under this attempt", category="cleanup_open")
-        self._fit(reservation, trigger, self.settings.complete_workflow_remaining_seconds)
-        self._deadline = min(time.monotonic() + self.settings.registration_timeout_seconds, time.monotonic() + max(0.0, (trigger - self.clock()).total_seconds()))
+        self._provider_stop_deadline = time.monotonic() + max(0.0,
+            (trigger - self.clock().astimezone(timezone.utc)).total_seconds())
+        if self.settings.workflow_cap_started_monotonic is not None:
+            from ..terraform_plan import workflow_review_stage_deadline
+            self._deadline = workflow_review_stage_deadline(
+                cap_started_monotonic=self.settings.workflow_cap_started_monotonic,
+                registration_allowance_seconds=self.settings.registration_allowance_seconds,
+                provision_allowance_seconds=self.settings.provision_allowance_seconds,
+                stage="registration", overall_deadline=self.settings.workflow_cap_started_monotonic
+                    + self.settings.complete_workflow_remaining_seconds,
+                stop_deadline=self._provider_stop_deadline)
+        else:
+            self._deadline = min(time.monotonic() + self.settings.registration_timeout_seconds,
+                self._provider_stop_deadline)
         journal.update({"cap_started_at": reservation.cap_started_at.value.isoformat(), "cap_expires_at": reservation.expires_at.value.isoformat(), "trigger": trigger.isoformat(), "registration_may_have_started": True, "binding_sha256": self._binding_fingerprint(deployment), "reservation_id": reservation.reservation_id.value, "controller_session_id": CONTROLLER_SESSION_ID})
         self._save(attempt, journal)
         try:
-            out = self._terraform(attempt, "protection", "apply", deployment, {"expiry_time": trigger.isoformat().replace("+00:00", "Z")})
+            machine_authority = self.settings.week_plan_authority
+            if machine_authority is not None:
+                machine_authority = {**machine_authority,
+                    "reservation_id": reservation.reservation_id.value,
+                    "reservation_expires_at": reservation.expires_at.value.isoformat(),
+                    "expected_expiry_time": trigger.isoformat()}
+            out = self._terraform(attempt, "protection", "apply", deployment,
+                {"expiry_time": trigger.isoformat().replace("+00:00", "Z")},
+                machine_authority=machine_authority)
             templates = self._outputs(out).get("templates", {})
             if set(templates) != {"vm_a", "vm_b"}:
                 raise GcpProviderError("both template identities were not observed", category="expiry_uncertain")
@@ -243,7 +308,7 @@ class GcpProviderDriver:
             if now.tzinfo is None or now.utcoffset() is None:
                 raise GcpProviderError("registration clock must be timezone-aware", category="cap_order")
             now = now.astimezone(timezone.utc)
-            self._fit(reservation, trigger, self.settings.post_registration_workflow_seconds)
+            self._fit(deployment, reservation, trigger, self._remaining_workflow_seconds(deployment, "registration"))
             if not reservation.cap_started_at.value <= now <= trigger:
                 raise GcpProviderError("expiry registration is outside the original reservation window", category="cap_order")
             cap_start = reservation.cap_started_at.value.astimezone(timezone.utc)
@@ -295,19 +360,33 @@ class GcpProviderDriver:
         if reservation.reservation_id.value != journal.get("reservation_id") or reservation.source_sha256 != self.settings.cost_input_sha256 or reservation.source_path != self.settings.cost_source_path:
             raise GcpProviderError("reservation, project or cost-source identity changed after registration", category="state_identity_mismatch")
         self._assert_no_open_cleanup(deployment)
-        trigger = reservation.expires_at.value - timedelta(seconds=SAFETY_LEAD_SECONDS)
-        self._fit(reservation, trigger, self.settings.post_registration_workflow_seconds)
+        trigger = reservation.expires_at.value - timedelta(seconds=provider_lead_seconds(
+            deployment.admission.workflow_profile, "gcp", SAFETY_LEAD_SECONDS))
+        self._fit(deployment, reservation, trigger, self._remaining_workflow_seconds(deployment, "preparation"))
         self._verify_registered_templates(journal, trigger, deployment)
         if deployment.scenario in {"cross_zone", "inter_region"}:
             self._validate_review(deployment)
-        self._fit(reservation, trigger, self.settings.post_registration_workflow_seconds)
-        self._deadline = min(time.monotonic() + (deployment.provisioning_timeout_seconds or self.settings.registration_timeout_seconds), time.monotonic() + max(0.0, (trigger-self.clock()).total_seconds()))
+        self._fit(deployment, reservation, trigger, self._remaining_workflow_seconds(deployment, "preparation"))
+        self._provider_stop_deadline = time.monotonic() + max(0.0,
+            (trigger - self.clock().astimezone(timezone.utc)).total_seconds())
+        if self.settings.workflow_cap_started_monotonic is not None:
+            from ..terraform_plan import workflow_review_stage_deadline
+            self._deadline = workflow_review_stage_deadline(
+                cap_started_monotonic=self.settings.workflow_cap_started_monotonic,
+                registration_allowance_seconds=self.settings.registration_allowance_seconds,
+                provision_allowance_seconds=self.settings.provision_allowance_seconds,
+                stage="provision", overall_deadline=self.settings.workflow_cap_started_monotonic
+                    + self.settings.complete_workflow_remaining_seconds,
+                stop_deadline=self._provider_stop_deadline)
+        else:
+            self._deadline = min(time.monotonic() + (deployment.provisioning_timeout_seconds
+                or self.settings.registration_timeout_seconds), self._provider_stop_deadline)
         journal["creation_may_have_started"] = True
         self._save(attempt, journal)
         started = self.clock().astimezone(timezone.utc)
         try:
             templates = journal["templates"]
-            self._fit(reservation, trigger, self.settings.post_registration_workflow_seconds)
+            self._fit(deployment, reservation, trigger, self._remaining_workflow_seconds(deployment, "preparation"))
             pair = self._terraform(attempt, "pair", "apply", deployment, {"template_a": templates["vm_a"]["self_link_unique"], "template_b": templates["vm_b"]["self_link_unique"]})
             values = self._outputs(pair).get("instances", {})
             if set(values) != {"vm_a", "vm_b"} or len({str(item.get("id")) for item in values.values()}) != 2 or len({item.get("name") for item in values.values()}) != 2:
@@ -361,17 +440,112 @@ class GcpProviderDriver:
 
     def cleanup(self, deployment: ProviderDeploymentInput) -> GcpCleanupResult:
         self._deadline = None
+        self._cleanup_deadline_utc = None
+        self._cleanup_absence_deadline_utc = None
+        self._cleanup_routine_deadline_utc = None
+        self._cleanup_clock_binding = None
+        self._cleanup_acceptance_deadlines = []
         attempt = self._attempt_dir(deployment)
         self._active_attempt = attempt
-        self._deadline = time.monotonic() + (deployment.cleanup_timeout_seconds or self.settings.registration_timeout_seconds)
         journal = self._load(attempt, deployment)
+        if journal.get("binding_sha256") and journal["binding_sha256"] != self._binding_fingerprint(deployment):
+            failure = self._failure(GcpProviderError(
+                "cleanup caller differs from the immutable registered project/source/cap/settings",
+                category="state_identity_mismatch"))
+            return GcpCleanupResult(cleanup_state=CleanupState.FAILED,
+                cleanup_failure=failure,
+                primary_failure=FailureEvidence.model_validate(journal["primary_failure"]) if journal.get("primary_failure") else None,
+                inventory=StructuredEvidence(value={"known": [], "pages_complete": False}),
+                expiry=Evidence[ExpiryEvidence](value=ExpiryEvidence.model_validate(journal["expiry"]))
+                    if journal.get("expiry") else Evidence[ExpiryEvidence](unavailable_reason="no native expiry was registered"))
         if journal.get("cleanup_state") == "succeeded":
             return GcpCleanupResult(cleanup_state=CleanupState.SUCCEEDED, inventory=StructuredEvidence(value=journal["inventory"]), expiry=Evidence[ExpiryEvidence](value=ExpiryEvidence.model_validate(journal["expiry"])) if journal.get("expiry") else Evidence[ExpiryEvidence](unavailable_reason="no native expiry was registered"), primary_failure=FailureEvidence.model_validate(journal["primary_failure"]) if journal.get("primary_failure") else None)
+        cleanup_now = self.clock()
+        deadline_required = bool(journal.get("creation_may_have_started")
+            or journal.get("registered") or journal.get("registration_may_have_started"))
+        try:
+            if cleanup_now.tzinfo is None or cleanup_now.utcoffset() is None:
+                raise GcpProviderError("cleanup UTC clock must be timezone-aware", category="cleanup_deadline_unknown")
+            cleanup_now = cleanup_now.astimezone(timezone.utc)
+            cleanup_deadline = (self._prepare_cleanup_deadline(attempt, journal, deployment, cleanup_now)
+                if deadline_required else None)
+            absence_fields = ("cleanup_absence_started_at", "cleanup_absence_deadline_utc",
+                "cleanup_absence_started_monotonic", "cleanup_absence_deadline_monotonic")
+            if any(field in journal for field in absence_fields):
+                if not deployment.admission.workflow_profile:
+                    raise GcpProviderError("saved cleanup absence phase has no profile identity", category="cleanup_deadline_unknown")
+                from ..validation_profiles import provider_lead_seconds
+                lead = provider_lead_seconds(deployment.admission.workflow_profile, "gcp", SAFETY_LEAD_SECONDS)
+                absence_end = self._prepare_absence_deadline(attempt, journal, deployment, lead)
+                self._cleanup_absence_deadline_utc = absence_end
+                absence_remaining = (absence_end-cleanup_now).total_seconds()
+                overall_remaining = (cleanup_deadline-cleanup_now).total_seconds()
+                self._deadline = min(float(journal["cleanup_deadline_monotonic"]),
+                    time.monotonic()+overall_remaining,
+                    float(journal["cleanup_absence_deadline_monotonic"]),
+                    time.monotonic()+max(0.0, absence_remaining))
+                self._save(attempt, journal)
+        except Exception as exc:
+            failure = self._failure(exc)
+            inventory = {"known": [], "pages_complete": False}
+            journal.update({"cleanup_state": "failed", "launch_blocked": True,
+                "cleanup_failure": failure.model_dump(mode="json"), "inventory": inventory})
+            self._save(attempt, journal)
+            expiry = journal.get("expiry")
+            return GcpCleanupResult(cleanup_state=CleanupState.FAILED, cleanup_failure=failure,
+                primary_failure=FailureEvidence.model_validate(journal["primary_failure"]) if journal.get("primary_failure") else None,
+                inventory=StructuredEvidence(value=inventory),
+                expiry=Evidence[ExpiryEvidence](value=ExpiryEvidence.model_validate(expiry)) if expiry else Evidence[ExpiryEvidence](unavailable_reason="no native expiry was registered"))
+        if deployment.admission.workflow_profile and cleanup_deadline is not None:
+            started_utc = datetime.fromisoformat(journal["cleanup_started_at"].replace("Z", "+00:00")).astimezone(timezone.utc)
+            reservation_end = deployment.reservation.value.expires_at.value.astimezone(timezone.utc)
+            from ..validation_profiles import provider_lead_seconds
+            lead = provider_lead_seconds(deployment.admission.workflow_profile, "gcp", SAFETY_LEAD_SECONDS)
+            routine_acceptance_end = min(started_utc + timedelta(seconds=600), reservation_end-timedelta(seconds=lead+60))
+            # The reservation/STOP boundary classifies cleanup timeliness. It
+            # cannot consume the independent recovery allowance for deletion.
+            routine_end = min(started_utc + timedelta(seconds=600), cleanup_deadline)
+            routine_mono = min(float(journal["cleanup_started_monotonic"])+600.0,
+                float(journal["cleanup_deadline_monotonic"]))
+            saved_routine_utc = journal.get("cleanup_routine_deadline_utc")
+            saved_routine_mono = journal.get("cleanup_routine_deadline_monotonic")
+            if saved_routine_utc is not None or saved_routine_mono is not None:
+                if saved_routine_utc is None or saved_routine_mono is None:
+                    raise GcpProviderError("original cleanup routine deadline is incomplete", category="cleanup_deadline_unknown")
+                try:
+                    parsed_routine_utc = datetime.fromisoformat(str(saved_routine_utc).replace("Z", "+00:00"))
+                except ValueError as exc:
+                    raise GcpProviderError("original cleanup routine deadline is malformed", category="cleanup_deadline_unknown") from exc
+                if (parsed_routine_utc.tzinfo is None or parsed_routine_utc.utcoffset() is None
+                        or parsed_routine_utc.astimezone(timezone.utc) != routine_end
+                        or isinstance(saved_routine_mono, bool) or not isinstance(saved_routine_mono, (int, float))
+                        or not isfinite(float(saved_routine_mono)) or abs(float(saved_routine_mono)-routine_mono) > 0.01):
+                    raise GcpProviderError("original cleanup routine deadline changed", category="cleanup_deadline_invalid")
+            else:
+                journal["cleanup_routine_deadline_utc"] = routine_end.isoformat()
+                journal["cleanup_routine_deadline_monotonic"] = routine_mono
+            if self._cleanup_absence_deadline_utc is None:
+                self._cleanup_routine_deadline_utc = routine_end
+                self._deadline = min(self._deadline, routine_mono)
+            self._cleanup_acceptance_deadlines = [routine_acceptance_end]
+            if self._cleanup_absence_deadline_utc is not None:
+                absence_started_utc = datetime.fromisoformat(
+                    journal["cleanup_absence_started_at"].replace("Z", "+00:00")).astimezone(timezone.utc)
+                self._cleanup_acceptance_deadlines.append(min(
+                    absence_started_utc+timedelta(seconds=60),
+                    reservation_end-timedelta(seconds=lead)))
+            previous_timing = journal.get("cleanup_acceptance_timing", {})
+            timing_status = previous_timing.get("status")
+            if timing_status not in {"late", "unknown"}:
+                timing_status = "late" if cleanup_now >= routine_acceptance_end else "within_deadline"
+            journal["cleanup_acceptance_timing"] = {
+                "routine_deadline_utc": routine_acceptance_end.isoformat(),
+                "status": timing_status,
+            }
+            self._save(attempt, journal)
         failure = None
         inventory: dict[str, Any] = {"known": [], "pages_complete": False}
         try:
-            if journal.get("binding_sha256") and journal["binding_sha256"] != self._binding_fingerprint(deployment):
-                raise GcpProviderError("cleanup caller differs from the immutable registered project/source/cap/settings", category="state_identity_mismatch")
             if journal.get("creation_may_have_started"):
                 self._terraform(attempt, "pair", "destroy", deployment, {})
             inventory = self._inventory(deployment)
@@ -379,8 +553,29 @@ class GcpProviderDriver:
                 raise GcpProviderError("owned compute remains; protection must stay installed", category="residual_compute")
             if journal.get("registered") or journal.get("registration_may_have_started"):
                 self._terraform(attempt, "protection", "destroy", deployment, {})
+            if deployment.admission.workflow_profile and (journal.get("registered") or journal.get("registration_may_have_started")):
+                from ..validation_profiles import provider_lead_seconds
+                lead = provider_lead_seconds(deployment.admission.workflow_profile, "gcp", SAFETY_LEAD_SECONDS)
+                if self.clock().astimezone(timezone.utc) >= self._cleanup_acceptance_deadlines[0]:
+                    journal["cleanup_acceptance_timing"]["status"] = "late"
+                absence_end = self._prepare_absence_deadline(attempt, journal, deployment, lead)
+                absence_started_utc = datetime.fromisoformat(
+                    journal["cleanup_absence_started_at"].replace("Z", "+00:00")).astimezone(timezone.utc)
+                absence_acceptance_end = min(absence_started_utc+timedelta(seconds=60),
+                    deployment.reservation.value.expires_at.value.astimezone(timezone.utc)-timedelta(seconds=lead))
+                self._cleanup_acceptance_deadlines.append(absence_acceptance_end)
+                self._cleanup_absence_deadline_utc = absence_end
+                if self.clock().astimezone(timezone.utc) >= absence_acceptance_end:
+                    journal["cleanup_acceptance_timing"]["status"] = "late"
+                remaining_utc = (absence_end-self.clock().astimezone(timezone.utc)).total_seconds()
+                absence_mono = journal["cleanup_absence_deadline_monotonic"]
+                overall_deadline_utc = datetime.fromisoformat(journal["cleanup_deadline_utc"].replace("Z", "+00:00")).astimezone(timezone.utc)
+                overall_remaining = (overall_deadline_utc-self.clock().astimezone(timezone.utc)).total_seconds()
+                self._deadline = min(float(journal["cleanup_deadline_monotonic"]),
+                    time.monotonic()+overall_remaining, float(absence_mono),
+                    time.monotonic()+max(0.0, remaining_utc))
+                self._save(attempt, journal)
             inventory = self._inventory(deployment)
-            inventory = self._recover_interrupted_templates(journal, deployment, inventory)
             if not inventory["pages_complete"] or inventory["resources"]:
                 raise GcpProviderError("owned or unknown resources remain after cleanup", category="cleanup_incomplete")
             expiry = journal.get("expiry")
@@ -395,121 +590,227 @@ class GcpProviderDriver:
                 else:
                     expiry = {**expiry, "provider_metadata": {"value": {**metadata, "trigger_due_at_cleanup": True, "trigger_outcome": "unverified", "policy_removed_after_full_deletion": True}}}
                 journal["expiry"] = expiry
+            timing = journal.get("cleanup_acceptance_timing")
+            if timing and self._cleanup_acceptance_deadlines and self.clock().astimezone(timezone.utc) >= self._cleanup_acceptance_deadlines[-1]:
+                timing["status"] = "late"
+            if timing:
+                inventory["cleanup_timing"] = timing
             result = GcpCleanupResult(cleanup_state=CleanupState.SUCCEEDED, inventory=StructuredEvidence(value=inventory), expiry=Evidence[ExpiryEvidence](value=ExpiryEvidence.model_validate(expiry)) if expiry else Evidence[ExpiryEvidence](unavailable_reason="no native expiry was registered"), primary_failure=FailureEvidence.model_validate(journal["primary_failure"]) if journal.get("primary_failure") else None)
             journal.update({"cleanup_state": "succeeded", "launch_blocked": False, "inventory": inventory})
             self._save(attempt, journal)
             return result
         except Exception as exc:
             failure = self._failure(exc)
+            timing = journal.get("cleanup_acceptance_timing")
+            deadlines = getattr(self, "_cleanup_acceptance_deadlines", [])
+            if timing and deadlines and self.clock().astimezone(timezone.utc) >= deadlines[-1]:
+                timing["status"] = "late"
+            if timing:
+                inventory["cleanup_timing"] = timing
             journal.update({"cleanup_state": "failed", "launch_blocked": True, "cleanup_failure": failure.model_dump(mode="json"), "inventory": inventory})
             self._save(attempt, journal)
             expiry = journal.get("expiry")
             return GcpCleanupResult(cleanup_state=CleanupState.FAILED, cleanup_failure=failure, primary_failure=FailureEvidence.model_validate(journal["primary_failure"]) if journal.get("primary_failure") else None, inventory=StructuredEvidence(value=inventory), expiry=Evidence[ExpiryEvidence](value=ExpiryEvidence.model_validate(expiry)) if expiry else Evidence[ExpiryEvidence](unavailable_reason="no native expiry was registered"))
 
-    def _recover_interrupted_templates(self, journal: dict[str, Any], deployment: ProviderDeploymentInput,
-                                       inventory: dict[str, Any]) -> dict[str, Any]:
-        """Delete only both exact templates proven by an interrupted original registration."""
-        if not (journal.get("registration_may_have_started") and not journal.get("registered")
-                and not journal.get("templates")):
-            return inventory
-        reservation = deployment.reservation.value
-        if (not inventory.get("pages_complete") or not isinstance(reservation, ReservationEvidence)
-                or journal.get("binding_sha256") != self._binding_fingerprint(deployment)
-                or journal.get("reservation_id") != reservation.reservation_id.value):
-            return inventory
-        try:
-            cap_start = datetime.fromisoformat(journal["cap_started_at"].replace("Z", "+00:00"))
-            cap_end = datetime.fromisoformat(journal["cap_expires_at"].replace("Z", "+00:00"))
-            trigger = datetime.fromisoformat(journal["trigger"].replace("Z", "+00:00"))
-        except (KeyError, TypeError, ValueError):
-            return inventory
-        expected_start = reservation.cap_started_at.value
-        expected_end = reservation.expires_at.value
-        if (cap_start.tzinfo is None or cap_end.tzinfo is None or trigger.tzinfo is None
-                or cap_start != expected_start or cap_end != expected_end
-                or trigger != expected_end - timedelta(seconds=SAFETY_LEAD_SECONDS)):
-            return inventory
-        namespace = self._namespace(deployment)
-        expected_names = {f"{namespace}-a", f"{namespace}-b"}
-        templates = [item for item in inventory.get("support_resources", [])
-                     if item.get("selfLink") and "/instanceTemplates/" in str(item["selfLink"])]
-        saved_recovery = journal.get("orphan_template_recovery")
-        new_recovery = saved_recovery is None
-        if saved_recovery is None:
-            if len(templates) != 2 or {item.get("name") for item in templates} != expected_names:
-                return inventory
-            original_ids = {item["name"]: str(self._int64(item.get("id")) or "") for item in templates}
-            if any(not value for value in original_ids.values()) or len(set(original_ids.values())) != 2:
-                return inventory
-            saved_recovery = {"deleted": [{"name": name, "id": original_ids[name]} for name in sorted(expected_names)],
-                              "absence_verified": False}
-        if not isinstance(saved_recovery, dict) or saved_recovery.get("absence_verified") not in {False, True}:
-            return inventory
-        rows = saved_recovery.get("deleted")
-        if not isinstance(rows, list) or len(rows) != 2 or any(not isinstance(item, dict) for item in rows):
-            return inventory
-        original_ids = {item.get("name"): item.get("id") for item in rows}
-        if (set(original_ids) != expected_names or len(set(original_ids.values())) != 2
-                or any(not isinstance(value, str) or not value.isdigit() or value == "0" for value in original_ids.values())):
-            return inventory
-        current = {item.get("name"): item for item in templates}
-        if len(current) != len(templates) or not set(current) <= expected_names:
-            return inventory
-        remaining: list[tuple[str, str]] = []
-        for role, name in (("vm_a", f"{namespace}-a"), ("vm_b", f"{namespace}-b")):
-            item = current.get(name)
-            if item is None:
-                continue
-            template_id = self._int64(item.get("id"))
-            expected_path = f"projects/{self.settings.project_id}/global/instanceTemplates/{name}"
-            if (template_id is None or str(template_id) != original_ids[name]
-                    or self._compute_path(item.get("selfLink")) != expected_path):
-                return inventory
-            unique = f"projects/{self.settings.project_id}/global/instanceTemplates/{name}?uniqueId={template_id}"
-            identity = {"id": str(template_id), "name": name, "zone": deployment.vm_a.zone if role == "vm_a" else deployment.vm_b.zone,
-                        "self_link_unique": unique,
-                        "expected_policy": self._selected_policy_path(deployment) if deployment.scenario == "placement_optimization" else None}
-            described = self._gcloud_json(["compute", "instance-templates", "describe", name,
-                                           "--project", self.settings.project_id, "--format=json"],
-                                          f"gcp-orphan-template-read-{role}")
-            self._validate_template(described, identity, role, deployment, trigger)
-            self._validate_template_created_at(described.get("creationTimestamp"), cap_start, trigger)
-            remaining.append((name, str(template_id)))
-        if new_recovery:
-            journal["orphan_template_recovery"] = saved_recovery
-            self._save(self._active_attempt or self._attempt_dir(deployment), journal)
-        if saved_recovery["absence_verified"] and current:
-            return inventory
-        if not remaining:
-            if inventory.get("pages_complete"):
-                saved_recovery["absence_verified"] = True
-                self._save(self._active_attempt or self._attempt_dir(deployment), journal)
-            return inventory
-        command_failure: Exception | None = None
-        for name, _template_id in remaining:
+    def _prepare_cleanup_deadline(self, attempt: Path, journal: dict[str, Any],
+                                  deployment: ProviderDeploymentInput, now_utc: datetime) -> datetime:
+        """Bind cleanup commands to one durable UTC and monotonic deadline."""
+        if now_utc.tzinfo is None or now_utc.utcoffset() is None:
+            raise GcpProviderError("cleanup UTC clock must be timezone-aware", category="cleanup_deadline_unknown")
+        now_utc = now_utc.astimezone(timezone.utc)
+        now_mono = time.monotonic()
+        if not isfinite(now_mono) or now_mono < 0:
+            raise GcpProviderError("cleanup monotonic clock is unavailable", category="cleanup_deadline_unknown")
+        clock_binding = round(now_utc.timestamp()-now_mono, 3)
+        started_raw = journal.get("cleanup_started_at")
+        if started_raw is None:
+            started_utc = now_utc
+            journal["cleanup_started_at"] = started_utc.isoformat()
+            journal["cleanup_started_monotonic"] = now_mono
+            journal["cleanup_clock_binding"] = clock_binding
+        else:
             try:
-                result = self._run("gcp-orphan-template-delete",
-                                   [self.settings.gcloud, "compute", "instance-templates", "delete", name,
-                                    "--project", self.settings.project_id, "--quiet"],
-                                   self.settings.private_state_root)
-                if result.outcome != "succeeded" or result.exit_code != 0:
-                    raise GcpProviderError("verified orphan template deletion failed", category="cleanup_incomplete",
-                                           action_id=result.action_id)
-            except Exception as exc:
-                command_failure = exc
-                break
-        after = self._inventory(deployment)
-        inventory.clear()
-        inventory.update(after)
-        remaining = [item for item in after.get("support_resources", []) if item.get("name") in expected_names
-                     and "/instanceTemplates/" in str(item.get("selfLink", ""))]
-        if command_failure is not None:
-            raise command_failure
-        if not after.get("pages_complete") or remaining:
-            raise GcpProviderError("interrupted registration templates remain or absence is unproven", category="cleanup_incomplete")
-        saved_recovery["absence_verified"] = True
-        self._save(self._active_attempt or self._attempt_dir(deployment), journal)
-        return after
+                started_utc = datetime.fromisoformat(str(started_raw).replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise GcpProviderError("original cleanup start time is malformed", category="cleanup_deadline_unknown") from exc
+            if started_utc.tzinfo is None or started_utc.utcoffset() is None:
+                raise GcpProviderError("original cleanup start time has no UTC offset", category="cleanup_deadline_unknown")
+            started_utc = started_utc.astimezone(timezone.utc)
+            if started_utc > now_utc:
+                raise GcpProviderError("original cleanup start is in the future; UTC may have moved backward", category="cleanup_clock_changed")
+            started_mono = journal.get("cleanup_started_monotonic")
+            saved_binding = journal.get("cleanup_clock_binding")
+            if (isinstance(started_mono, bool) or not isinstance(started_mono, (int, float))
+                    or not isfinite(float(started_mono)) or not isinstance(saved_binding, (int, float))
+                    or not isfinite(float(saved_binding))):
+                raise GcpProviderError("original cleanup monotonic and clock identity anchors are unavailable", category="cleanup_deadline_unknown")
+            if abs(clock_binding-float(saved_binding)) > 2.0:
+                raise GcpProviderError("cleanup UTC/monotonic clock identity changed", category="cleanup_clock_changed")
+            elapsed_utc = (now_utc-started_utc).total_seconds()
+            elapsed_mono = now_mono-float(started_mono)
+            if elapsed_utc < 0 or elapsed_mono < 0 or abs(elapsed_utc-elapsed_mono) > 2.0:
+                raise GcpProviderError("cleanup UTC and monotonic elapsed time disagree", category="cleanup_clock_changed")
+        timeout_seconds = deployment.cleanup_timeout_seconds or (
+            660 if deployment.admission.workflow_profile else self.settings.registration_timeout_seconds)
+        if not isfinite(float(timeout_seconds)) or timeout_seconds <= 0:
+            raise GcpProviderError("original cleanup allowance is unavailable", category="cleanup_deadline_unknown")
+        original_end = started_utc + timedelta(seconds=float(timeout_seconds))
+        existing_end = journal.get("cleanup_deadline_utc")
+        if existing_end is not None:
+            try:
+                deadline_utc = datetime.fromisoformat(str(existing_end).replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise GcpProviderError("original cleanup deadline is malformed", category="cleanup_deadline_unknown") from exc
+            if deadline_utc.tzinfo is None or deadline_utc.utcoffset() is None:
+                raise GcpProviderError("original cleanup deadline has no UTC offset", category="cleanup_deadline_unknown")
+            deadline_utc = deadline_utc.astimezone(timezone.utc)
+            if deadline_utc > original_end:
+                raise GcpProviderError("saved cleanup deadline exceeds its original cap", category="cleanup_deadline_invalid")
+        else:
+            deadline_utc = original_end
+            journal["cleanup_deadline_utc"] = deadline_utc.isoformat()
+        owner_binding = journal.get("binding_sha256")
+        if "cleanup_deadline_binding_sha256" in journal and journal["cleanup_deadline_binding_sha256"] != owner_binding:
+            raise GcpProviderError("cleanup deadline is bound to another attempt identity", category="state_identity_mismatch")
+        journal["cleanup_deadline_binding_sha256"] = owner_binding
+        remaining_utc = (deadline_utc-now_utc).total_seconds()
+        if not isfinite(remaining_utc) or remaining_utc <= 0:
+            raise GcpProviderError("original cumulative cleanup deadline elapsed", category="command_timeout")
+        saved_mono = journal.get("cleanup_deadline_monotonic")
+        if saved_mono is None:
+            if started_raw is not None:
+                raise GcpProviderError("original cleanup monotonic deadline was not persisted", category="cleanup_deadline_unknown")
+            saved_mono = now_mono + remaining_utc
+            journal["cleanup_deadline_monotonic"] = saved_mono
+        if isinstance(saved_mono, bool) or not isinstance(saved_mono, (int, float)) or not isfinite(float(saved_mono)) or float(saved_mono) <= now_mono:
+            raise GcpProviderError("original cumulative monotonic cleanup deadline elapsed or is unknown", category="command_timeout")
+        # Recheck UTC on every resume and never extend the first monotonic cap.
+        self._deadline = min(float(saved_mono), now_mono + remaining_utc)
+        self._cleanup_deadline_utc = deadline_utc
+        self._cleanup_clock_binding = float(journal["cleanup_clock_binding"])
+        if self._deadline <= now_mono:
+            raise GcpProviderError("original cumulative cleanup deadline elapsed", category="command_timeout")
+        self._save(attempt, journal)
+        return deadline_utc
+
+    def _prepare_absence_deadline(self, attempt: Path, journal: dict[str, Any],
+                                  deployment: ProviderDeploymentInput, lead: float) -> datetime:
+        now_utc = self.clock()
+        if now_utc.tzinfo is None or now_utc.utcoffset() is None:
+            raise GcpProviderError("cleanup UTC clock must be timezone-aware", category="cleanup_deadline_unknown")
+        now_utc = now_utc.astimezone(timezone.utc)
+        now_mono = time.monotonic()
+        if not isfinite(now_mono) or now_mono < 0:
+            raise GcpProviderError("cleanup absence monotonic clock is unavailable", category="cleanup_deadline_unknown")
+        clock_binding = round(now_utc.timestamp()-now_mono, 3)
+        started_raw = journal.get("cleanup_absence_started_at")
+        if started_raw is None:
+            started_utc = now_utc
+            journal["cleanup_absence_started_at"] = started_utc.isoformat()
+            journal["cleanup_absence_started_monotonic"] = now_mono
+            journal["cleanup_absence_clock_binding"] = clock_binding
+        else:
+            try:
+                started_utc = datetime.fromisoformat(str(started_raw).replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise GcpProviderError("original cleanup absence time is malformed", category="cleanup_deadline_unknown") from exc
+            if started_utc.tzinfo is None or started_utc.utcoffset() is None:
+                raise GcpProviderError("original cleanup absence time has no UTC offset", category="cleanup_deadline_unknown") from None
+            started_utc = started_utc.astimezone(timezone.utc)
+            if started_utc > now_utc:
+                raise GcpProviderError("cleanup absence start is in the future; UTC may have moved backward", category="cleanup_clock_changed")
+            started_mono = journal.get("cleanup_absence_started_monotonic")
+            saved_binding = journal.get("cleanup_absence_clock_binding")
+            if (isinstance(started_mono, bool) or not isinstance(started_mono, (int, float))
+                    or not isfinite(float(started_mono)) or not isinstance(saved_binding, (int, float))
+                    or not isfinite(float(saved_binding))):
+                raise GcpProviderError("cleanup absence monotonic and clock identity anchors are unavailable", category="cleanup_deadline_unknown")
+            if abs(clock_binding-float(saved_binding)) > 2.0:
+                raise GcpProviderError("cleanup absence clock identity changed", category="cleanup_clock_changed")
+            elapsed_utc = (now_utc-started_utc).total_seconds()
+            elapsed_mono = now_mono-float(started_mono)
+            if elapsed_utc < 0 or elapsed_mono < 0 or abs(elapsed_utc-elapsed_mono) > 2.0:
+                raise GcpProviderError("cleanup absence UTC and monotonic elapsed time disagree", category="cleanup_clock_changed")
+        raw_overall_end = journal.get("cleanup_deadline_utc")
+        if raw_overall_end is None:
+            raise GcpProviderError("original cumulative cleanup deadline is unavailable for absence verification", category="cleanup_deadline_unknown")
+        try:
+            overall_end = datetime.fromisoformat(str(raw_overall_end).replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise GcpProviderError("original cumulative cleanup deadline is malformed", category="cleanup_deadline_unknown") from exc
+        if overall_end.tzinfo is None or overall_end.utcoffset() is None:
+            raise GcpProviderError("original cumulative cleanup deadline has no UTC offset", category="cleanup_deadline_unknown")
+        candidate = min(started_utc + timedelta(seconds=60), overall_end.astimezone(timezone.utc))
+        raw_end = journal.get("cleanup_absence_deadline_utc")
+        if raw_end is not None:
+            try:
+                end = datetime.fromisoformat(str(raw_end).replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise GcpProviderError("original cleanup absence deadline is malformed", category="cleanup_deadline_unknown") from exc
+            if end.tzinfo is None or end.utcoffset() is None or end.astimezone(timezone.utc) > candidate:
+                raise GcpProviderError("saved cleanup absence deadline exceeds its original cap", category="cleanup_deadline_invalid")
+            end = end.astimezone(timezone.utc)
+        else:
+            end = candidate
+            journal["cleanup_absence_deadline_utc"] = end.isoformat()
+        remaining_utc = (end-now_utc).total_seconds()
+        saved_mono = journal.get("cleanup_absence_deadline_monotonic")
+        if saved_mono is None:
+            if started_raw is not None:
+                raise GcpProviderError("original cleanup absence monotonic deadline was not persisted", category="cleanup_deadline_unknown")
+            saved_mono = now_mono + max(0.0, remaining_utc)
+            journal["cleanup_absence_deadline_monotonic"] = saved_mono
+        if isinstance(saved_mono, bool) or not isinstance(saved_mono, (int, float)) or not isfinite(float(saved_mono)):
+            raise GcpProviderError("original cleanup absence monotonic deadline is unknown", category="cleanup_deadline_unknown")
+        if remaining_utc <= 0 or float(saved_mono) <= now_mono:
+            raise GcpProviderError("original cleanup absence deadline elapsed", category="command_timeout")
+        return end
+
+    def _check_cleanup_deadline(self, action: str) -> None:
+        deadline_utc = self._cleanup_deadline_utc
+        if action not in GCP_CLEANUP_COMMAND_IDS or deadline_utc is None:
+            return
+        now_utc = self.clock()
+        now_mono = time.monotonic()
+        if (now_utc.tzinfo is None or now_utc.utcoffset() is None or not isfinite(now_mono)
+                or now_mono < 0 or self._deadline is None or not isfinite(self._deadline)):
+            raise GcpProviderError("cleanup UTC/monotonic deadline anchor is unavailable",
+                category="cleanup_deadline_unknown", action_id=action)
+        now_utc = now_utc.astimezone(timezone.utc)
+        binding = self._cleanup_clock_binding
+        if binding is None or abs(round(now_utc.timestamp()-now_mono, 3)-binding) > 2.0:
+            raise GcpProviderError("cleanup UTC/monotonic clock identity changed",
+                category="cleanup_clock_changed", action_id=action)
+        deadlines = [deadline_utc]
+        if self._cleanup_absence_deadline_utc is not None:
+            deadlines.append(self._cleanup_absence_deadline_utc)
+        elif self._cleanup_routine_deadline_utc is not None:
+            deadlines.append(self._cleanup_routine_deadline_utc)
+        remaining = min((deadline-now_utc).total_seconds() for deadline in deadlines)
+        if not isfinite(remaining) or remaining <= 0 or self._deadline <= now_mono:
+            raise GcpProviderError("original cumulative cleanup deadline elapsed",
+                category="command_timeout", action_id=action)
+        self._deadline = min(self._deadline, now_mono+remaining)
+
+    def verify_unstarted_absence(self, deployment: ProviderDeploymentInput) -> dict[str, Any]:
+        """Read-only all-scope inventory for a source-proved pre-registration failure."""
+        self._active_attempt = None
+        original_settings = self.settings
+        # Provider private state must remain untouched. Use the existing
+        # controller directory as the subprocess cwd for read-only gcloud calls.
+        self.settings = self.settings.model_copy(update={"private_state_root": Path.cwd()})
+        self._deadline = time.monotonic() + max(1.0, float(self.settings.registration_timeout_seconds))
+        try:
+            inventory = self._inventory(deployment, journal={})
+        finally:
+            self.settings = original_settings
+        complete = (inventory.get("pages_complete") is True and not inventory.get("resources")
+            and all(not inventory.get(name) for name in ("instances", "disks", "addresses", "support_resources")))
+        return {"provider": "gcp", "verified": complete,
+            "target_selector": f"project={self.settings.project_id};run_id={deployment.run_id};deployment_id={deployment.deployment_id};roles=vm_a,vm_b",
+            "inventory": inventory, "query_count": len(getattr(self, "_active_commands", ())),
+            "timing_status": "late" if self.clock().astimezone(timezone.utc)
+                >= deployment.reservation.value.expires_at.value else "unknown"}
 
     def _validate(self, deployment: ProviderDeploymentInput, request: ExpiryRequest) -> ReservationEvidence:
         self._validate_deployment(deployment)
@@ -517,7 +818,8 @@ class GcpProviderDriver:
         reservation = deployment.reservation.value
         if reservation is None or reservation.state != "reserved":
             raise GcpProviderError("active reservation evidence is required", category="reservation_required")
-        trigger = reservation.expires_at.value - timedelta(seconds=SAFETY_LEAD_SECONDS)
+        trigger = reservation.expires_at.value - timedelta(seconds=provider_lead_seconds(
+            deployment.admission.workflow_profile, "gcp", SAFETY_LEAD_SECONDS))
         if request.provider != "gcp" or request.action != "stop" or request.run_id != deployment.run_id or request.deployment_id != deployment.deployment_id:
             raise GcpProviderError("expiry request identity/action does not match GCP deployment", category="identity_mismatch")
         if request.reservation_id.value != reservation.reservation_id.value or request.expires_at.value != trigger:
@@ -558,14 +860,29 @@ class GcpProviderDriver:
     def _validate_deployment(deployment: ProviderDeploymentInput) -> None:
         if deployment.provider != "gcp" or deployment.schema_version != 2 or deployment.provider_options != {"provisioning_model": "STANDARD", "instance_termination_action": "STOP"}:
             raise GcpProviderError("deployment must use schema v2 GCP STANDARD/STOP", category="deployment_invalid")
-        northern = (deployment.scenario == "same_zone" and deployment.vm_a.region == deployment.vm_b.region == "europe-north1"
-                    and deployment.vm_a.zone == deployment.vm_b.zone
-                    and deployment.vm_a.zone in REGION_ZONES["europe-north1"])
-        if northern and not (deployment.mode == "acceptance" and deployment.context == "failure_check"
-                            and deployment.experiment_id == "EXP-902"):
-            raise GcpProviderError("Finland is limited to the reviewed EXP-902 acceptance check", category="scenario_unsupported")
+        northern = (deployment.vm_a.region == deployment.vm_b.region == "europe-north1"
+                    and deployment.vm_a.zone == deployment.vm_b.zone == "europe-north1-c"
+                    and deployment.scenario in {"same_zone", "placement_optimization"})
+        northern_research = (northern and deployment.experiment_id in {"EXP-001", "EXP-003"}
+                    and deployment.mode in {"short_study", "calibration", "diagnostic_day"} and deployment.context == "standard")
+        northern_replacement = (northern and deployment.experiment_id in {"EXP-001", "EXP-003"}
+                    and deployment.mode == "short_study" and deployment.context == "replacement"
+                    and deployment.replaces_run_id is not None and deployment.replaces_run_id.endswith("-gcp"))
+        northern_acceptance = (northern and deployment.mode == "acceptance"
+                    and ((deployment.scenario == "same_zone" and deployment.experiment_id == "EXP-902" and deployment.context == "failure_check")
+                         or (deployment.scenario == "same_zone" and deployment.experiment_id == "EXP-903" and deployment.context == "standard")
+                         or (deployment.scenario == "placement_optimization" and deployment.experiment_id == "EXP-003" and deployment.context == "standard")))
+        required_north = ((deployment.experiment_id in {"EXP-001", "EXP-003"}
+                           and deployment.mode in {"short_study", "calibration", "diagnostic_day"})
+                          or (deployment.mode == "acceptance" and
+                              ((deployment.experiment_id == "EXP-903" and deployment.scenario == "same_zone")
+                               or (deployment.experiment_id == "EXP-003" and deployment.scenario == "placement_optimization"))))
+        if required_north and not (northern_research or northern_replacement or northern_acceptance):
+            raise GcpProviderError("primary S1/S3 cannot fall back from Finland without a reviewed region-specific exception", category="scenario_unsupported")
+        if northern and not (northern_research or northern_replacement or northern_acceptance):
+            raise GcpProviderError("Finland locality is outside the registered S1/S3 research or acceptance scope", category="scenario_unsupported")
         if not northern and (deployment.vm_a.region != "europe-west3" or deployment.vm_b.region not in {"europe-west3", "europe-west2"}):
-            raise GcpProviderError("only the selected Frankfurt/London topology or Finland same-zone pair is supported", category="scenario_unsupported")
+            raise GcpProviderError("only the selected baseline topology or Finland same-zone S1/S3 pair is supported", category="scenario_unsupported")
         if deployment.vm_a.vm_shape.lower() not in {"n2-standard-4", "n2_standard_4"} or deployment.vm_b.vm_shape.lower() not in {"n2-standard-4", "n2_standard_4"}:
             raise GcpProviderError("GCP roles must use selected n2-standard-4 shape", category="shape_unsupported")
         if deployment.vm_a.role != "vm_a" or deployment.vm_b.role != "vm_b" or deployment.vm_a.function != "client_traffic_generator" or deployment.vm_b.function != "server_receiver":
@@ -575,6 +892,9 @@ class GcpProviderDriver:
             raise GcpProviderError("scenario zones must match the selected V2 topology", category="scenario_unsupported")
         if deployment.scenario == "placement_optimization" and deployment.placement.kind != "compact_placement_policy":
             raise GcpProviderError("S3 requires same-zone compact placement", category="scenario_unsupported")
+        if deployment.scenario == "placement_optimization" and (
+                not deployment.placement.name or not re.fullmatch(r"[a-z]([-a-z0-9]{0,61}[a-z0-9])?", deployment.placement.name)):
+            raise GcpProviderError("S3 requires a valid registered GCP compact placement policy name", category="placement_missing")
         if deployment.scenario == "inter_region" and deployment.vm_b.region != "europe-west2":
             raise GcpProviderError("S4 receiver must be in London", category="scenario_unsupported")
 
@@ -654,8 +974,24 @@ class GcpProviderDriver:
         expected_labels = {"cnb-run": hashlib.sha256(deployment.run_id.encode()).hexdigest()[:20], "cnb-deploy": hashlib.sha256(deployment.deployment_id.encode()).hexdigest()[:20]}
         expected_policy = self._selected_policy_path(deployment)
         raw_policies = props.get("resourcePolicies", [])
-        policy_paths = [self._compute_path(policy) for policy in raw_policies] if isinstance(raw_policies, list) else None
-        policy_matches = policy_paths == ([expected_policy] if expected_policy else [])
+        item_policy_matches = (
+            self._compute_path(item.get("expected_policy")) == expected_policy
+            if expected_policy else not item.get("expected_policy")
+        )
+        if expected_policy:
+            # Compute's InstanceProperties contract returns policy names for
+            # templates, while Terraform's selected policy output is a full
+            # project/region path. Bind that one short name to the already
+            # validated selected path; retain exact path checks for URL forms.
+            policy_matches = (
+                isinstance(raw_policies, list) and len(raw_policies) == 1
+                and (
+                    self._compute_path(raw_policies[0]) == expected_policy
+                    or (raw_policies[0] == deployment.placement.name and item_policy_matches)
+                )
+            )
+        else:
+            policy_matches = raw_policies == []
         # Named predicates keep mismatch evidence precise without persisting raw
         # metadata (which includes SSH keys and bootstrap input contents).
         checks = {
@@ -688,7 +1024,7 @@ class GcpProviderDriver:
                 and metadata.get("cnb-network-intent") == json.dumps(deployment.vm_a.network.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
                 and metadata.get("ssh-keys") == f"benchmark:{self.settings.public_key}"),
             "reservationAffinity": props.get("reservationAffinity", {}).get("consumeReservationType") == "NO_RESERVATION",
-            "resourcePolicies": bool(policy_matches and (not item.get("expected_policy") or self._compute_path(item["expected_policy"]) == expected_policy)),
+            "resourcePolicies": bool(policy_matches and item_policy_matches),
             "labels": labels in (expected_labels, {**expected_labels, "goog-terraform-provisioned": "true"}),
             "maxRunDuration": "maxRunDuration" not in props,
             "guestAccelerators": not props.get("guestAccelerators"),
@@ -704,6 +1040,19 @@ class GcpProviderDriver:
                            mismatches: list[str], fields: dict[str, Any]) -> None:
         diagnostic = {"role": role, "mismatched_fields": mismatches,
             "observed_field_sha256": {key: hashlib.sha256(json.dumps(fields[key], sort_keys=True).encode()).hexdigest() for key in mismatches}}
+        if "resourcePolicies" in mismatches:
+            policies = fields.get("resourcePolicies")
+            policy_readback = {
+                "observed_type": type(policies).__name__,
+                "observed_sha256": diagnostic["observed_field_sha256"]["resourcePolicies"],
+            }
+            # Provider policy identifiers are safe to retain in the private
+            # attempt journal. Bound the diagnostic so malformed responses
+            # cannot turn it into an unbounded provider payload archive.
+            if (isinstance(policies, list) and len(policies) <= 16
+                    and all(isinstance(value, str) and len(value) <= 512 for value in policies)):
+                policy_readback["observed_values"] = policies
+            diagnostic["resourcePolicies_readback"] = policy_readback
         if self._active_attempt is not None:
             journal = self._load(self._active_attempt, deployment)
             journal.setdefault("template_validation_diagnostics", []).append(diagnostic)
@@ -761,7 +1110,7 @@ class GcpProviderDriver:
             raise GcpProviderError("template creation must fall after reservation activation and before registration", category="cap_order")
         return created
 
-    def _fit(self, reservation: ReservationEvidence, trigger: datetime, seconds: float) -> None:
+    def _fit(self, deployment: ProviderDeploymentInput, reservation: ReservationEvidence, trigger: datetime, seconds: float) -> None:
         now = self.clock()
         if now.tzinfo is None or now.utcoffset() is None or trigger.tzinfo is None or trigger.utcoffset() is None:
             raise GcpProviderError("reservation and trigger times must be timezone-aware", category="cap_order")
@@ -771,10 +1120,46 @@ class GcpProviderDriver:
         cap_end = reservation.expires_at.value.astimezone(timezone.utc)
         if not isfinite(seconds) or seconds <= 0:
             raise GcpProviderError("complete remaining workflow estimate must be positive and finite", category="cap_insufficient")
-        if trigger != cap_end - timedelta(seconds=SAFETY_LEAD_SECONDS):
+        if trigger != cap_end - timedelta(seconds=provider_lead_seconds(
+                deployment.admission.workflow_profile, "gcp", SAFETY_LEAD_SECONDS)):
             raise GcpProviderError("native STOP trigger must remain tied to the original reservation cap", category="cap_mismatch")
         if cap_start > now or now > trigger or now + timedelta(seconds=seconds) > trigger:
             raise GcpProviderError("whole remaining workflow must fit before original native STOP initiation lead", category="cap_insufficient")
+
+    def _elapsed_workflow_seconds(self, deployment: ProviderDeploymentInput) -> float:
+        """Elapsed monotonic time within the original reservation epoch."""
+        started = self.settings.workflow_cap_started_monotonic
+        if deployment.admission.workflow_profile is None or started is None:
+            return 0.0
+        elapsed = self.monotonic_clock() - started
+        if not isfinite(elapsed) or elapsed < 0:
+            raise GcpProviderError("original monotonic workflow anchor is invalid", category="cap_order")
+        return elapsed
+
+    def _remaining_workflow_seconds(self, deployment: ProviderDeploymentInput, stage: str = "registration") -> float:
+        """Return the stage view of the fixed workflow vector after completed work."""
+        total = self.settings.complete_workflow_remaining_seconds
+        if deployment.admission.workflow_profile is None or self.settings.workflow_cap_started_monotonic is None:
+            return total
+        elapsed = self._elapsed_workflow_seconds(deployment)
+        registration = self.settings.registration_allowance_seconds
+        if stage == "registration":
+            completed = elapsed
+        elif stage == "preparation":
+            completed = max(registration, elapsed)
+        elif stage == "post_provision":
+            completed = max(registration+self.settings.provision_allowance_seconds, elapsed)
+        else:
+            raise ValueError("unknown GCP workflow fit stage")
+        return max(0.0, total-completed)
+
+    def _remaining_after_provision_seconds(self, deployment: ProviderDeploymentInput) -> float:
+        total = self.settings.complete_workflow_remaining_seconds
+        if deployment.admission.workflow_profile is None or self.settings.workflow_cap_started_monotonic is None:
+            return total
+        completed = max(self.settings.registration_allowance_seconds+self.settings.provision_allowance_seconds,
+            self._elapsed_workflow_seconds(deployment))
+        return max(0.0, total-completed)
 
     def _attempt_dir(self, deployment: ProviderDeploymentInput) -> Path:
         root = self.settings.private_state_root.expanduser().absolute()
@@ -811,7 +1196,7 @@ class GcpProviderDriver:
             current = json.loads(target.read_text(encoding="utf-8"))
             if (current.get("run_id"), current.get("deployment_id")) != (journal.get("run_id"), journal.get("deployment_id")):
                 raise GcpProviderError("journal identity changed during update", category="state_identity_mismatch")
-            immutable = ("run_id", "deployment_id", "binding_sha256", "reservation_id", "cap_started_at", "cap_expires_at", "trigger", "controller_session_id")
+            immutable = ("run_id", "deployment_id", "binding_sha256", "reservation_id", "cap_started_at", "cap_expires_at", "trigger", "controller_session_id", "cleanup_started_at", "cleanup_started_monotonic", "cleanup_clock_binding", "cleanup_deadline_utc", "cleanup_deadline_monotonic", "cleanup_deadline_binding_sha256", "cleanup_routine_deadline_utc", "cleanup_routine_deadline_monotonic", "cleanup_absence_started_at", "cleanup_absence_started_monotonic", "cleanup_absence_clock_binding", "cleanup_absence_deadline_utc", "cleanup_absence_deadline_monotonic")
             for key in immutable:
                 if key in current and key in journal and current[key] != journal[key]:
                     raise GcpProviderError(f"journal immutable ownership field {key} changed", category="state_identity_mismatch")
@@ -926,29 +1311,83 @@ class GcpProviderDriver:
         finally:
             if os.path.exists(name): os.unlink(name)
 
-    def _run(self, action: str, argv: list[str], cwd: Path, timeout: int | None = None) -> CommandResult:
-        limit = min(timeout or self.settings.command_timeout_seconds, self.settings.command_timeout_seconds)
-        if self._deadline is not None:
-            remaining = self._deadline - time.monotonic()
-            if remaining <= 0: raise GcpProviderError("absolute GCP command deadline elapsed", category="command_timeout", action_id=action)
-            limit = min(limit, remaining)
+    def _run(self, action: str, argv: list[str], cwd: Path, timeout: int | None = None,
+             *, machine_authority: dict[str, Any] | None = None) -> CommandResult:
+        terraform_root = next((Path(arg.split("=", 1)[1]).name for arg in argv if arg.startswith("-chdir=")), None)
+        cleanup_destroy = (action in {"gcp-pair-destroy", "gcp-protection-destroy"}
+            and terraform_root in {"pair", "protection"}
+            and len(argv) > 2 and argv[2] == "destroy")
+        requested_limit = self.settings.command_timeout_seconds if timeout is None else timeout
+        command_limit = min(requested_limit, 1800 if cleanup_destroy else self.settings.command_timeout_seconds)
+        reviewed_apply = "apply" in argv and any(a.startswith("-chdir=") for a in argv)
+        started = time.monotonic()
+        self._check_cleanup_deadline(action)
+        hard_deadline = self._deadline if self._deadline is not None else float("inf")
+        if cleanup_destroy and self._deadline is None:
+            raise GcpProviderError("original cumulative cleanup deadline is unavailable", category="cleanup_deadline_unknown", action_id=action)
+        if reviewed_apply and self.settings.workflow_cap_started_monotonic is not None:
+            cap_start = self.settings.workflow_cap_started_monotonic
+            elapsed = started - cap_start
+            if not isfinite(elapsed) or elapsed < 0:
+                raise GcpProviderError("original monotonic workflow anchor is invalid", category="cap_order", action_id=action)
+            root_arg = next(a.split("=", 1)[1] for a in argv if a.startswith("-chdir="))
+            terraform_root = Path(root_arg).name
+            if terraform_root == "protection":
+                stage = "registration"
+            elif terraform_root == "pair":
+                stage = "provision"
+            else:
+                raise GcpProviderError("profiled reviewed apply has an unknown workflow stage", category="allowance_invalid", action_id=action)
+            from ..terraform_plan import workflow_review_stage_deadline
+            # Review queue time is charged to the original registered workflow
+            # stage. Provider API commands retain their own registration limits;
+            # every Terraform command remains capped below by command_limit.
+            if self._provider_stop_deadline is None:
+                raise GcpProviderError("registered provider STOP deadline is unavailable", category="stop_deadline_invalid", action_id=action)
+            hard_deadline = workflow_review_stage_deadline(
+                cap_started_monotonic=cap_start,
+                registration_allowance_seconds=self.settings.registration_allowance_seconds,
+                provision_allowance_seconds=self.settings.provision_allowance_seconds,
+                stage=stage, overall_deadline=cap_start + self.settings.complete_workflow_remaining_seconds,
+                stop_deadline=self._provider_stop_deadline)
+        hard_remaining = hard_deadline - started
+        if hard_remaining <= 0:
+            raise GcpProviderError("absolute GCP command deadline elapsed", category="command_timeout", action_id=action)
+        if not (reviewed_apply and self.settings.workflow_cap_started_monotonic is not None):
+            hard_remaining = min(hard_remaining, command_limit + (self.settings.plan_review_timeout_seconds
+                if reviewed_apply else 0))
+        total_deadline = started + hard_remaining
+        init_limit = min(command_limit, hard_remaining)
         from ..terraform_work import private_terraform_environment, initialize_terraform
-        command_deadline = time.monotonic() + limit
-        request = CommandRequest(action_id=action, action_type="gcp_provider_control", argv=argv, cwd=str(cwd), timeout_seconds=limit, environment=private_terraform_environment(argv, cwd), environment_classification="contains_secret_references")
+        command_deadline = started + init_limit
+        request = CommandRequest(action_id=action, action_type="gcp_provider_control", argv=argv, cwd=str(cwd), timeout_seconds=init_limit, environment=private_terraform_environment(argv, cwd), environment_classification="contains_secret_references")
         if not hasattr(self, "_initialized_terraform"):
             self._initialized_terraform = set()
         initialize_terraform(self.runner, request, self._initialized_terraform)
-        remaining_after_init = command_deadline - time.monotonic()
+        self._check_cleanup_deadline(action)
+        now_after_init = time.monotonic()
+        remaining_after_init = command_deadline - now_after_init
+        if self._deadline is not None:
+            remaining_after_init = min(remaining_after_init, self._deadline-now_after_init)
         if remaining_after_init <= 0:
             raise GcpProviderError("original command deadline elapsed during private Terraform initialization", category="command_timeout", action_id=action)
-        request = request.model_copy(update={"timeout_seconds": min(request.timeout_seconds, remaining_after_init)})
+        request_budget = (total_deadline - time.monotonic()) if reviewed_apply else min(
+            request.timeout_seconds, remaining_after_init)
+        if request_budget <= 0:
+            raise GcpProviderError("original workflow request budget elapsed during private Terraform initialization",
+                category="command_timeout", action_id=action)
+        request = request.model_copy(update={"timeout_seconds": request_budget})
         def execute(request):
             result = self.runner.run(request)
             self._record_command(request, result)
             return result
-        if "apply" in request.argv and any(a.startswith("-chdir=") for a in request.argv):
+        if reviewed_apply:
             from ..terraform_plan import reviewed_apply
-            return reviewed_apply(request, execute, review_seconds=self.settings.plan_review_timeout_seconds)
+            return reviewed_apply(request, execute, review_seconds=self.settings.plan_review_timeout_seconds,
+                command_timeout_seconds=command_limit,
+                review_admission_path=self.settings.plan_review_admission_path,
+                machine_authority=(machine_authority or self.settings.week_plan_authority
+                    or self.settings.acceptance_plan_authority))
         return execute(request)
 
     def _record_command(self, request: CommandRequest, result: CommandResult) -> None:
@@ -971,12 +1410,16 @@ class GcpProviderDriver:
         journal.setdefault("commands", []).append({"request": request_view, "result": result_view})
         self._save(attempt, journal)
 
-    def _terraform(self, attempt: Path, root: str, action: str, deployment: ProviderDeploymentInput, extra: dict[str, Any]) -> dict[str, Any]:
+    def _terraform(self, attempt: Path, root: str, action: str, deployment: ProviderDeploymentInput,
+                   extra: dict[str, Any], *, machine_authority: dict[str, Any] | None = None) -> dict[str, Any]:
         work = attempt / root
         if work.is_symlink() or os.path.commonpath((str(attempt.absolute()), str(work.absolute()))) != str(attempt.absolute()):
             raise GcpProviderError("Terraform work directory must remain inside its private attempt", category="state_path_unsafe")
         work.mkdir(mode=0o700, exist_ok=True)
         vars_path = work / "vars.json"
+        legacy_pair_cleanup = False
+        if root == "pair" and action == "destroy" and not vars_path.exists():
+            raise GcpProviderError("original pair Terraform inputs are unavailable for scoped cleanup", category="state_identity_mismatch")
         if action == "destroy" and vars_path.exists():
             if vars_path.is_symlink(): raise GcpProviderError("Terraform input cannot be a symlink", category="state_path_unsafe")
             variables = json.loads(vars_path.read_text(encoding="utf-8"))
@@ -988,6 +1431,7 @@ class GcpProviderDriver:
                 expected = {
                     "namespace": self._namespace(deployment),
                     "scenario": deployment.scenario.value if hasattr(deployment.scenario, "value") else deployment.scenario,
+                    "placement_policy_name": deployment.placement.name or "",
                     "image_a": self.settings.images.get(deployment.vm_a.region),
                     "image_b": self.settings.images.get(deployment.vm_b.region),
                 }
@@ -995,41 +1439,65 @@ class GcpProviderDriver:
                 expected = {"name_a": self._namespace(deployment) + "-a", "name_b": self._namespace(deployment) + "-b"}
             if any(variables.get(key) != value for key, value in expected.items()):
                 raise GcpProviderError("Terraform inputs changed the original attempt scope", category="state_identity_mismatch")
+            if root == "pair":
+                expected_pair = self._pair_variables(deployment, {
+                    "template_a": variables.get("template_a"),
+                    "template_b": variables.get("template_b"),
+                })
+                pair_fields = set(expected_pair) - {"project_id", "name_a", "name_b", "zone_a", "zone_b", "template_a", "template_b"}
+                present_pair_fields = pair_fields.intersection(variables)
+                if present_pair_fields and present_pair_fields != pair_fields:
+                    raise GcpProviderError("pair Terraform NIC inputs are incomplete", category="state_identity_mismatch")
+                if present_pair_fields:
+                    if any(variables.get(key) != value for key, value in expected_pair.items()):
+                        raise GcpProviderError("pair Terraform NIC inputs changed the selected topology", category="state_identity_mismatch")
+                else:
+                    legacy_pair_cleanup = True
+                journal = self._load(attempt, deployment)
+                pair_binding = journal.get("pair_binding", {})
+                if pair_binding and any(pair_binding.get(key) != variables.get(key)
+                        for key in ("template_a", "template_b", "project_id", "zone_a", "zone_b")):
+                    raise GcpProviderError("saved pair template binding differs from cleanup inputs", category="state_identity_mismatch")
+                registered_templates = journal.get("templates", {})
+                if set(registered_templates) != {"vm_a", "vm_b"}:
+                    raise GcpProviderError("registered role template identities are unavailable for cleanup", category="state_identity_mismatch")
+                for role, key in (("vm_a", "template_a"), ("vm_b", "template_b")):
+                    registered_link = registered_templates[role].get("self_link_unique")
+                    registered_id = str(registered_templates[role].get("id", ""))
+                    if (not registered_id or not registered_link or variables.get(key) != registered_link
+                            or f"uniqueId={registered_id}" not in str(registered_link)):
+                        raise GcpProviderError("cleanup template link differs from its registered immutable identity", category="state_identity_mismatch")
         else:
             variables = None
         common = {"project_id": self.settings.project_id}
         if variables is not None:
             template = variables
         elif root == "protection":
-            template = {**common, "namespace": self._namespace(deployment), "scenario": deployment.scenario.value if hasattr(deployment.scenario, "value") else deployment.scenario, "expiry_time": "", "image_a": self.settings.images[deployment.vm_a.region], "image_b": self.settings.images[deployment.vm_b.region], "zone_a": deployment.vm_a.zone, "zone_b": deployment.vm_b.zone, "controller_cidr": self.settings.controller_cidr, "public_key": self.settings.public_key, "labels": {"cnb-run": hashlib.sha256(deployment.run_id.encode()).hexdigest()[:20], "cnb-deploy": hashlib.sha256(deployment.deployment_id.encode()).hexdigest()[:20]}, "bootstrap_template": deployment.bootstrap_template, "bootstrap_inputs": deployment.bootstrap_inputs, "network_intent": deployment.vm_a.network.model_dump(mode="json")}
+            template = {**common, "namespace": self._namespace(deployment), "scenario": deployment.scenario.value if hasattr(deployment.scenario, "value") else deployment.scenario, "placement_policy_name": deployment.placement.name or "", "expiry_time": "", "image_a": self.settings.images[deployment.vm_a.region], "image_b": self.settings.images[deployment.vm_b.region], "zone_a": deployment.vm_a.zone, "zone_b": deployment.vm_b.zone, "controller_cidr": self.settings.controller_cidr, "public_key": self.settings.public_key, "labels": {"cnb-run": hashlib.sha256(deployment.run_id.encode()).hexdigest()[:20], "cnb-deploy": hashlib.sha256(deployment.deployment_id.encode()).hexdigest()[:20]}, "bootstrap_template": deployment.bootstrap_template, "bootstrap_inputs": deployment.bootstrap_inputs, "network_intent": deployment.vm_a.network.model_dump(mode="json")}
+        elif root == "pair" and action == "apply":
+            template = self._pair_variables(deployment, extra)
         else:
-            template = {**common, "name_a": self._namespace(deployment) + "-a", "name_b": self._namespace(deployment) + "-b", "zone_a": deployment.vm_a.zone, "zone_b": deployment.vm_b.zone, "scenario": deployment.scenario.value if hasattr(deployment.scenario, "value") else deployment.scenario}
-        template.update(extra)
+            template = {**common, "name_a": self._namespace(deployment) + "-a", "name_b": self._namespace(deployment) + "-b", "zone_a": deployment.vm_a.zone, "zone_b": deployment.vm_b.zone}
+        if not (root == "pair" and action == "apply"):
+            template.update(extra)
         serialized_vars = json.dumps(template, sort_keys=True).encode("utf-8")
         self._write_private(vars_path, serialized_vars)
         if root == "pair" and action == "apply":
             journal = self._load(attempt, deployment)
-            journal["pair_binding"] = {"config_sha256": hashlib.sha256(serialized_vars).hexdigest(), "template_a": template["template_a"], "template_b": template["template_b"], "project_id": self.settings.project_id, "zone_a": deployment.vm_a.zone, "zone_b": deployment.vm_b.zone}
+            journal["pair_binding"] = {"config_sha256": hashlib.sha256(serialized_vars).hexdigest(), **{key: template[key] for key in ("template_a", "template_b", "project_id", "zone_a", "zone_b", "network_a", "network_b", "subnetwork_a", "subnetwork_b", "network_ip_a", "network_ip_b", "nic_type_a", "nic_type_b", "public_management_a", "public_management_b")}}
             self._save(attempt, journal)
         root_path = Path(__file__).resolve().parents[3] / "terraform" / "gcp" / root
         if root == "pair" and action == "apply":
-            trigger = deployment.reservation.value.expires_at.value - timedelta(seconds=SAFETY_LEAD_SECONDS)
-            # post-registration allowance includes this provision stage. Preserve
-            # the downstream reserve after it, while retaining the earlier
-            # absolute provision/command deadline established by provision().
-            provision_allowance = (
-                deployment.provisioning_timeout_seconds
-                or self.settings.registration_timeout_seconds
-            )
-            if provision_allowance > self.settings.post_registration_workflow_seconds:
-                raise GcpProviderError(
-                    "pair provision allowance exceeds the post-registration workflow allowance",
-                    category="cap_insufficient",
-                )
-            downstream_reserve = self.settings.post_registration_workflow_seconds - provision_allowance
-            pair_deadline = time.monotonic() + (trigger - self.clock()).total_seconds() - downstream_reserve
-            self._deadline = min(self._deadline or float("inf"), pair_deadline)
-        rc = self._run(f"gcp-{root}-{action}", [self.settings.terraform, f"-chdir={root_path}", action, "-input=false", "-auto-approve", f"-state={work / 'terraform.tfstate'}", f"-var-file={vars_path}"], work, timeout=deployment.provisioning_timeout_seconds if action == "apply" else deployment.cleanup_timeout_seconds)
+            trigger = deployment.reservation.value.expires_at.value - timedelta(seconds=provider_lead_seconds(
+                deployment.admission.workflow_profile, "gcp", SAFETY_LEAD_SECONDS))
+            slack = (trigger - self.clock()).total_seconds() - self._remaining_after_provision_seconds(deployment)
+            self._deadline = min(self._deadline or float("inf"), time.monotonic() + max(0, slack))
+        argv = [self.settings.terraform, f"-chdir={root_path}", action, "-input=false", "-auto-approve", f"-state={work / 'terraform.tfstate'}", f"-var-file={vars_path}"]
+        if legacy_pair_cleanup:
+            argv.append("-var=cleanup_mode=true")
+        rc = self._run(f"gcp-{root}-{action}", argv, work,
+            timeout=deployment.provisioning_timeout_seconds if action == "apply" else deployment.cleanup_timeout_seconds,
+            machine_authority=machine_authority)
         if rc.outcome != "succeeded" or rc.exit_code != 0:
             raise GcpProviderError(f"GCP Terraform {root} {action} failed", category="terraform_failed", action_id=rc.action_id)
         if action == "destroy": return {}
@@ -1037,9 +1505,50 @@ class GcpProviderDriver:
         if result.outcome != "succeeded": raise GcpProviderError("Terraform output read failed", category="terraform_output")
         return json.loads(result.stdout)
 
-    def _gcloud_json(self, args: list[str], action: str) -> dict[str, Any]:
+    def _pair_variables(self, deployment: ProviderDeploymentInput, templates: dict[str, Any]) -> dict[str, Any]:
+        scenario = deployment.scenario.value if hasattr(deployment.scenario, "value") else str(deployment.scenario)
+        addresses = {
+            "same_zone": ("10.80.1.10", "10.80.1.11"),
+            "cross_zone": ("10.80.1.10", "10.80.1.11"),
+            "placement_optimization": ("10.80.1.10", "10.80.1.11"),
+            "inter_region": ("10.80.1.10", "10.81.1.11"),
+        }
+        if scenario not in addresses or set(templates) != {"template_a", "template_b"}:
+            raise GcpProviderError("pair input factory received an unknown topology or template binding", category="state_identity_mismatch")
+        namespace = self._namespace(deployment)
+        network = f"projects/{self.settings.project_id}/global/networks/{namespace}-net"
+        subnet_b = "b" if scenario == "inter_region" else "a"
+        return {
+            "project_id": self.settings.project_id,
+            "name_a": namespace + "-a", "name_b": namespace + "-b",
+            "zone_a": deployment.vm_a.zone, "zone_b": deployment.vm_b.zone,
+            "template_a": templates["template_a"], "template_b": templates["template_b"],
+            "scenario": scenario,
+            "region_a": deployment.vm_a.region, "region_b": deployment.vm_b.region,
+            "network_a": network, "network_b": network,
+            "subnetwork_a": f"projects/{self.settings.project_id}/regions/{deployment.vm_a.region}/subnetworks/{namespace}-a",
+            "subnetwork_b": f"projects/{self.settings.project_id}/regions/{deployment.vm_b.region}/subnetworks/{namespace}-{subnet_b}",
+            "network_ip_a": addresses[scenario][0], "network_ip_b": addresses[scenario][1],
+            "nic_type_a": "GVNIC", "nic_type_b": "GVNIC",
+            "public_management_a": True, "public_management_b": True,
+            # Terraform includes declared defaults in plan JSON variables.
+            # Supply the production value so strict review compares the same
+            # complete input map that produced the saved plan.
+            "cleanup_mode": False,
+        }
+
+    def _gcloud_json(self, args: list[str], action: str) -> dict[str, Any] | list[Any]:
         result = self._run(action, [self.settings.gcloud, *args], self.settings.private_state_root)
-        if result.outcome != "succeeded" or result.exit_code != 0: raise GcpProviderError("authenticated GCP readback failed", category="gcp_api_read", action_id=action)
+        if result.outcome != "succeeded" or result.exit_code != 0:
+            if (action == "gcp-guest-hostkeys"
+                    and "get-guest-attributes" in args
+                    and "--query-path=hostkeys/" in args
+                    and result.outcome == "failed"
+                    and result.exit_code == 1
+                    and self._is_hostkeys_guest_attribute_not_found(result.stderr)):
+                raise GcpProviderError("requested GCP hostkeys guest attribute is not yet available",
+                    category="guest_attribute_not_found", action_id=action)
+            raise GcpProviderError("authenticated GCP readback failed", category="gcp_api_read", action_id=action)
         if args[:1] == ["compute"] and "list" in args and "--format=json" in args:
             if result.stderr.strip():
                 raise GcpProviderError(f"inventory scope {action} returned a completeness warning", category="inventory_unknown", action_id=action)
@@ -1047,6 +1556,17 @@ class GcpProviderDriver:
             return json.loads(result.stdout)
         except json.JSONDecodeError as exc:
             raise GcpProviderError(f"authenticated GCP response for {action} was malformed", category="gcp_api_read", action_id=action) from exc
+
+    @staticmethod
+    def _is_hostkeys_guest_attribute_not_found(stderr: str) -> bool:
+        """Recognize only the canonical one-line gcloud diagnostic for hostkeys/."""
+        return bool(re.fullmatch(
+            r"ERROR:\s+\(gcloud\.compute\.instances\.get-guest-attributes\) "
+            r"HTTPError 404: The resource 'hostkeys/' of type 'Guest Attribute' "
+            r"was not found\."
+            r"(?: This command is authenticated as [^\s]+ which is the active "
+            r"account specified by the \[core/account\] property\.)?",
+            stderr.strip()))
 
     @staticmethod
     def _outputs(value: dict[str, Any]) -> dict[str, Any]:
@@ -1127,8 +1647,11 @@ class GcpProviderDriver:
     def _selected_policy_path(self, deployment: ProviderDeploymentInput) -> str | None:
         if deployment.scenario != "placement_optimization":
             return None
+        name = deployment.placement.name
+        if not name:
+            raise GcpProviderError("S3 requires the registered compact placement policy name", category="placement_missing")
         region = deployment.vm_a.region
-        return f"projects/{self.settings.project_id}/regions/{region}/resourcePolicies/{self._namespace(deployment)}-compact"
+        return f"projects/{self.settings.project_id}/regions/{region}/resourcePolicies/{name}"
 
     @staticmethod
     def _namespace(deployment: ProviderDeploymentInput) -> str:
@@ -1151,21 +1674,23 @@ class GcpProviderDriver:
                  "workflow_remaining_seconds": self.settings.complete_workflow_remaining_seconds}
         return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 
-    def _inventory(self, deployment: ProviderDeploymentInput) -> dict[str, Any]:
+    def _inventory(self, deployment: ProviderDeploymentInput, *,
+                   journal: dict[str, Any] | None = None) -> dict[str, Any]:
         instances, disks, addresses, support = [], [], [], []
         dep_hash = hashlib.sha256(deployment.deployment_id.encode()).hexdigest()[:20]
         namespace = self._namespace(deployment)
-        journal = self._load(self._attempt_dir(deployment), deployment)
+        journal = self._load(self._attempt_dir(deployment), deployment) if journal is None else journal
         known_vms = {(str(item.get("id")), item.get("name"), item.get("zone")) for item in journal.get("observed_resources", {}).values() if item.get("id") and item.get("name") and item.get("zone")}
         known_disks = {(str(item.get("id")), item.get("name"), item.get("zone")) for item in journal.get("observed_disks", []) if item.get("id") and item.get("name") and item.get("zone")}
         known_templates = {(str(item.get("id")), item.get("name")) for item in journal.get("templates", {}).values() if item.get("id") and item.get("name")}
         owned_labels = {"cnb-run": hashlib.sha256(deployment.run_id.encode()).hexdigest()[:20], "cnb-deploy": dep_hash}
         expected_instance_names = {f"{namespace}-a", f"{namespace}-b"}
-        response = self._gcloud_json(["compute", "instances", "list", "--project", self.settings.project_id, "--format=json"], "gcp-inventory-all-zones")
+        command_args = dict(GCP_CLEANUP_INVENTORY_COMMANDS)
+        response = self._gcloud_json([*command_args["gcp-inventory-all-zones"], "--project", self.settings.project_id, "--format=json"], "gcp-inventory-all-zones")
         if not isinstance(response, list): raise GcpProviderError("all-zone instance inventory pagination shape unknown", category="inventory_unknown")
         self._validate_inventory_items(response, "instances")
         instances.extend(item for item in response if (str(item.get("id")), item.get("name"), item.get("zone", "").rsplit("/", 1)[-1]) in known_vms or all(item.get("labels", {}).get(key) == value for key, value in owned_labels.items()) or item.get("name") in expected_instance_names)
-        disk_response = self._gcloud_json(["compute", "disks", "list", "--project", self.settings.project_id, "--format=json"], "gcp-disk-inventory-all-zones")
+        disk_response = self._gcloud_json([*command_args["gcp-disk-inventory-all-zones"], "--project", self.settings.project_id, "--format=json"], "gcp-disk-inventory-all-zones")
         if not isinstance(disk_response, list): raise GcpProviderError("all-zone disk inventory pagination shape unknown", category="inventory_unknown")
         self._validate_inventory_items(disk_response, "disks")
         expected_disk_names = {f"{namespace}-a-boot", f"{namespace}-b-boot"}
@@ -1174,16 +1699,16 @@ class GcpProviderDriver:
         # --regions on addresses is not a supported complete-list query and can
         # produce warnings even for empty output. Never suppress such warnings.
         collections = (
-            ("addresses", "addresses", ["compute", "addresses", "list"], addresses),
-            ("subnetworks", "subnet", ["compute", "networks", "subnets", "list"], support),
-            ("instance-templates", "instance_templates", ["compute", "instance-templates", "list"], support),
-            ("networks", "networks", ["compute", "networks", "list"], support),
-            ("firewall-rules", "firewalls", ["compute", "firewall-rules", "list"], support),
-            ("routes", "routes", ["compute", "routes", "list"], support),
-            ("resource-policies", "policy", ["compute", "resource-policies", "list"], support))
-        for command, action, argv, target in collections:
-            result = self._gcloud_json([*argv, "--project", self.settings.project_id, "--format=json"],
-                f"gcp-{action}-inventory-all-scopes")
+            ("addresses", "gcp-addresses-inventory-all-scopes", addresses),
+            ("subnetworks", "gcp-subnet-inventory-all-scopes", support),
+            ("instance-templates", "gcp-instance_templates-inventory-all-scopes", support),
+            ("networks", "gcp-networks-inventory-all-scopes", support),
+            ("firewall-rules", "gcp-firewalls-inventory-all-scopes", support),
+            ("routes", "gcp-routes-inventory-all-scopes", support),
+            ("resource-policies", "gcp-policy-inventory-all-scopes", support))
+        for command, action_id, target in collections:
+            result = self._gcloud_json([*command_args[action_id], "--project", self.settings.project_id, "--format=json"],
+                action_id)
             if not isinstance(result, list):
                 raise GcpProviderError(f"{command} inventory pagination shape unknown", category="inventory_unknown")
             self._validate_inventory_items(result, command)
@@ -1299,14 +1824,27 @@ class GcpProviderDriver:
         before = self._gcloud_json(["compute", "instances", "describe", name, "--zone", zone, "--project", self.settings.project_id, "--format=json"], "gcp-hostkey-instance-before")
         if not self._same_vm_identity(before, initial, name, zone) or self._public_ip(before) != self._public_ip(initial):
             raise GcpProviderError("instance identity changed before host-key read", category="hostkey_identity_mismatch")
-        response = self._gcloud_json(["compute", "instances", "get-guest-attributes", name, "--zone", zone, "--project", self.settings.project_id, "--query-path=hostkeys/", "--format=json"], "gcp-guest-hostkeys")
+        guest_args = ["compute", "instances", "get-guest-attributes", name, "--zone", zone, "--project", self.settings.project_id, "--query-path=hostkeys/", "--format=json"]
+        while True:
+            try:
+                response = self._gcloud_json(guest_args, "gcp-guest-hostkeys")
+                break
+            except GcpProviderError as exc:
+                if exc.category != "guest_attribute_not_found" or self._deadline is None:
+                    raise
+                remaining = self._deadline - time.monotonic()
+                if remaining <= 0:
+                    raise GcpProviderError("GCP host-key readiness exceeded the original provision deadline",
+                        category="command_timeout", action_id="gcp-guest-hostkeys") from exc
+                time.sleep(min(self.GUEST_ATTRIBUTE_POLL_INTERVAL_SECONDS, remaining))
         after = self._gcloud_json(["compute", "instances", "describe", name, "--zone", zone, "--project", self.settings.project_id, "--format=json"], "gcp-hostkey-instance-after")
         if not self._same_vm_identity(after, initial, name, zone) or self._public_ip(after) != self._public_ip(initial):
             raise GcpProviderError("instance identity changed after host-key read", category="hostkey_identity_mismatch")
-        # gcloud's --format=json projection returns queryValue.items directly as
-        # a list; it does not return the REST response envelope.
+        # The installed gcloud command's YAML spec selects `queryValue.items`
+        # as its result attribute. With --format=json, stdout is therefore the
+        # item list itself, not the Compute API response envelope.
         if not isinstance(response, list):
-            raise GcpProviderError("guest attributes must be a CLI item list", category="hostkey_unavailable")
+            raise GcpProviderError("authenticated GCP guest-attribute response was malformed", category="gcp_api_read", action_id="gcp-guest-hostkeys")
         items = response
         key = None
         for entry in items:

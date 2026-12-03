@@ -127,15 +127,13 @@ class CommandResult(StrictModel):
 
 
 class CommandRunner(Protocol):
-    # Runners must opt in explicitly before bootstrap dispatches independent VM
-    # preparation commands concurrently. Unknown implementations stay serial.
-    supports_concurrent_commands: bool
-
     def run(self, request: CommandRequest) -> CommandResult:
         ...
 
 
 class SubprocessCommandRunner:
+    # SSH requests are independent processes and may run concurrently for the
+    # two VM roles during bounded bootstrap preparation.
     supports_concurrent_commands = True
 
     def run_bounded_copy(self, request: CommandRequest, destination: Path,
@@ -278,8 +276,6 @@ class SubprocessCommandRunner:
 
 
 class ScriptedCommandRunner:
-    supports_concurrent_commands = False
-
     def __init__(self, script: Sequence[tuple[CommandRequest, CommandResult]]) -> None:
         self._script = list(script)
         self.requests: List[CommandRequest] = []

@@ -5,6 +5,7 @@ import base64
 import hashlib
 import ipaddress
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ pytestmark = pytest.mark.usefixtures("isolated_legacy_saved_plan_boundary")
 from pydantic import ValidationError
 
 from cloud_network_benchmark.config import resolve_campaign
-from cloud_network_benchmark.contracts.admission import ExpiryEvidence, ExpiryRequest, ReservationEvidence
+from cloud_network_benchmark.contracts.admission import ExpiryRequest, ReservationEvidence
 from cloud_network_benchmark.contracts.common import Evidence, FailureEvidence, StringEvidence
 from cloud_network_benchmark.contracts.common import StructuredEvidence
 from cloud_network_benchmark.contracts.deployment import ProviderDeploymentInput
@@ -96,7 +97,7 @@ def make_settings(tmp_path: Path, deployment=None, **overrides):
     values = {
         "account_id": "123456789012",
         "controller_cidr": "203.0.113.4/32",
-        "ami_ids": {"eu-central-1": "ami-0123456789abcdef0", "eu-west-2": "ami-0abcdef0123456789"},
+        "ami_ids": {"eu-central-1": "ami-0123456789abcdef0", "eu-west-2": "ami-0abcdef0123456789", "eu-north-1": "ami-0123456789abcdef0"},
         "public_key": KEY,
         "authentication_reference": "private-ssh-key:attempt-only",
         "private_state_root": tmp_path / "private-state",
@@ -128,15 +129,26 @@ def make_settings(tmp_path: Path, deployment=None, **overrides):
     return AwsRuntimeSettings(**values)
 
 
-def test_stockholm_provider_scope_rejects_non_acceptance_identity_before_commands(tmp_path):
+def test_stockholm_provider_scope_supports_research_locality_and_rejects_other_scenarios(tmp_path):
     deployment = make_deployment(config_path="configs/tests/exp-900-single-provider-north.yaml")
     driver = AwsProviderDriver(object(), make_settings(tmp_path, deployment=deployment,
         ami_ids={"eu-north-1": "ami-0123456789abcdef0"}), clock=lambda: NOW)
     assert driver._regions(deployment) == ["eu-north-1"]
+    study = deployment.model_copy(update={"experiment_id": "EXP-001", "mode": "short_study", "context": "standard"})
+    assert driver._regions(study) == ["eu-north-1"]
+    s3_acceptance = deployment.model_copy(update={"experiment_id": "EXP-003", "mode": "acceptance",
+                                                   "context": "standard", "scenario": "placement_optimization"})
+    assert driver._regions(s3_acceptance) == ["eu-north-1"]
+    frankfurt_fallback = study.model_copy(update={
+        "vm_a": study.vm_a.model_copy(update={"region": "eu-central-1", "zone": "eu-central-1a"}),
+        "vm_b": study.vm_b.model_copy(update={"region": "eu-central-1", "zone": "eu-central-1a"}),
+    })
+    with pytest.raises(AwsProviderError, match="cannot fall back"):
+        driver._regions(frankfurt_fallback)
     for changed in (deployment.model_copy(update={"experiment_id": "EXP-999"}),
                     deployment.model_copy(update={"context": "standard"}),
-                    deployment.model_copy(update={"mode": "short_study"})):
-        with pytest.raises(AwsProviderError, match="Stockholm is limited"):
+                    deployment.model_copy(update={"scenario": "cross_zone"})):
+        with pytest.raises(AwsProviderError, match="unsupported|outside"):
             driver._regions(changed)
 
 
@@ -333,23 +345,232 @@ def test_console_host_fingerprint_is_bound_to_current_instance_and_scan(tmp_path
         assert trust["account_id"] == "123456789012" and trust["region"] == fixture["region"]
 
 
+def test_incomplete_console_failure_retains_hash_bound_private_diagnostics(tmp_path):
+    console = "synthetic incomplete console; diagnostic fixture only"
+    payload = {"InstanceId": "i-0123456789abcdef0", "Output": console,
+               "Timestamp": "2026-10-22T12:01:00Z"}
+    stdout = json.dumps(payload)
+
+    class Runner:
+        def run(self, request):
+            return CommandResult(action_id=request.action_id, outcome="succeeded",
+                started_at=NOW, finished_at=NOW, duration_seconds=0, exit_code=0,
+                stdout=stdout, stderr="")
+
+    deployment = make_deployment()
+    driver = AwsProviderDriver(Runner(), make_settings(tmp_path, deployment), clock=lambda: NOW)
+    attempt = driver._attempt_dir(deployment)
+    driver._active_attempt = attempt
+    driver._active_deployment = deployment
+    detail = {"region": "eu-central-1", "instance_id": payload["InstanceId"],
+        "public_ipv4": "8.8.8.8", "launch_time": "2026-10-22T11:58:00Z"}
+    with pytest.raises(AwsProviderError) as raised:
+        driver._verify_host_key(detail)
+    assert raised.value.category == "host_identity_unavailable"
+
+    command_log = (attempt / "commands.jsonl").read_text(encoding="utf-8")
+    command = json.loads(command_log)
+    assert command["action_id"] == "aws-get-console-output---instance-id"
+    assert command["exit_code"] == 0
+    assert command["diagnostic"] == {
+        "stdout_sha256": hashlib.sha256(stdout.encode()).hexdigest(),
+        "stdout_bytes": len(stdout.encode()),
+    }
+    assert console not in command_log and payload["Output"] not in command_log
+
+    journal = json.loads((attempt / "attempt.json").read_text(encoding="utf-8"))
+    diagnostic = journal["host_identity_diagnostics"][0]
+    assert diagnostic == {
+        "expected_instance_id": payload["InstanceId"],
+        "launch_time": "2026-10-22T11:58:00+00:00",
+        "response_instance_id": payload["InstanceId"],
+        "response_timestamp": "2026-10-22T12:01:00+00:00",
+        "stdout_sha256": hashlib.sha256(stdout.encode()).hexdigest(),
+        "stdout_bytes": len(stdout.encode()),
+        "boot_marker_count": 0,
+        "fingerprint_count": 0,
+        "reason": "console_markers_incomplete",
+    }
+    assert console not in json.dumps(journal)
+    assert (attempt / "attempt.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_console_poll_aborts_on_forward_clock_jump_and_exhausted_original_deadline(tmp_path):
+    deployment = make_deployment()
+    driver = AwsProviderDriver(object(), make_settings(tmp_path, deployment), clock=lambda: NOW)
+    detail = {"region": "eu-central-1", "instance_id": "i-0123456789abcdef0",
+        "public_ipv4": "8.8.8.8", "launch_time": "2026-10-22T11:58:00Z"}
+    calls = []
+    driver._aws_json = lambda *_args, **_kwargs: calls.append(True) or {}
+
+    mono = time.monotonic()
+    driver._identity_trigger = NOW + timedelta(seconds=220)
+    driver._identity_precreate_deadline = mono + 120
+    driver._identity_stop_wall_deadline = mono + 120
+    driver._identity_pair_deadline = mono + 120
+    driver.clock = lambda: NOW + timedelta(seconds=10)
+    with pytest.raises(AwsProviderError) as advanced:
+        driver._verify_host_key(detail)
+    assert advanced.value.category == "host_identity_budget_clock_advanced"
+    assert calls == []
+
+    driver.clock = lambda: NOW
+    expired = time.monotonic() - 1
+    driver._identity_precreate_deadline = expired
+    driver._identity_stop_wall_deadline = expired
+    driver._identity_pair_deadline = expired
+    with pytest.raises(AwsProviderError) as exhausted:
+        driver._verify_host_key(detail)
+    assert exhausted.value.category == "host_identity_budget_exhausted"
+    assert calls == []
+
+
+def test_console_response_rechecks_forward_clock_before_host_keyscan(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import cloud_network_benchmark.providers.aws as aws_module
+
+    deployment = make_deployment()
+    wall = [NOW]
+    driver = AwsProviderDriver(object(), make_settings(tmp_path, deployment), clock=lambda: wall[0])
+    mono = [1000.0]
+    monkeypatch.setattr(aws_module, "time", SimpleNamespace(monotonic=lambda: mono[0]))
+    driver._identity_trigger = NOW + timedelta(seconds=160)
+    driver._identity_precreate_deadline = 1060.0
+    driver._identity_stop_wall_deadline = 1060.0
+    driver._identity_pair_deadline = 1060.0
+    detail = {"region": "eu-central-1", "instance_id": "i-0123456789abcdef0",
+        "public_ipv4": "8.8.8.8", "launch_time": "2026-10-22T11:58:00Z"}
+    key_commands = []
+
+    def completed_read(*_args, **_kwargs):
+        wall[0] = NOW + timedelta(seconds=10)
+        return {"InstanceId": detail["instance_id"],
+            "Output": "CNB_HOSTKEY_BOOT_ID=f429b8b5-1b1f-4b54-8a42-cbfdd46f9b2a\n"
+                "CNB_ED25519_HOST_FINGERPRINT=SHA256:abc123\n",
+            "Timestamp": "2026-10-22T12:00:01Z"}
+
+    driver._aws_json = completed_read
+    driver._run = lambda action_id, *_args, **_kwargs: key_commands.append(action_id)
+    with pytest.raises(AwsProviderError) as advanced:
+        driver._verify_host_key(detail)
+    assert advanced.value.category == "host_identity_budget_clock_advanced"
+    assert key_commands == []
+
+
+def test_keyscan_and_fingerprint_work_cannot_outlive_original_identity_deadline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import cloud_network_benchmark.providers.aws as aws_module
+
+    deployment = make_deployment()
+    driver = AwsProviderDriver(object(), make_settings(tmp_path, deployment), clock=lambda: NOW)
+    mono = [2000.0]
+    monkeypatch.setattr(aws_module, "time", SimpleNamespace(monotonic=lambda: mono[0]))
+    driver._identity_trigger = NOW + timedelta(seconds=120)
+    driver._identity_precreate_deadline = 2020.0
+    driver._identity_stop_wall_deadline = 2020.0
+    driver._identity_pair_deadline = 2020.0
+    detail = {"region": "eu-central-1", "instance_id": "i-0123456789abcdef0",
+        "public_ipv4": "8.8.8.8", "launch_time": "2026-10-22T11:58:00Z"}
+    driver._active_attempt = driver._attempt_dir(deployment)
+    command_timeouts = []
+    driver._aws_json = lambda *_args, **kwargs: (
+        command_timeouts.append(kwargs.get("timeout")) or {
+            "InstanceId": detail["instance_id"],
+            "Output": "CNB_HOSTKEY_BOOT_ID=f429b8b5-1b1f-4b54-8a42-cbfdd46f9b2a\n"
+                "CNB_ED25519_HOST_FINGERPRINT=SHA256:abc123\n",
+            "Timestamp": "2026-10-22T12:00:01Z"})
+    key_commands = []
+
+    def run_key_command(action_id, _argv, timeout, **_kwargs):
+        key_commands.append((action_id, timeout))
+        mono[0] += timeout
+        stdout = ("203.0.113.8 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeHostKey\n"
+                  if "keyscan" in action_id else "256 SHA256:abc123 host (ED25519)\n")
+        return CommandResult(action_id=action_id, outcome="succeeded", started_at=NOW,
+            finished_at=NOW + timedelta(seconds=timeout), duration_seconds=timeout,
+            exit_code=0, stdout=stdout, stderr="")
+
+    driver._run = run_key_command
+    with pytest.raises(AwsProviderError) as exhausted:
+        driver._verify_host_key(detail)
+    assert exhausted.value.category == "host_identity_budget_exhausted"
+    assert command_timeouts == [20]
+    assert [timeout for _action, timeout in key_commands] == [15, 5]
+    attempt = driver._attempt_dir_for_details(detail)
+    assert not (attempt / f"{detail['instance_id']}.known_hosts").exists()
+    assert not (attempt / f"{detail['instance_id']}.host-trust.json").exists()
+
+
+def test_console_poll_retries_only_incomplete_markers_within_original_deadline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import cloud_network_benchmark.providers.aws as aws_module
+
+    deployment = make_deployment()
+    driver = AwsProviderDriver(object(), make_settings(tmp_path, deployment), clock=lambda: NOW)
+    detail = {"region": "eu-central-1", "instance_id": "i-0123456789abcdef0",
+        "public_ipv4": "8.8.8.8", "launch_time": "2026-10-22T11:58:00Z"}
+    now = [1000.0]
+    monkeypatch.setattr(aws_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    trigger = NOW + timedelta(seconds=110)
+    deadline = now[0] + 10
+    driver._identity_trigger = trigger
+    driver._identity_precreate_deadline = deadline
+    driver._identity_stop_wall_deadline = deadline
+    driver._identity_pair_deadline = deadline
+    driver.sleeper = lambda seconds: now.__setitem__(0, now[0] + seconds)
+    calls = []
+
+    def incomplete(*_args, **kwargs):
+        calls.append(kwargs.get("timeout"))
+        return {"InstanceId": detail["instance_id"], "Output": "",
+            "Timestamp": "2026-10-22T12:00:00Z"}
+
+    driver._aws_json = incomplete
+    with pytest.raises(AwsProviderError) as exhausted:
+        driver._verify_host_key(detail)
+    assert exhausted.value.category == "host_identity_budget_exhausted"
+    assert calls == list(range(10, 0, -1))
+
+    now[0] = 2000.0
+    deadline = now[0] + 10
+    driver._identity_trigger = trigger
+    driver._identity_precreate_deadline = deadline
+    driver._identity_stop_wall_deadline = deadline
+    driver._identity_pair_deadline = deadline
+    calls.clear()
+    driver._aws_json = lambda *_args, **kwargs: calls.append(kwargs.get("timeout")) or {
+        "InstanceId": "i-foreign", "Output": "", "Timestamp": "2026-10-22T12:00:00Z"}
+    with pytest.raises(AwsProviderError) as mismatch:
+        driver._verify_host_key(detail)
+    assert mismatch.value.category == "host_identity_mismatch"
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("mutation,match", [
     (None, None),
     ("instance", "instance identity"),
     ("account", "account differs"),
     ("zone", "physical AWS zone ID"),
-    ("zone_missing", "physical AWS zone ID"),
+    ("empty_topology", None),
+    ("empty_topology_wrong_mapping", "physical AWS zone ID"),
+    ("empty_topology_ambiguous_mapping", "physical AWS zone ID"),
+    ("missing_topology", "physical AWS zone ID"),
+    ("null_topology", "physical AWS zone ID"),
+    ("object_topology", "physical AWS zone ID"),
+    ("malformed_topology", "physical AWS zone ID"),
+    ("secret_topology", "physical AWS zone ID"),
+    ("diagnostic_write_failure", "physical AWS zone ID"),
     ("tags", "ownership tags differ"),
     ("image_owner", "Canonical Ubuntu"),
     ("disk", "32 GiB gp3"),
 ])
-def test_provider_observation_authenticates_account_placement_image_and_disk(tmp_path, mutation, match):
+def test_provider_observation_authenticates_account_topology_image_and_disk(tmp_path, mutation, match):
     deployment = make_deployment()
     instance = {
         "InstanceId": "i-0123456789abcdef0", "State": {"Name": "running"},
         "InstanceType": "m7i.xlarge", "ImageId": "ami-0123456789abcdef0",
         "PrivateIpAddress": "10.60.1.10", "PublicIpAddress": "8.8.8.8",
-        "Placement": {"AvailabilityZone": "eu-central-1a", "AvailabilityZoneId": "euc1-az2"},
+        "Placement": {"AvailabilityZone": "eu-central-1a"},
         "Tags": [{"Key": "cnb_run_id", "Value": deployment.run_id},
                  {"Key": "cnb_deployment_id", "Value": deployment.deployment_id},
                  {"Key": "cnb_role", "Value": "vm_a"}],
@@ -359,6 +580,8 @@ def test_provider_observation_authenticates_account_placement_image_and_disk(tmp
     responses = {
         "get-caller-identity": {"Account": "123456789012"},
         "describe-instances": {"Reservations": [{"Instances": [instance]}]},
+        "describe-instance-topology": {"Instances": [{"ZoneId": "euc1-az2"}]},
+        "describe-availability-zones": {"AvailabilityZones": [{"ZoneName": "eu-central-1a", "ZoneId": "euc1-az2"}]},
         "describe-images": {"Images": [{"ImageId": instance["ImageId"], "OwnerId": "099720109477",
             "Architecture": "x86_64", "VirtualizationType": "hvm", "RootDeviceType": "ebs",
             "State": "available", "Name": "ubuntu-noble-24.04-amd64-server-20261001", "EnaSupport": True}]},
@@ -372,9 +595,30 @@ def test_provider_observation_authenticates_account_placement_image_and_disk(tmp
     elif mutation == "instance":
         instance["InstanceId"] = "i-foreign"
     elif mutation == "zone":
-        instance["Placement"]["AvailabilityZoneId"] = "wrong-zone"
-    elif mutation == "zone_missing":
-        del instance["Placement"]["AvailabilityZoneId"]
+        responses["describe-instance-topology"]["Instances"][0]["ZoneId"] = "wrong-zone"
+    elif mutation == "empty_topology":
+        responses["describe-instance-topology"]["Instances"] = []
+    elif mutation == "empty_topology_wrong_mapping":
+        responses["describe-instance-topology"]["Instances"] = []
+        responses["describe-availability-zones"]["AvailabilityZones"][0]["ZoneId"] = "euc1-az1"
+    elif mutation == "empty_topology_ambiguous_mapping":
+        responses["describe-instance-topology"]["Instances"] = []
+        responses["describe-availability-zones"]["AvailabilityZones"].append(
+            {"ZoneName": "eu-central-1a", "ZoneId": "euc1-az2"})
+    elif mutation == "missing_topology":
+        del responses["describe-instance-topology"]["Instances"]
+    elif mutation == "null_topology":
+        responses["describe-instance-topology"]["Instances"] = None
+    elif mutation == "object_topology":
+        responses["describe-instance-topology"]["Instances"] = {}
+    elif mutation == "malformed_topology":
+        responses["describe-instance-topology"]["Instances"] = ["unexpected-row"]
+    elif mutation == "secret_topology":
+        responses["describe-instance-topology"] = {"Instances": [{
+            "InstanceId": "AKIAIOSFODNN7EXAMPLE", "ZoneId": "aws_secret_access_key=secret-value",
+            "access_token": "secret-token-value"}]}
+    elif mutation == "diagnostic_write_failure":
+        responses["describe-instance-topology"]["Instances"][0]["ZoneId"] = "wrong-zone"
     elif mutation == "tags":
         instance["Tags"][1]["Value"] = "foreign-deployment"
     elif mutation == "image_owner":
@@ -384,11 +628,11 @@ def test_provider_observation_authenticates_account_placement_image_and_disk(tmp
 
     class Runner:
         def __init__(self):
-            self.operations = []
+            self.commands = []
 
         def run(self, request):
             operation = request.argv[2]
-            self.operations.append(operation)
+            self.commands.append(operation)
             return CommandResult(action_id=request.action_id, outcome="succeeded", started_at=NOW,
                 finished_at=NOW, duration_seconds=0, exit_code=0,
                 stdout=json.dumps(responses.get(operation, {})), stderr="")
@@ -399,92 +643,51 @@ def test_provider_observation_authenticates_account_placement_image_and_disk(tmp
         "private_ipv4": "10.60.1.10", "public_ipv4": "8.8.8.8", "zone": "eu-central-1a",
         "zone_id": "euc1-az2", "image_id": instance["ImageId"], "boot_volume_id": "vol-0123456789abcdef0",
         "placement_group": None}
+    driver._active_attempt = driver._attempt_dir(deployment)
+    driver._active_deployment = deployment
+    if mutation == "diagnostic_write_failure":
+        driver._save_journal = lambda *_args: (_ for _ in ()).throw(OSError("journal unavailable"))
     if match:
         with pytest.raises(AwsProviderError, match=match):
             driver._verify_observed_instance(expected, "same_zone", "vm_a", deployment.run_id, deployment.deployment_id)
-        if mutation in {"zone", "zone_missing"}:
-            assert runner.operations == ["get-caller-identity", "describe-instances"]
+        if mutation in {"zone", "empty_topology_wrong_mapping", "empty_topology_ambiguous_mapping", "missing_topology", "null_topology", "object_topology", "malformed_topology", "secret_topology"}:
+            saved = json.loads((driver._active_attempt / "attempt.json").read_text())
+            diagnostic = saved["topology_diagnostics"][0]
+            assert diagnostic["expected_instance_id"] == expected["instance_id"]
+            assert diagnostic["expected_zone_id"] == expected["zone_id"]
+            assert diagnostic["response_type"] == "dict"
+            if mutation == "zone":
+                assert diagnostic["instance_count"] == 1
+                assert diagnostic["observations"][0]["zone_id"] is None
+                assert diagnostic["observations"][0]["zone_id_valid"] is False
+                assert diagnostic["observations"][0]["field_types"]["ZoneId"] == "str"
+            elif mutation.startswith("empty_topology"):
+                assert diagnostic["instance_count"] == 0
+                assert diagnostic["observations"] == []
+            elif mutation in {"missing_topology", "null_topology", "object_topology"}:
+                assert diagnostic["instance_count"] is None
+                assert diagnostic["observations"] == []
+                assert runner.commands.count("describe-availability-zones") == 0
+            elif mutation == "malformed_topology":
+                assert diagnostic["observations"] == [{"row_type": "str"}]
+            elif mutation == "secret_topology":
+                serialized = json.dumps(diagnostic)
+                assert diagnostic["observations"][0]["instance_id"] is None
+                assert diagnostic["observations"][0]["zone_id"] is None
+                assert diagnostic["observations"][0]["unexpected_field_count"] == 1
+                assert "AKIAIOSFODNN7EXAMPLE" not in serialized
+                assert "secret-value" not in serialized and "secret-token-value" not in serialized
+                assert "access_token" not in serialized
+            else:
+                assert "NetworkNodes" not in json.dumps(diagnostic)
+        if mutation == "diagnostic_write_failure":
+            assert len(runner.commands) == 3
     else:
         actual = driver._verify_observed_instance(expected, "same_zone", "vm_a", deployment.run_id, deployment.deployment_id)
         assert actual["zone_id"] == "euc1-az2"
         assert actual["boot_volume_type"] == "gp3"
-        assert "describe-instance-topology" not in runner.operations
-
-
-def test_pair_catalog_observations_are_reused_only_within_one_verification_call(tmp_path):
-    deployment = make_deployment()
-    calls = []
-    class Runner:
-        def run(self, request):
-            operation = request.argv[2]
-            calls.append((operation, request.argv))
-            instance_id = request.argv[request.argv.index("--instance-ids") + 1] if "--instance-ids" in request.argv else None
-            role = "vm_b" if instance_id == "i-vm_b" else "vm_a"
-            if operation == "get-caller-identity":
-                data = {"Account": "123456789012"}
-            elif operation == "describe-instances":
-                region = request.argv[request.argv.index("--region") + 1]
-                instance = {"InstanceId": instance_id, "State": {"Name": "running"},
-                    "InstanceType": "m7i.xlarge", "ImageId": "ami-0123456789abcdef0",
-                    "PrivateIpAddress": "10.60.1.10" if role == "vm_a" else "10.60.1.11",
-                    "PublicIpAddress": "8.8.8.8" if role == "vm_a" else "1.1.1.1",
-                    "Placement": {"AvailabilityZone": f"{region}a", "AvailabilityZoneId": "euc1-az2" if region == "eu-central-1" else "euw2-az1"},
-                    "Tags": [{"Key": "cnb_run_id", "Value": deployment.run_id},
-                        {"Key": "cnb_deployment_id", "Value": deployment.deployment_id}, {"Key": "cnb_role", "Value": role}],
-                    "NetworkInterfaces": [{"InterfaceType": "interface"}],
-                    "BlockDeviceMappings": [{"Ebs": {"VolumeId": f"vol-{role}", "DeleteOnTermination": True}}]}
-                data = {"Reservations": [{"Instances": [instance]}]}
-            elif operation == "describe-images":
-                data = {"Images": [{"ImageId": "ami-0123456789abcdef0", "OwnerId": "099720109477", "Architecture": "x86_64",
-                    "VirtualizationType": "hvm", "RootDeviceType": "ebs", "State": "available",
-                    "Name": "ubuntu-noble-24.04-amd64-server-20261001", "EnaSupport": True}]}
-            elif operation == "describe-instance-types":
-                data = {"InstanceTypes": [{"InstanceType": "m7i.xlarge", "ProcessorInfo": {"SupportedArchitectures": ["x86_64"]},
-                    "VCpuInfo": {"DefaultVCpus": 4}, "MemoryInfo": {"SizeInMiB": 16384}}]}
-            elif operation == "describe-volumes":
-                data = {"Volumes": [{"VolumeId": f"vol-{role}", "Size": 32, "VolumeType": "gp3"}]}
-            else:
-                data = {}
-            return CommandResult(action_id=request.action_id, outcome="succeeded", started_at=NOW, finished_at=NOW,
-                duration_seconds=0, exit_code=0, stdout=json.dumps(data), stderr="")
-
-    driver = AwsProviderDriver(Runner(), make_settings(tmp_path, deployment), clock=lambda: NOW)
-    expiry = ExpiryEvidence(schema_version=2, run_id=deployment.run_id, deployment_id=deployment.deployment_id,
-        provider="aws", action="stop", state="registered", registration_id=Evidence[str](value="aws-ssm:test"),
-        registered_at=Evidence[datetime](value=NOW - timedelta(seconds=1)), expires_at=Evidence[datetime](value=NOW + timedelta(seconds=900)),
-        target_selector=driver._target_selector(deployment, driver._regions(deployment)),
-        provider_metadata=StructuredEvidence(value={"regional_execution_ids": {"eu-central-1": "exec-test"}}))
-    deployment = deployment.model_copy(update={"expiry": Evidence[ExpiryEvidence](value=expiry)})
-    driver._verify_host_key = lambda detail: {"known_hosts_path": f"/private/tmp/{detail['instance_id']}.known_hosts"}
-    raw = {"vms": {role: {"instance_id": f"i-{role}",
-        "private_ipv4": "10.60.1.10" if role == "vm_a" else "10.60.1.11",
-        "public_ipv4": "8.8.8.8" if role == "vm_a" else "1.1.1.1", "region": "eu-central-1",
-        "zone": "eu-central-1a", "zone_id": "euc1-az2", "image_id": "ami-0123456789abcdef0",
-        "image_owner_id": "099720109477", "architecture": "x86_64", "shape": "m7i.xlarge",
-        "boot_volume_id": f"vol-{role}", "placement_group": None} for role in ("vm_a", "vm_b")}}
-    # Exercise the production normalization path with the real verifier. Its cache
-    # must be passed using the verifier's keyword-only argument.
-    driver._normalize_output(deployment, raw, NOW, NOW)
-    assert [name for name, _ in calls].count("describe-images") == 1
-    assert [name for name, _ in calls].count("describe-instance-types") == 1
-    assert [name for name, _ in calls].count("describe-instances") == 2
-    assert [name for name, _ in calls].count("describe-volumes") == 2
-    # A new provision/normalization gets a new cache and repeats both catalog reads.
-    driver._normalize_output(deployment, raw, NOW, NOW)
-    assert [name for name, _ in calls].count("describe-images") == 2
-    assert [name for name, _ in calls].count("describe-instance-types") == 2
-    # A different region is a distinct cache key even for the same account,
-    # image ID, and shape; both catalog queries must run again.
-    other_region = {"region": "eu-west-2", "instance_id": "i-vm_a", "private_ipv4": "10.60.1.10",
-        "public_ipv4": "8.8.8.8", "zone": "eu-west-2a", "zone_id": "euw2-az1",
-        "image_id": "ami-0123456789abcdef0", "boot_volume_id": "vol-vm_a", "placement_group": None}
-    cross_region_cache = {}
-    driver._verify_observed_instance(other_region, "same_zone", "vm_a", deployment.run_id,
-        deployment.deployment_id, catalog_cache=cross_region_cache)
-    driver._verify_observed_instance({**other_region, "instance_id": "i-vm_b", "boot_volume_id": "vol-vm_b", "private_ipv4": "10.60.1.11", "public_ipv4": "1.1.1.1"},
-        "same_zone", "vm_b", deployment.run_id, deployment.deployment_id, catalog_cache=cross_region_cache)
-    assert [name for name, _ in calls].count("describe-images") == 3
-    assert [name for name, _ in calls].count("describe-instance-types") == 3
+        if mutation == "empty_topology":
+            assert runner.commands.count("describe-availability-zones") == 1
 
 
 def test_terraform_output_from_wrong_region_is_rejected_before_host_trust(tmp_path):
@@ -502,16 +705,41 @@ def test_terraform_output_from_wrong_region_is_rejected_before_host_trust(tmp_pa
         }}, NOW, NOW)
 
 
+def test_topology_diagnostics_bound_total_records_and_row_summaries(tmp_path):
+    deployment = make_deployment()
+    driver = AwsProviderDriver(object(), make_settings(tmp_path, deployment), clock=lambda: NOW)
+    driver._active_attempt = driver._attempt_dir(deployment)
+    driver._active_deployment = deployment
+    driver._active_journal = driver._load_journal(driver._active_attempt, deployment)
+    rows = [{"InstanceId": f"i-{index:017x}", "ZoneId": "euc1-az1",
+        "secret_value": "never-retain-this"} for index in range(100)]
+    for _ in range(5):
+        driver._record_topology_diagnostic(
+            {"instance_id": "i-0123456789abcdef0", "zone_id": "euc1-az2"},
+            {"Instances": rows, "api_secret": "never-retain-this"}, rows)
+    saved = json.loads((driver._active_attempt / "attempt.json").read_text())
+    diagnostics = saved["topology_diagnostics"]
+    assert len(diagnostics) == 4
+    assert saved["topology_diagnostics_truncated"] is True
+    assert all(item["instance_count"] == 100 and len(item["observations"]) == 2 for item in diagnostics)
+    serialized = json.dumps(diagnostics)
+    assert "never-retain-this" not in serialized
+    assert "secret_value" not in serialized and "api_secret" not in serialized
+    assert all(len(json.dumps(item).encode("utf-8")) <= 4096 for item in diagnostics)
+
+
 @pytest.mark.parametrize("response,match", [
-    ({"InstanceId": "i-foreign", "Output": ""}, "not bound to the expected instance"),
-    ({"InstanceId": "i-0123456789abcdef0", "Output": base64.b64encode(b"CNB_ED25519_HOST_FINGERPRINT=SHA256:abc123\n").decode()}, "lacks one current boot"),
+    ({"InstanceId": "i-foreign", "Output": "", "Timestamp": "2026-10-22T12:00:00Z"}, "not bound to the expected instance"),
+    ({"InstanceId": "i-0123456789abcdef0", "Output": base64.b64encode(b"CNB_ED25519_HOST_FINGERPRINT=SHA256:abc123\n").decode(),
+      "Timestamp": "2026-10-22T12:00:00Z"}, "lacks one current boot"),
 ])
 def test_console_rejects_wrong_instance_or_missing_current_boot(response, match, tmp_path):
     deployment = make_deployment()
     driver = AwsProviderDriver(object(), make_settings(tmp_path, deployment), clock=lambda: NOW)
-    driver._aws_json = lambda *_args: response
+    driver._aws_json = lambda *_args, **_kwargs: response
     with pytest.raises(AwsProviderError, match=match):
-        driver._verify_host_key({"region": "eu-central-1", "instance_id": "i-0123456789abcdef0", "public_ipv4": "8.8.8.8"})
+        driver._verify_host_key({"region": "eu-central-1", "instance_id": "i-0123456789abcdef0",
+            "public_ipv4": "8.8.8.8", "launch_time": "2026-10-22T11:58:00Z"})
 
 
 @pytest.mark.parametrize("timestamp,boots", [
@@ -524,8 +752,10 @@ def test_console_rejects_stale_timestamp_and_replayed_boot_markers(tmp_path, tim
     deployment = make_deployment()
     driver = AwsProviderDriver(object(), make_settings(tmp_path, deployment), clock=lambda: NOW)
     driver._active_attempt = driver._attempt_dir(deployment)
-    driver._aws_json = lambda *_args: {"InstanceId": fixture["instance_id"], "Output": console, "Timestamp": timestamp}
-    with pytest.raises(AwsProviderError, match="lacks one current boot"):
+    driver._aws_json = lambda *_args, **_kwargs: {"InstanceId": fixture["instance_id"], "Output": console, "Timestamp": timestamp}
+    expected = ("timestamp is invalid or predates" if timestamp == "2026-10-22T11:57:00Z"
+                else "ambiguous boot or fingerprint")
+    with pytest.raises(AwsProviderError, match=expected):
         driver._verify_host_key({"region": fixture["region"], "instance_id": fixture["instance_id"], "public_ipv4": "8.8.8.8", "launch_time": fixture["launch_time"]})
 
 
@@ -561,6 +791,90 @@ def test_cleanup_destroy_is_attempted_without_state_and_primary_failure_is_prese
     assert result.cleanup_state == "failed"
     assert result.primary_failure.category == "terraform_apply"
     assert result.cleanup_failure.category == "inventory_incomplete"
+
+
+@pytest.mark.parametrize("late_position", ["after_stop_before_cap", "after_cap"])
+def test_aws_cleanup_runs_bounded_recovery_after_original_stop_deadline(tmp_path, late_position):
+    class Runner:
+        def __init__(self): self.actions = []
+        def run(self, request):
+            identity = legacy_cleanup_read_reply(request)
+            if identity is not None:
+                self.actions.append(request.action_id)
+                return identity
+            self.actions.append(request.action_id)
+            return CommandResult(action_id=request.action_id, outcome="succeeded", started_at=NOW,
+                finished_at=NOW, duration_seconds=0, exit_code=0, stdout="{}", stderr="")
+
+    base = make_deployment()
+    if late_position == "after_stop_before_cap":
+        # Failure profile STOP is cap minus 720s; begin cleanup one second late,
+        # while 719 seconds remain before the immutable cap.
+        cap_end = NOW + timedelta(seconds=719)
+        cap_start = NOW - timedelta(seconds=3181)
+        admission = base.admission.model_copy(update={
+            "workflow_profile": "all_cloud_failure_acceptance_v1", "lifetime_cap_seconds": 3900})
+    else:
+        cap_end = NOW - timedelta(seconds=301)
+        cap_start = base.reservation.value.cap_started_at.value
+        admission = base.admission
+    expired = base.reservation.value.model_copy(update={
+        "cap_started_at": Evidence[datetime](value=cap_start),
+        "expires_at": Evidence[datetime](value=cap_end)})
+    deployment = base.model_copy(update={"admission": admission, "reservation": Evidence(value=expired)})
+    runner = Runner()
+    settings = make_settings(tmp_path, deployment, cleanup_routine_seconds=600, cleanup_absence_seconds=60)
+    driver = AwsProviderDriver(runner, settings, clock=lambda: NOW)
+    attempt = driver._attempt_dir(deployment)
+    (attempt / "pair.tfvars.json").write_text("{}")
+    driver._save_journal(attempt, {"schema_version": 1, "run_id": deployment.run_id,
+        "deployment_id": deployment.deployment_id, "creation_may_have_started": True,
+        "pair_state_path": str(attempt / "pair.tfstate"), "regions": ["eu-central-1"], "executions": {},
+        "cleanup_started_at": (NOW-timedelta(seconds=700)).isoformat()})
+    # Reconstruct the driver after its original 600-second routine window elapsed.
+    driver = AwsProviderDriver(runner, settings, clock=lambda: NOW)
+    driver._inventory_region = lambda *_args: {"complete": True, "remaining": {}, "resources": {}}
+    result = driver.cleanup(deployment)
+    journal = driver._load_journal(attempt, deployment)
+    assert "aws-pair-destroy" in runner.actions
+    assert result.cleanup_state == "succeeded"
+    assert result.inventory.value["cleanup_timing"]["status"] == "late"
+    assert journal["cleanup_acceptance_timing"]["status"] == "late"
+    assert expired.expires_at.value == cap_end
+
+
+@pytest.mark.parametrize(("routine_finish", "absence_finish", "expected_status"), [
+    (599, 601, "within_deadline"), (601, 603, "late"), (599, 661, "late")])
+def test_aws_cleanup_checks_routine_and_absence_at_their_own_boundaries(
+        tmp_path, routine_finish, absence_finish, expected_status):
+    class Runner:
+        def run(self, request):
+            identity = legacy_cleanup_read_reply(request)
+            if identity is not None: return identity
+            return CommandResult(action_id=request.action_id, outcome="succeeded", started_at=NOW,
+                finished_at=NOW, duration_seconds=0, exit_code=0, stdout="{}", stderr="")
+
+    deployment = make_deployment()
+    current = [NOW]
+    settings = make_settings(tmp_path, deployment, cleanup_routine_seconds=600,
+        cleanup_absence_seconds=60)
+    driver = AwsProviderDriver(Runner(), settings, clock=lambda: current[0])
+    attempt = driver._attempt_dir(deployment)
+    (attempt / "pair.tfvars.json").write_text("{}")
+    driver._save_journal(attempt, {"schema_version": 1, "run_id": deployment.run_id,
+        "deployment_id": deployment.deployment_id, "creation_may_have_started": True,
+        "pair_state_path": str(attempt / "pair.tfstate"), "regions": ["eu-central-1"], "executions": {}})
+    calls = [0]
+    def inventory(*_args):
+        calls[0] += 1
+        current[0] = NOW + timedelta(seconds=routine_finish)
+        return {"complete": True, "remaining": {}, "resources": {}}
+    driver._inventory_region = inventory
+    driver._verify_safety_absent = lambda *_args: current.__setitem__(
+        0, NOW+timedelta(seconds=absence_finish)) or True
+    result = driver.cleanup(deployment)
+    assert result.cleanup_state == "succeeded"
+    assert result.inventory.value["cleanup_timing"]["status"] == expected_status
 
 
 def test_cleanup_keeps_launch_blocker_when_destroy_runner_raises(tmp_path):
@@ -884,75 +1198,77 @@ def test_terminal_expiry_accepts_sleep_complete_while_stop_is_running():
     _validate_terminal_execution(execution, "exec", "eu-central-1", {"document_name": "expiry", "document_version": "1"}, params)
 
 
-def test_terminal_expiry_accepts_uninitialized_pending_stop_while_bound_sleep_is_active():
-    params = {"AutomationAssumeRole": ["role"], "ExpiryTriggerUtc": ["2026-10-22T12:14:00Z"],
-        "RunId": ["r"], "DeploymentId": ["d"], "Region": ["eu-central-1"]}
+def _queued_expiry_execution(params, status="InProgress", stop_status="Pending"):
     execution = {"AutomationExecutionId": "exec", "DocumentName": "expiry", "DocumentVersion": "1",
-        "Parameters": params, "StepExecutionsTruncated": False, "AutomationExecutionStatus": "InProgress",
-        "CurrentAction": "aws:sleep", "CurrentStepName": "waitUntilExpiry",
+        "Parameters": params, "StepExecutionsTruncated": False, "AutomationExecutionStatus": status,
         "StepExecutions": [
             {"StepName": "waitUntilExpiry", "Action": "aws:sleep", "StepStatus": "InProgress",
-                "Inputs": {"Timestamp": params["ExpiryTriggerUtc"][0]}},
-            {"StepName": "discoverAndStopOwnedInstances", "Action": "aws:executeScript", "StepStatus": "Pending",
-                "Inputs": {}},
+                "Inputs": {"Timestamp": json.dumps(params["ExpiryTriggerUtc"][0])}},
+            {"StepName": "discoverAndStopOwnedInstances", "Action": "aws:executeScript", "StepStatus": stop_status,
+                "Inputs": {}, "OverriddenParameters": {}, "TimeoutSeconds": 330},
         ]}
+    if status == "InProgress":
+        execution.update(CurrentAction="aws:sleep", CurrentStepName="waitUntilExpiry")
+    return execution
+
+
+def _bound_queued_stop_inputs(params):
+    return {"InputPayload": json.dumps({"run_id": params["RunId"][0],
+        "deployment_id": params["DeploymentId"][0], "region": params["Region"][0]})}
+
+
+def test_terminal_expiry_accepts_only_unstarted_pending_placeholder_during_wait():
+    params = {"AutomationAssumeRole": ["role"], "ExpiryTriggerUtc": ["2026-10-22T12:14:00Z"],
+        "RunId": ["r"], "DeploymentId": ["d"], "Region": ["eu-central-1"]}
     safety = {"document_name": "expiry", "document_version": "1"}
-    _validate_terminal_execution(execution, "exec", "eu-central-1", safety, params)
-
-    # The placeholder is acceptable only before that step starts and while the
-    # exact registered execution remains on its bound expiry sleep.
-    wrong_step_action = json.loads(json.dumps(execution))
-    wrong_step_action["StepExecutions"][1]["Action"] = "aws:runCommand"
-    with pytest.raises(AwsProviderError, match="stop step identity"):
-        _validate_terminal_execution(wrong_step_action, "exec", "eu-central-1", safety, params)
-    wrong_execution = json.loads(json.dumps(execution))
-    wrong_execution["CurrentStepName"] = "discoverAndStopOwnedInstances"
-    wrong_execution["CurrentAction"] = "aws:executeScript"
-    with pytest.raises(AwsProviderError, match="stop step identity"):
-        _validate_terminal_execution(wrong_execution, "exec", "eu-central-1", safety, params)
-    wrong_inputs = json.loads(json.dumps(execution))
-    wrong_inputs["StepExecutions"][1]["Inputs"] = {"InputPayload": "{}"}
-    with pytest.raises(AwsProviderError, match="stop step identity"):
-        _validate_terminal_execution(wrong_inputs, "exec", "eu-central-1", safety, params)
-
-
-def test_terminal_expiry_accepts_exact_cancelled_sleep_with_pending_uninitialized_stop():
-    params = {"AutomationAssumeRole": ["arn:aws:iam::238360820461:role/expiry"],
-        "ExpiryTriggerUtc": ["2026-11-15T12:35:35Z"], "RunId": ["run"],
-        "DeploymentId": ["deployment"], "Region": ["eu-north-1"]}
-    execution = {"AutomationExecutionId": "exec", "DocumentName": "expiry", "DocumentVersion": "1",
-        "Parameters": params, "StepExecutionsTruncated": False,
-        "AutomationExecutionStatus": "Cancelled", "StepExecutions": [
-            {"StepName": "waitUntilExpiry", "Action": "aws:sleep", "StepStatus": "Cancelled",
-                "Inputs": {"Timestamp": json.dumps(params["ExpiryTriggerUtc"][0])},
-                "Outputs": {}, "OverriddenParameters": {}},
-            {"StepName": "discoverAndStopOwnedInstances", "Action": "aws:executeScript",
-                "StepStatus": "Pending", "Inputs": {}, "OverriddenParameters": {}},
-        ]}
-    safety = {"document_name": "expiry", "document_version": "1"}
-    _validate_terminal_execution(execution, "exec", "eu-north-1", safety, params)
-
-    wrong_identity = json.loads(json.dumps(execution))
-    wrong_identity["Parameters"]["RunId"] = ["foreign"]
+    # During the original wait, only the exact empty Pending placeholder is valid.
+    _validate_terminal_execution(_queued_expiry_execution(params), "exec", "eu-central-1", safety, params)
+    wrong_wait_state = _queued_expiry_execution(params, stop_status="Cancelled")
+    with pytest.raises(AwsProviderError, match="conflicts"):
+        _validate_terminal_execution(wrong_wait_state, "exec", "eu-central-1", safety, params)
+    # A genuine cancellation may retain an empty unstarted Pending or Cancelled row.
+    _validate_terminal_execution(_queued_expiry_execution(params, "Cancelled", "Pending"), "exec", "eu-central-1", safety, params)
+    _validate_terminal_execution(_queued_expiry_execution(params, "Cancelled", "Cancelled"), "exec", "eu-central-1", safety, params)
+    # Previously valid resolved inputs remain valid for cancelled terminal readbacks.
+    for stop_status in ("Pending", "Cancelled"):
+        resolved = _queued_expiry_execution(params, "Cancelled", stop_status)
+        resolved["StepExecutions"][1]["Inputs"] = _bound_queued_stop_inputs(params)
+        _validate_terminal_execution(resolved, "exec", "eu-central-1", safety, params)
+    for inputs in ({"InputPayload": "{}"}, {"InputPayload": json.dumps({"run_id": "wrong"})}):
+        malformed = _queued_expiry_execution(params)
+        malformed["StepExecutions"][1]["Inputs"] = inputs
+        with pytest.raises(AwsProviderError, match="identity differs"):
+            _validate_terminal_execution(malformed, "exec", "eu-central-1", safety, params)
+    active_missing_inputs = _queued_expiry_execution(params)
+    active_missing_inputs["StepExecutions"][1]["StepStatus"] = "InProgress"
     with pytest.raises(AwsProviderError, match="identity differs"):
-        _validate_terminal_execution(wrong_identity, "exec", "eu-north-1", safety, params)
-    wrong_action = json.loads(json.dumps(execution))
-    wrong_action["StepExecutions"][1]["Action"] = "aws:runCommand"
-    with pytest.raises(AwsProviderError, match="stop step identity"):
-        _validate_terminal_execution(wrong_action, "exec", "eu-north-1", safety, params)
-    wrong_inputs = json.loads(json.dumps(execution))
-    wrong_inputs["StepExecutions"][1]["Inputs"] = {"InputPayload": "{}"}
-    with pytest.raises(AwsProviderError, match="stop step identity"):
-        _validate_terminal_execution(wrong_inputs, "exec", "eu-north-1", safety, params)
+        _validate_terminal_execution(active_missing_inputs, "exec", "eu-central-1", safety, params)
+    for execution_status in ("Failed", "TimedOut"):
+        contradictory = _queued_expiry_execution(params, execution_status)
+        with pytest.raises(AwsProviderError):
+            _validate_terminal_execution(contradictory, "exec", "eu-central-1", safety, params)
 
-    driver = object.__new__(AwsProviderDriver)
-    driver.settings = type("Settings", (), {"registration_timeout_seconds": 30, "aws_cli": "aws"})()
-    driver._run = lambda *_args: CommandResult(action_id="aws-expiry-read-terminal-eu-north-1",
-        outcome="succeeded", started_at=NOW, finished_at=NOW, duration_seconds=0,
-        exit_code=0, stdout=json.dumps({"AutomationExecution": execution}), stderr="")
-    final = driver._cancel_or_confirm_terminal("eu-north-1", "exec", safety, params)
-    assert final["state"] == "Cancelled"
-    assert final["steps"][1]["Inputs"] == {}
+
+def test_cancel_or_confirm_terminal_cancels_real_shaped_queued_placeholder_once(tmp_path):
+    params = {"AutomationAssumeRole": ["role"], "ExpiryTriggerUtc": ["2026-10-22T12:14:00Z"],
+        "RunId": ["r"], "DeploymentId": ["d"], "Region": ["eu-central-1"]}
+    before = _queued_expiry_execution(params)
+    after = _queued_expiry_execution(params, "Cancelled", "Pending")
+    calls = []
+
+    def fake_run(action_id, argv, timeout):
+        calls.append(action_id)
+        payload = {"AutomationExecution": before if "read-terminal" in action_id else after}
+        return CommandResult(action_id=action_id, outcome="succeeded", started_at=NOW, finished_at=NOW,
+            duration_seconds=0, exit_code=0, stdout=json.dumps(payload), stderr="")
+
+    driver = AwsProviderDriver(object(), make_settings(tmp_path), clock=lambda: NOW)
+    driver._run = fake_run
+    result = driver._cancel_or_confirm_terminal("eu-central-1", "exec",
+        {"document_name": "expiry", "document_version": "1"}, params)
+    assert result["state"] == "Cancelled"
+    assert calls == ["aws-expiry-read-terminal-eu-central-1", "aws-expiry-cancel-eu-central-1",
+        "aws-expiry-confirm-cancel-eu-central-1"]
 
 
 def test_automation_confirmation_retries_pending_with_one_execution_id_and_scalar_inputs(tmp_path):
@@ -998,8 +1314,9 @@ def test_frozen_scenarios_match_aws_regions_and_pair_root(scenario, file, tmp_pa
     variables = driver._pair_variables(deployment)
     assert variables["scenario"] == scenario
     assert variables["controller_cidr"].endswith("/32")
-    assert variables["primary_region"] == "eu-central-1"
-    assert variables["primary_zone"] == "eu-central-1a"
+    northern = scenario in {"same_zone", "placement_optimization"}
+    assert variables["primary_region"] == ("eu-north-1" if northern else "eu-central-1")
+    assert variables["primary_zone"] == ("eu-north-1a" if northern else "eu-central-1a")
     assert variables["image_id_primary"] == "ami-0123456789abcdef0"
 
 

@@ -147,7 +147,12 @@
           "enum": [
             1200,
             1800,
-            87600
+            3900,
+            4200,
+            5100,
+            87600,
+            93600,
+            97200
           ],
           "title": "Lifetime Cap Seconds",
           "type": "integer"
@@ -188,6 +193,38 @@
         "requires_schedule": {
           "title": "Requires Schedule",
           "type": "boolean"
+        },
+        "timing_profile": {
+          "anyOf": [
+            {
+              "const": "azure_exp901_sweden_acceptance_v1",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timing Profile"
+        },
+        "workflow_profile": {
+          "anyOf": [
+            {
+              "enum": [
+                "all_cloud_acceptance_v1",
+                "all_cloud_calibration_v1",
+                "all_cloud_failure_acceptance_v1",
+                "diagnostic_day_26h_v1",
+                "diagnostic_day_27h_v1"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Workflow Profile"
         }
       },
       "required": [
@@ -2738,6 +2775,38 @@
           ],
           "title": "State",
           "type": "string"
+        },
+        "timing_profile": {
+          "anyOf": [
+            {
+              "const": "azure_exp901_sweden_acceptance_v1",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timing Profile"
+        },
+        "workflow_profile": {
+          "anyOf": [
+            {
+              "enum": [
+                "all_cloud_acceptance_v1",
+                "all_cloud_calibration_v1",
+                "all_cloud_failure_acceptance_v1",
+                "diagnostic_day_26h_v1",
+                "diagnostic_day_27h_v1"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Workflow Profile"
         }
       },
       "required": [
@@ -2849,6 +2918,89 @@
             "properties": {
               "mode": {
                 "const": "acceptance"
+              },
+              "scenario": {
+                "const": "same_zone"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context": {
+                "const": "failure_check"
+              },
+              "provider": {
+                "const": "aws"
+              }
+            },
+            "required": [
+              "context",
+              "provider"
+            ]
+          },
+          "then": {
+            "properties": {
+              "experiment_id": {
+                "const": "EXP-900"
+              },
+              "scenario": {
+                "const": "same_zone"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context": {
+                "const": "standard"
+              },
+              "mode": {
+                "const": "acceptance"
+              },
+              "scenario": {
+                "const": "same_zone"
+              }
+            },
+            "required": [
+              "mode",
+              "context",
+              "scenario"
+            ]
+          },
+          "then": {
+            "properties": {
+              "experiment_id": {
+                "const": "EXP-903"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context": {
+                "const": "standard"
+              },
+              "mode": {
+                "const": "acceptance"
+              },
+              "scenario": {
+                "const": "placement_optimization"
+              }
+            },
+            "required": [
+              "mode",
+              "context",
+              "scenario"
+            ]
+          },
+          "then": {
+            "properties": {
+              "experiment_id": {
+                "const": "EXP-003"
               }
             }
           }
@@ -2884,6 +3036,86 @@
           "if": {
             "properties": {
               "context": {
+                "const": "failure_check"
+              },
+              "provider": {
+                "const": "azure"
+              }
+            },
+            "required": [
+              "context",
+              "provider"
+            ]
+          },
+          "then": {
+            "properties": {
+              "experiment_id": {
+                "const": "EXP-901"
+              },
+              "scenario": {
+                "const": "same_zone"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context": {
+                "const": "standard"
+              },
+              "mode": {
+                "const": "acceptance"
+              },
+              "scenario": {
+                "const": "same_zone"
+              }
+            },
+            "required": [
+              "mode",
+              "context",
+              "scenario"
+            ]
+          },
+          "then": {
+            "properties": {
+              "experiment_id": {
+                "const": "EXP-903"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context": {
+                "const": "standard"
+              },
+              "mode": {
+                "const": "acceptance"
+              },
+              "scenario": {
+                "const": "placement_optimization"
+              }
+            },
+            "required": [
+              "mode",
+              "context",
+              "scenario"
+            ]
+          },
+          "then": {
+            "properties": {
+              "experiment_id": {
+                "const": "EXP-003"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context": {
                 "const": "replacement"
               },
               "provider": {
@@ -2903,6 +3135,86 @@
                     "pattern": "-azure$"
                   }
                 }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context": {
+                "const": "failure_check"
+              },
+              "provider": {
+                "const": "gcp"
+              }
+            },
+            "required": [
+              "context",
+              "provider"
+            ]
+          },
+          "then": {
+            "properties": {
+              "experiment_id": {
+                "const": "EXP-902"
+              },
+              "scenario": {
+                "const": "same_zone"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context": {
+                "const": "standard"
+              },
+              "mode": {
+                "const": "acceptance"
+              },
+              "scenario": {
+                "const": "same_zone"
+              }
+            },
+            "required": [
+              "mode",
+              "context",
+              "scenario"
+            ]
+          },
+          "then": {
+            "properties": {
+              "experiment_id": {
+                "const": "EXP-903"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context": {
+                "const": "standard"
+              },
+              "mode": {
+                "const": "acceptance"
+              },
+              "scenario": {
+                "const": "placement_optimization"
+              }
+            },
+            "required": [
+              "mode",
+              "context",
+              "scenario"
+            ]
+          },
+          "then": {
+            "properties": {
+              "experiment_id": {
+                "const": "EXP-003"
               }
             }
           }
@@ -3102,15 +3414,50 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_acceptance_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_failure_acceptance_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
               "admission": {
                 "properties": {
-                  "lifetime_cap_seconds": {
-                    "const": 1200
-                  },
                   "priority": {
                     "const": "P0"
                   },
@@ -3154,7 +3501,45 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_acceptance_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_failure_acceptance_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -3206,7 +3591,45 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_acceptance_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_failure_acceptance_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -3258,7 +3681,45 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_acceptance_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_failure_acceptance_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -4595,7 +5056,28 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_calibration_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -4647,7 +5129,28 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_calibration_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -4699,7 +5202,28 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_calibration_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -4751,7 +5275,28 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_calibration_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -4917,7 +5462,45 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_26h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_27h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -4969,7 +5552,45 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_26h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_27h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -5021,7 +5642,45 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_26h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_27h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -5073,7 +5732,45 @@
                   "scenario"
                 ]
               }
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_26h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "diagnostic_day_27h_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "admission"
+                  ]
+                }
+              ]
+            }
           },
           "then": {
             "properties": {
@@ -5334,6 +6031,417 @@
                     }
                   }
                 ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "timing_profile": {
+                          "const": "azure_exp901_sweden_acceptance_v1"
+                        }
+                      },
+                      "required": [
+                        "timing_profile"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_acceptance_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "admission": {
+                      "properties": {
+                        "workflow_profile": {
+                          "const": "all_cloud_failure_acceptance_v1"
+                        }
+                      },
+                      "required": [
+                        "workflow_profile"
+                      ]
+                    }
+                  }
+                }
+              ]
+            },
+            "properties": {
+              "mode": {
+                "const": "acceptance"
+              },
+              "scenario": {
+                "const": "same_zone"
+              }
+            },
+            "required": [
+              "mode",
+              "scenario"
+            ]
+          },
+          "then": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "lifetime_cap_seconds": {
+                    "const": 1200
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "workflow_profile": {
+                    "const": "all_cloud_acceptance_v1"
+                  }
+                },
+                "required": [
+                  "workflow_profile"
+                ]
+              }
+            },
+            "required": [
+              "admission"
+            ]
+          },
+          "then": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "lifetime_cap_seconds": {
+                    "const": 4200
+                  }
+                }
+              },
+              "context": {
+                "const": "standard"
+              },
+              "mode": {
+                "const": "acceptance"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "workflow_profile": {
+                    "const": "all_cloud_calibration_v1"
+                  }
+                },
+                "required": [
+                  "workflow_profile"
+                ]
+              }
+            },
+            "required": [
+              "admission"
+            ]
+          },
+          "then": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "lifetime_cap_seconds": {
+                    "const": 5100
+                  }
+                }
+              },
+              "context": {
+                "const": "standard"
+              },
+              "mode": {
+                "const": "calibration"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "workflow_profile": {
+                    "const": "all_cloud_failure_acceptance_v1"
+                  }
+                },
+                "required": [
+                  "workflow_profile"
+                ]
+              }
+            },
+            "required": [
+              "admission"
+            ]
+          },
+          "then": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "lifetime_cap_seconds": {
+                    "const": 3900
+                  }
+                }
+              },
+              "context": {
+                "const": "failure_check"
+              },
+              "mode": {
+                "const": "acceptance"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "workflow_profile": {
+                    "const": "diagnostic_day_26h_v1"
+                  }
+                },
+                "required": [
+                  "workflow_profile"
+                ]
+              }
+            },
+            "required": [
+              "admission"
+            ]
+          },
+          "then": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "lifetime_cap_seconds": {
+                    "const": 93600
+                  },
+                  "requires_schedule": {
+                    "const": true
+                  }
+                }
+              },
+              "config_id": {
+                "const": "exp-001-day"
+              },
+              "context": {
+                "const": "standard"
+              },
+              "experiment_id": {
+                "const": "EXP-001"
+              },
+              "mode": {
+                "const": "diagnostic_day"
+              },
+              "scenario": {
+                "const": "same_zone"
+              },
+              "selected_providers": {
+                "const": [
+                  "aws",
+                  "azure",
+                  "gcp"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "workflow_profile": {
+                    "const": "diagnostic_day_27h_v1"
+                  }
+                },
+                "required": [
+                  "workflow_profile"
+                ]
+              }
+            },
+            "required": [
+              "admission"
+            ]
+          },
+          "then": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "lifetime_cap_seconds": {
+                    "const": 97200
+                  },
+                  "requires_schedule": {
+                    "const": true
+                  }
+                }
+              },
+              "config_id": {
+                "const": "exp-001-day"
+              },
+              "context": {
+                "const": "standard"
+              },
+              "experiment_id": {
+                "const": "EXP-001"
+              },
+              "mode": {
+                "const": "diagnostic_day"
+              },
+              "scenario": {
+                "const": "same_zone"
+              },
+              "selected_providers": {
+                "const": [
+                  "aws",
+                  "azure",
+                  "gcp"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "timing_profile": {
+                    "const": "azure_exp901_sweden_acceptance_v1"
+                  }
+                },
+                "required": [
+                  "timing_profile"
+                ]
+              }
+            },
+            "required": [
+              "admission"
+            ]
+          },
+          "then": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "lifetime_cap_seconds": {
+                    "const": 1800
+                  }
+                }
+              },
+              "context": {
+                "const": "failure_check"
+              },
+              "experiment_id": {
+                "const": "EXP-901"
+              },
+              "mode": {
+                "const": "acceptance"
+              },
+              "provider": {
+                "const": "azure"
+              },
+              "provider_config": {
+                "properties": {
+                  "placement": {
+                    "properties": {
+                      "kind": {
+                        "const": "none"
+                      }
+                    }
+                  },
+                  "regions": {
+                    "properties": {
+                      "vm_a": {
+                        "const": "swedencentral"
+                      },
+                      "vm_b": {
+                        "const": "swedencentral"
+                      }
+                    }
+                  },
+                  "vm_shape": {
+                    "const": "Standard_D4s_v5"
+                  },
+                  "zones": {
+                    "properties": {
+                      "vm_a": {
+                        "const": "1"
+                      },
+                      "vm_b": {
+                        "const": "1"
+                      }
+                    }
+                  }
+                }
+              },
+              "scenario": {
+                "const": "same_zone"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "properties": {
+                "admission": {
+                  "properties": {
+                    "timing_profile": {
+                      "const": "azure_exp901_sweden_acceptance_v1"
+                    }
+                  },
+                  "required": [
+                    "timing_profile"
+                  ]
+                }
+              }
+            },
+            "properties": {
+              "mode": {
+                "const": "acceptance"
+              },
+              "scenario": {
+                "const": "same_zone"
+              }
+            },
+            "required": [
+              "mode",
+              "scenario"
+            ]
+          },
+          "then": {
+            "properties": {
+              "admission": {
+                "properties": {
+                  "lifetime_cap_seconds": {
+                    "const": 1200
+                  }
+                }
               }
             }
           }

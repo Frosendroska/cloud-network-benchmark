@@ -111,6 +111,53 @@ def test_context_uses_provider_observations_and_rejects_build_identity_mismatch(
         else: raise AssertionError("mismatched bootstrap identity accepted")
 
 
+def test_context_hashes_typed_controller_prebuilt_origin_proof(tmp_path):
+    import hashlib
+    import json
+    from cloud_network_benchmark.bootstrap import BuildObservation, _required_capabilities
+
+    evidence_text = json.dumps({"kind": "controller-operational-build-evidence"}, sort_keys=True)
+    bundle_sha = "c" * 64
+    source_sha = "a" * 64
+    binary_sha = "b" * 64
+    upstream = "d" * 40
+    patch_sha = "e" * 64
+    origin = {
+        "schema": "CNB_PREBUILT_V1", "tool": "sockperf", "role": "vm_a",
+        "binary_sha256": binary_sha, "origin": "controller-prebuilt",
+        "bundle_sha256": bundle_sha, "bundle_artifact_id": "controller-prebuilt-bundle",
+        "controller_receipt": {
+            "tool": "sockperf", "source_reference": "sockperf-source", "source_sha256": source_sha,
+            "binary_sha256": binary_sha, "upstream_commit": upstream,
+            "patch_path": "patches/sockperf.patch", "patch_sha256": patch_sha,
+            "operational_build_evidence_json": evidence_text,
+            "build_evidence_sha256": hashlib.sha256(evidence_text.encode()).hexdigest()},
+        "guest_verification": {"binary_sha256": binary_sha, "binary_version": "sockperf 3.10",
+            "binary_path": "/var/lib/cnb/install/bin/sockperf"}}
+    origin_bytes = json.dumps(origin, sort_keys=True)
+    build = BuildObservation(role="vm_a", tool="sockperf", source_reference="sockperf-source",
+        source_sha256=source_sha, compiler_version="cc synthetic", binary_path="/var/lib/cnb/install/bin/sockperf",
+        binary_version="sockperf 3.10", binary_sha256=binary_sha,
+        capabilities=_required_capabilities("sockperf"), artifact_id="vm-a-sockperf-build",
+        upstream_commit=upstream, patch_path="patches/sockperf.patch", patch_sha256=patch_sha,
+        build_configuration="synthetic-config", observation_capability="CNB_ACQ_V1",
+        observation_semantics="sockperf-3.10-enabled-v1", identity_bytes="synthetic identity bytes",
+        build_origin="controller-prebuilt", origin_artifact_id="vm-a-sockperf-origin",
+        origin_proof_bytes=origin_bytes, prebuilt_bundle_path="/tmp/prebuilt-bundle.tar.gz",
+        prebuilt_bundle_sha256=bundle_sha, bundle_artifact_id="controller-prebuilt-bundle")
+    vm = SimpleNamespace(image_identity="observed-image", region="observed-region", zone="observed-zone",
+        physical_zone_id={"value":None,"unavailable_reason":"not exposed"}, actual_shape="observed-shape")
+    identity = SimpleNamespace(deployment_id="RUN-deployment")
+    deployment = SimpleNamespace(schema_version=2, deployment_id="RUN-deployment", identity=identity,
+        provider="aws", vm_a=vm, vm_b=vm, documented_network_limit=StructuredEvidence(value={"source":"dated docs"}))
+    prepared = SimpleNamespace(deployment_id="RUN-deployment", identity=identity, builds=[build])
+
+    context = build_collection_context(deployment, role="vm_a", interface="eth0",
+        output_root=tmp_path, duration_seconds=60, prepared=prepared)
+
+    assert context["metadata_seed"]["source_builds"]["value"]["sockperf"]["origin_proof_sha256"] == hashlib.sha256(origin_bytes.encode()).hexdigest()
+
+
 def test_metadata_reads_actual_fixture_values_and_preserves_unknown_driver():
     from pathlib import Path
     from cloud_network_benchmark.contracts.measurements import VmMetadata

@@ -37,6 +37,7 @@ from ..contracts.deployment import (
     RemoteConnectionData,
 )
 from ..contracts.execution import CommandRequest, CommandResult, CommandRunner
+from ..validation_profiles import provider_lead_seconds
 
 
 SAFETY_LEAD_SECONDS = 360
@@ -68,7 +69,7 @@ ALLOWED_SCENARIO_LOCALITIES = {
         (("eu-north-1", "eu-north-1"), ("eu-north-1a", "eu-north-1a")),
     },
     "cross_zone": {(("eu-central-1", "eu-central-1"), ("eu-central-1a", "eu-central-1b"))},
-    "placement_optimization": {(("eu-central-1", "eu-central-1"), ("eu-central-1a", "eu-central-1a"))},
+    "placement_optimization": {(("eu-central-1", "eu-central-1"), ("eu-central-1a", "eu-central-1a")), (("eu-north-1", "eu-north-1"), ("eu-north-1a", "eu-north-1a"))},
     "inter_region": {(("eu-central-1", "eu-west-2"), ("eu-central-1a", "eu-west-2a"))},
 }
 TERMINAL_AUTOMATION_STATES = {"Success", "Cancelled", "TimedOut", "Failed"}
@@ -85,6 +86,7 @@ def _pair_apply_timeout_seconds(provision_seconds: int, command_timeout_seconds:
 
 class AwsRuntimeSettings(StrictModel):
     account_id: str = Field(pattern=r"^[0-9]{12}$")
+    expiry_role_permissions_boundary_arn: Optional[str] = None
     controller_cidr: str
     ami_ids: dict[str, str]
     public_key: str = Field(min_length=1)
@@ -97,12 +99,21 @@ class AwsRuntimeSettings(StrictModel):
     cost_source_path: str = Field(min_length=1)
     complete_workflow_cost_handoff: StructuredEvidence
     complete_workflow_remaining_seconds: int = Field(gt=0)
+    workflow_profile: str | None = None
+    workflow_cap_started_monotonic: float | None = None
+    registration_allowance_seconds: int = Field(default=0, ge=0)
+    provision_allowance_seconds: int = Field(default=0, ge=0)
     post_registration_workflow_seconds: int = Field(gt=0)
     post_provision_workflow_seconds: int = Field(gt=0)
     primary_review_decision: Optional[StructuredEvidence] = None
     plan_review_timeout_seconds: int = Field(default=0, ge=0, le=600)
+    plan_review_admission_path: Optional[Path] = Field(default=None, exclude_if=lambda value: value is None)
+    acceptance_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
+    week_plan_authority: Optional[dict[str, Any]] = Field(default=None, exclude=True)
     command_timeout_seconds: int = Field(default=120, gt=0, le=1800)
     registration_timeout_seconds: int = Field(default=90, gt=0, le=600)
+    cleanup_routine_seconds: Optional[int] = Field(default=None, gt=0, le=600, exclude_if=lambda value: value is None)
+    cleanup_absence_seconds: Optional[int] = Field(default=None, gt=0, le=60, exclude_if=lambda value: value is None)
     iam_settle_seconds: int = Field(default=0, ge=0, le=60)
 
     @field_validator("controller_cidr")
@@ -124,12 +135,27 @@ class AwsRuntimeSettings(StrictModel):
 
     @model_validator(mode="after")
     def source_paths(self) -> "AwsRuntimeSettings":
+        profile_timing = self.workflow_profile is not None
+        if (profile_timing != (self.workflow_cap_started_monotonic is not None)
+                or (profile_timing and (not isfinite(self.workflow_cap_started_monotonic)
+                    or self.registration_allowance_seconds <= 0
+                    or self.provision_allowance_seconds <= 0))):
+            raise ValueError("profiled AWS review requires its original cap anchor and stage allowances")
         if set(self.ami_ids) - {"eu-central-1", "eu-west-2", "eu-north-1"} or not self.ami_ids:
             raise ValueError("ami_ids may identify only the selected AWS regions")
         if any(not re.fullmatch(r"ami-[a-f0-9]{8,17}", image) for image in self.ami_ids.values()):
             raise ValueError("ami_ids must contain pinned AWS AMI IDs")
         if not self.authentication_reference.strip():
             raise ValueError("authentication_reference must be a non-secret runtime reference")
+        if self.expiry_role_permissions_boundary_arn is not None:
+            arn = self.expiry_role_permissions_boundary_arn
+            match = re.fullmatch(r"arn:aws:iam::([0-9]{12}):policy/((?:[A-Za-z0-9+=,.@_-]+/)*[A-Za-z0-9+=,.@_-]+)", arn)
+            if match is None:
+                raise ValueError("expiry_role_permissions_boundary_arn must be a customer-managed IAM policy ARN with a valid path")
+            if match.group(1) != self.account_id:
+                raise ValueError("expiry role permissions boundary account must match the configured AWS account")
+        if (self.cleanup_routine_seconds is None) != (self.cleanup_absence_seconds is None):
+            raise ValueError("AWS routine cleanup and independent absence allowances must be supplied together")
         return self
 
 
@@ -182,8 +208,14 @@ class AwsProviderDriver:
         self._active_attempt: Path | None = None
         self._active_commands: list[dict[str, Any]] = []
         self._registration_deadline: float | None = None
+        self._registration_review_deadline: float | None = None
         self._cleanup_deadline: float | None = None
+        self._cleanup_acceptance_deadlines: list[datetime] = []
         self._precreate_deadline: float | None = None
+        self._identity_trigger: datetime | None = None
+        self._identity_precreate_deadline: float | None = None
+        self._identity_stop_wall_deadline: float | None = None
+        self._identity_pair_deadline: float | None = None
         self._active_primary_failure: FailureEvidence | None = None
         self._initialized_terraform: set[str] = set()
 
@@ -193,6 +225,21 @@ class AwsProviderDriver:
         try:
             self._registration_deadline = time.monotonic() + self.settings.registration_timeout_seconds
             regions, reservation, trigger = self._validate_registration(deployment, request)
+            if self.settings.workflow_profile is not None and self.settings.workflow_cap_started_monotonic is not None:
+                from ..terraform_plan import workflow_review_stage_deadline
+                cap_start = self.settings.workflow_cap_started_monotonic
+                if cap_start > time.monotonic():
+                    raise AwsProviderError("original workflow cap anchor is invalid", category="cap_order")
+                stop_deadline = time.monotonic() + max(0.0,
+                    (trigger - self.clock().astimezone(timezone.utc)).total_seconds())
+                self._registration_deadline = workflow_review_stage_deadline(
+                    cap_started_monotonic=cap_start,
+                    registration_allowance_seconds=self.settings.registration_allowance_seconds,
+                    provision_allowance_seconds=self.settings.provision_allowance_seconds,
+                    stage="registration", overall_deadline=cap_start
+                        + self.settings.complete_workflow_remaining_seconds,
+                    stop_deadline=stop_deadline)
+            self._registration_review_deadline = self._registration_deadline
             actual_price = _expiry_price(self._root(), self.settings)
             attempt = self._attempt_dir(deployment)
             self._active_attempt = attempt
@@ -370,9 +417,11 @@ class AwsProviderDriver:
             raise AwsProviderError("all-region expiry evidence must be registered before pair apply", category="expiry_required")
         attempt = self._attempt_dir(deployment)
         self._active_attempt = attempt
+        self._active_deployment = deployment
         self._active_commands = []
         self._active_primary_failure = None
         journal = self._load_journal(attempt, deployment)
+        self._active_journal = journal
         self._block_on_residual_cleanup(deployment)
         if journal.get("deployment_scope") and journal["deployment_scope"] != self._deployment_scope(deployment):
             raise AwsProviderError("deployment differs from the registered AWS scope", category="scope_mismatch")
@@ -409,6 +458,17 @@ class AwsProviderDriver:
         if slack <= 0:
             raise AwsProviderError("no command budget remains before reserving the complete workflow", category="cap_insufficient")
         self._registration_deadline = time.monotonic() + self.settings.registration_timeout_seconds
+        if self.settings.workflow_profile is not None and self.settings.workflow_cap_started_monotonic is not None:
+            from ..terraform_plan import workflow_review_stage_deadline
+            stop_remaining = max(0.0,
+                (trigger - self.clock().astimezone(timezone.utc)).total_seconds())
+            self._registration_deadline = workflow_review_stage_deadline(
+                cap_started_monotonic=self.settings.workflow_cap_started_monotonic,
+                registration_allowance_seconds=self.settings.registration_allowance_seconds,
+                provision_allowance_seconds=self.settings.provision_allowance_seconds,
+                stage="provision", overall_deadline=self.settings.workflow_cap_started_monotonic
+                    + self.settings.complete_workflow_remaining_seconds,
+                stop_deadline=time.monotonic() + stop_remaining)
         for region, execution_id in journal["executions"].items():
             self._confirm_automation(region, execution_id, journal["safety"][region], self._automation_parameters(deployment, region, trigger, journal["safety"][region]["role_arn"]))
         now = self.clock().astimezone(timezone.utc)
@@ -417,6 +477,19 @@ class AwsProviderDriver:
         # Bound pair apply by reserving all source-declared work after provisioning.
         # This leaves the full provision allowance available to apply itself.
         self._precreate_deadline = time.monotonic() + max(0, (trigger - now).total_seconds() - self.settings.post_provision_workflow_seconds)
+        self._identity_trigger = trigger
+        stop_sample_started = time.monotonic()
+        stop_sample_utc = self.clock().astimezone(timezone.utc)
+        stop_sample_finished = time.monotonic()
+        if stop_sample_finished < stop_sample_started:
+            raise AwsProviderError("monotonic clock moved backwards while capturing the AWS STOP deadline",
+                category="cap_order")
+        self._identity_stop_wall_deadline = (stop_sample_finished
+            + (trigger - stop_sample_utc).total_seconds()
+            - self.settings.post_provision_workflow_seconds)
+        self._identity_precreate_deadline = min(self._precreate_deadline,
+            self._identity_stop_wall_deadline)
+        self._identity_pair_deadline = None
 
         variables = self._pair_variables(deployment)
         vars_path = attempt / "pair.tfvars.json"
@@ -428,12 +501,40 @@ class AwsProviderDriver:
         self._save_journal(attempt, journal)
         apply_result: CommandResult | None = None
         try:
+            pair_deadline = None
+            pair_timeout = _pair_apply_timeout_seconds(provision_phase_seconds,
+                self.settings.command_timeout_seconds, self.settings.plan_review_timeout_seconds,
+                (trigger - self.clock().astimezone(timezone.utc)).total_seconds())
+            if self.settings.workflow_profile is not None and self.settings.workflow_cap_started_monotonic is not None:
+                from ..terraform_plan import workflow_review_stage_deadline
+                stop_fit = ((trigger - self.clock().astimezone(timezone.utc)).total_seconds()
+                    - self.settings.post_provision_workflow_seconds)
+                pair_deadline = workflow_review_stage_deadline(
+                    cap_started_monotonic=self.settings.workflow_cap_started_monotonic,
+                    registration_allowance_seconds=self.settings.registration_allowance_seconds,
+                    provision_allowance_seconds=self.settings.provision_allowance_seconds,
+                    stage="provision", overall_deadline=self.settings.workflow_cap_started_monotonic
+                        + self.settings.complete_workflow_remaining_seconds,
+                    stop_deadline=time.monotonic() + max(0.0, stop_fit))
+                self._identity_pair_deadline = pair_deadline
+                pair_timeout = max(0, min(provision_phase_seconds, int(pair_deadline - time.monotonic())))
+                if pair_timeout <= 0:
+                    raise AwsProviderError("AWS pair review has no remaining original provision-stage budget",
+                        category="cap_insufficient")
+            else:
+                # Short-study settings have no profile stage anchor. The
+                # prepare path already captured the immutable STOP-minus-
+                # post-provision cutoff shared with pair apply. Reuse that
+                # scope for console polling; do not start a new timer here.
+                pair_deadline = self._identity_precreate_deadline
+                if pair_deadline is None or pair_deadline <= time.monotonic():
+                    raise AwsProviderError("AWS short-study provision scope has no remaining original budget",
+                        category="cap_insufficient")
+                self._identity_pair_deadline = pair_deadline
             apply_result = self._run(
                 "aws-pair-apply",
                 [self.settings.terraform, f"-chdir={self._root() / 'terraform/aws/pair'}", "apply", "-input=false", "-auto-approve", f"-state={state_path}", f"-var-file={vars_path}"],
-                _pair_apply_timeout_seconds(provision_phase_seconds,
-                    self.settings.command_timeout_seconds, self.settings.plan_review_timeout_seconds,
-                    (trigger - self.clock().astimezone(timezone.utc)).total_seconds()),
+                pair_timeout,
                 cwd=attempt,
             )
             _restrict_private_file(Path(state_path))
@@ -501,7 +602,39 @@ class AwsProviderDriver:
             failure = _failure(AwsProviderError("cleanup account or regions differ from registered AWS scope", category="scope_mismatch"), self.clock())
             return self._failed_cleanup(inventory_by_region, [failure], primary, failure, deployment)
         self._registration_deadline = None
-        self._cleanup_deadline = time.monotonic() + self.settings.registration_timeout_seconds * max(3, len(regions) * 3)
+        self._cleanup_acceptance_deadlines = []
+        routine_seconds = self.settings.cleanup_routine_seconds or self.settings.registration_timeout_seconds * max(3, len(regions) * 3)
+        cleanup_now = self.clock().astimezone(timezone.utc)
+        started_at = journal.get("cleanup_started_at")
+        if started_at is None:
+            started_at = cleanup_now.isoformat()
+            journal["cleanup_started_at"] = started_at
+            try:
+                self._save_journal(attempt, journal)
+            except Exception as exc:
+                failure = _failure(exc, self.clock())
+                return self._failed_cleanup(inventory_by_region, [failure], primary, failure, deployment)
+        started_utc = datetime.fromisoformat(started_at.replace("Z", "+00:00")).astimezone(timezone.utc)
+        cap_end = deployment.reservation.value.expires_at.value.astimezone(timezone.utc)
+        from ..validation_profiles import provider_lead_seconds
+        lead = provider_lead_seconds(deployment.admission.workflow_profile, "aws", SAFETY_LEAD_SECONDS)
+        # Cleanup is a bounded recovery action even when the acceptance clock is late.
+        # The immutable reservation and provider trigger remain evidence bounds; this
+        # execution window does not move either deadline or make cleanup timely.
+        acceptance_routine_end = min(cap_end - timedelta(seconds=lead),
+            started_utc + timedelta(seconds=routine_seconds))
+        self._cleanup_acceptance_deadlines = [acceptance_routine_end]
+        previous_timing = journal.get("cleanup_acceptance_timing", {})
+        timing_status = previous_timing.get("status")
+        if timing_status not in {"late", "unknown"}:
+            timing_status = "late" if cleanup_now >= acceptance_routine_end else "within_deadline"
+        journal["cleanup_acceptance_timing"] = {
+            "routine_deadline_utc": acceptance_routine_end.isoformat(),
+            "status": timing_status,
+        }
+        # Execution gets a separate per-invocation recovery window. It never changes
+        # the original reservation/STOP deadline or the recorded acceptance status.
+        self._cleanup_deadline = time.monotonic() + max(1.0, float(routine_seconds))
 
         try:
             identity = self._aws_json("sts", "get-caller-identity", "--output", "json")
@@ -583,6 +716,24 @@ class AwsProviderDriver:
         if failures:
             return self._failed_cleanup(inventory_by_region, failures, primary, failures[0], deployment)
 
+        if self.settings.cleanup_absence_seconds is not None:
+            routine_finished_at = self.clock().astimezone(timezone.utc)
+            if routine_finished_at >= acceptance_routine_end:
+                journal["cleanup_acceptance_timing"]["status"] = "late"
+            absence_started = journal.get("cleanup_absence_started_at")
+            if absence_started is None:
+                absence_started = self.clock().astimezone(timezone.utc).isoformat()
+                journal["cleanup_absence_started_at"] = absence_started
+                self._save_journal(attempt, journal)
+            absence_started_utc = datetime.fromisoformat(absence_started.replace("Z", "+00:00")).astimezone(timezone.utc)
+            absence_end = min(cap_end-timedelta(seconds=lead),
+                absence_started_utc+timedelta(seconds=self.settings.cleanup_absence_seconds))
+            self._cleanup_acceptance_deadlines.append(absence_end)
+            absence_now = self.clock().astimezone(timezone.utc)
+            journal["cleanup_acceptance_timing"]["absence_deadline_utc"] = absence_end.isoformat()
+            if absence_now >= absence_end:
+                journal["cleanup_acceptance_timing"]["status"] = "late"
+            self._cleanup_deadline = time.monotonic() + max(1.0, float(self.settings.cleanup_absence_seconds))
         safety_absent: dict[str, bool] = {}
         safety_targets: dict[str, Any] = {}
         for region in regions:
@@ -629,9 +780,20 @@ class AwsProviderDriver:
             failure = _failure(AwsProviderError("one or more regional expiry executions failed or timed out", category="expiry_execution_failed"), self.clock()) if state == "failed" else None
             expiry = expiry.model_copy(update={"state": state, "failure": failure, "provider_metadata": StructuredEvidence(value={**(expiry.provider_metadata.value or {}), "regional_outcomes": outcomes, "launch_authorization": "cleared_after_protection_removal"})})
             journal["expiry_evidence"] = expiry.model_dump(mode="json")
+        timing = dict(journal.get("cleanup_acceptance_timing", {}))
+        timing["routine_deadline_utc"] = acceptance_routine_end.isoformat()
+        if (len(self._cleanup_acceptance_deadlines) == 1
+                and timing.get("status") not in {"late", "unknown"}
+                and self.clock().astimezone(timezone.utc) >= acceptance_routine_end):
+            timing["status"] = "late"
+        if len(self._cleanup_acceptance_deadlines) > 1:
+            timing["absence_deadline_utc"] = self._cleanup_acceptance_deadlines[-1].isoformat()
+            if self.clock().astimezone(timezone.utc) >= self._cleanup_acceptance_deadlines[-1]:
+                timing["status"] = "late"
+        journal["cleanup_acceptance_timing"] = timing
         result = AwsCleanupResult(
             cleanup_state=CleanupState.SUCCEEDED,
-            inventory=StructuredEvidence(value={"regions": inventory_by_region, "safety_absent": safety_absent, "safety_targets": safety_targets, "complete": True}),
+            inventory=StructuredEvidence(value={"regions": inventory_by_region, "safety_absent": safety_absent, "safety_targets": safety_targets, "cleanup_timing": timing, "complete": True}),
             expiry=Evidence[ExpiryEvidence](value=expiry) if expiry else Evidence[ExpiryEvidence](unavailable_reason="expiry not registered"),
             primary_failure=primary,
         )
@@ -644,6 +806,47 @@ class AwsProviderDriver:
             return self._failed_cleanup(inventory_by_region, [*failures, failure], primary, failure, deployment)
         return result
 
+    def verify_unstarted_absence(self, deployment: ProviderDeploymentInput) -> dict[str, Any]:
+        """Read-only inventory for a source-proved pre-registration failure."""
+        # Empty inventories from a different credential account say nothing
+        # about the frozen target account. Keep the same STS identity gate used
+        # by ordinary cleanup before accepting any absence result.
+        identity = self._aws_json("sts", "get-caller-identity", "--output", "json")
+        if not isinstance(identity, dict) or identity.get("Account") != self.settings.account_id:
+            raise AwsProviderError("AWS caller account differs from the frozen target account",
+                category="scope_mismatch")
+        self._active_attempt = None
+        self._active_commands = []
+        self._cleanup_deadline = time.monotonic() + max(1.0, float(
+            self.settings.cleanup_routine_seconds or self.settings.registration_timeout_seconds))
+        regions = self._regions(deployment)
+        namespace = _namespace(deployment)
+        attempt = self.settings.private_state_root / namespace / deployment.run_id / deployment.deployment_id
+        inventories: dict[str, Any] = {}
+        safety_targets: dict[str, Any] = {}
+        safety_absent: dict[str, bool] = {}
+        for region in regions:
+            failures: list[FailureEvidence] = []
+            inventories[region] = self._inventory_region(deployment, region, failures,
+                known_resource_ids={})
+            safety = self._prospective_safety(deployment, region, attempt, {})
+            safety_targets[region] = {"role": {"arn": safety["role_arn"]},
+                "document": {"arn": f"arn:aws:ssm:{region}:{self.settings.account_id}:document/{safety['document_name']}"}}
+            safety_absent[region] = self._verify_safety_absent(region, safety)
+        complete = (bool(inventories) and all(row.get("complete") is True
+            and not row.get("remaining") for row in inventories.values())
+            and all(safety_absent.values()))
+        return {"provider": "aws", "verified": complete,
+            "target_selector": self._target_selector(deployment, regions),
+            "inventory": {"regions": inventories, "safety_absent": safety_absent,
+                "safety_targets": safety_targets, "complete": complete},
+            "query_count": len(self._active_commands),
+            # The original routine stop time is not captured in this source.
+            # Expired caps prove lateness; before expiry the timing remains
+            # unknown rather than claiming a deadline pass.
+            "timing_status": "late" if self.clock().astimezone(timezone.utc)
+                >= deployment.reservation.value.expires_at.value else "unknown"}
+
     def _prospective_safety(self, deployment: ProviderDeploymentInput, region: str, attempt: Path, journal: dict) -> dict[str,str]:
         """Expected lookup targets, not evidence that resources were ever created."""
         namespace = attempt.parent.parent.name
@@ -653,6 +856,8 @@ class AwsProviderDriver:
             original = json.loads(variables.read_text())
             expected = {"account_id":self.settings.account_id,"region":region,
                 "run_id":deployment.run_id,"deployment_id":deployment.deployment_id,"resource_namespace":namespace}
+            if "expiry_role_permissions_boundary_arn" in original:
+                expected["expiry_role_permissions_boundary_arn"] = original["expiry_role_permissions_boundary_arn"]
             if original != expected: raise AwsProviderError("original safety inputs differ from owned recovery scope",category="scope_mismatch")
         elif journal.get("deployment_scope",{}).get("resource_namespace",namespace) != namespace:
             raise AwsProviderError("original safety namespace is missing or mismatched",category="scope_mismatch")
@@ -706,12 +911,13 @@ class AwsProviderDriver:
         self._validate_expiry_cost_coverage(reservation, regions)
         if request.reservation_id.value != reservation.reservation_id.value:
             raise AwsProviderError("expiry reservation identity does not match active reservation", category="reservation_mismatch")
-        trigger = reservation.expires_at.value - timedelta(seconds=SAFETY_LEAD_SECONDS)
+        lead_seconds = provider_lead_seconds(deployment.admission.workflow_profile, "aws", SAFETY_LEAD_SECONDS)
+        trigger = reservation.expires_at.value - timedelta(seconds=lead_seconds)
         selector = self._target_selector(deployment, regions)
         if request.target_selector != selector or request.resource_namespace != _namespace(deployment):
             raise AwsProviderError("expiry target selector or isolated namespace is not exact", category="selector_mismatch")
         if request.expires_at.value != trigger:
-            raise AwsProviderError("expiry trigger must equal reserved cap end minus the 360-second safety lead", category="trigger_mismatch")
+            raise AwsProviderError("expiry trigger must equal the admitted cap end minus its registered provider lead", category="trigger_mismatch")
         now = self.clock().astimezone(timezone.utc)
         if reservation.cap_started_at.value > now:
             raise AwsProviderError("reservation cap start has not occurred", category="cap_not_started")
@@ -799,12 +1005,24 @@ class AwsProviderDriver:
             "run_id": deployment.run_id,
             "deployment_id": deployment.deployment_id,
         }
+        if self.settings.expiry_role_permissions_boundary_arn is not None:
+            values["expiry_role_permissions_boundary_arn"] = self.settings.expiry_role_permissions_boundary_arn
         self._write_private(vars_path, json.dumps(values, sort_keys=True).encode())
         state_path = attempt / f"safety-{region}.tfstate"
+        review_total_timeout = min(self.settings.command_timeout_seconds
+            + self.settings.plan_review_timeout_seconds,
+            max(0, int(self._registration_deadline - time.monotonic()))
+            if self._registration_deadline is not None
+            else self.settings.command_timeout_seconds + self.settings.plan_review_timeout_seconds)
+        if self.settings.workflow_profile is not None and self._registration_review_deadline is not None:
+            review_total_timeout = max(0, int(self._registration_review_deadline - time.monotonic()))
+        if review_total_timeout <= 0:
+            raise AwsProviderError("AWS safety plan review has no remaining registration-stage budget",
+                category="expiry_registration_timeout")
         result = self._run(
             f"aws-safety-apply-{region}",
             [self.settings.terraform, f"-chdir={self._root() / 'terraform/aws/safety'}", "apply", "-input=false", "-auto-approve", f"-state={state_path}", f"-var-file={vars_path}"],
-            self.settings.command_timeout_seconds,
+            review_total_timeout,
             cwd=attempt,
         )
         _restrict_private_file(state_path)
@@ -825,7 +1043,18 @@ class AwsProviderDriver:
             raise AwsProviderError(f"AWS safety Terraform outputs malformed in {region}", category="safety_output_invalid") from exc
         if not all(isinstance(value, str) and value for value in values.values()):
             raise AwsProviderError(f"AWS safety output identity missing in {region}", category="safety_output_invalid")
+        if self.settings.expiry_role_permissions_boundary_arn is not None:
+            role_name = values["role_arn"].rsplit("/", 1)[-1]
+            self._verify_expiry_role_boundary(role_name)
         return values
+
+    def _verify_expiry_role_boundary(self, role_name: str) -> None:
+        role = self._aws_json("iam", "get-role", "--role-name", role_name, "--output", "json")
+        role_info = role.get("Role")
+        boundary = role_info.get("PermissionsBoundary", {}).get("PermissionsBoundaryArn") if isinstance(role_info, dict) else None
+        if (not isinstance(role_info, dict) or role_info.get("RoleName") != role_name
+                or boundary != self.settings.expiry_role_permissions_boundary_arn):
+            raise AwsProviderError("AWS expiry role permissions boundary readback is missing or mismatched", category="safety_boundary_mismatch")
 
     def _automation_parameters(self, deployment: ProviderDeploymentInput, region: str, trigger: datetime, role_arn: str) -> dict[str, list[str]]:
         return {
@@ -999,15 +1228,11 @@ class AwsProviderDriver:
                 unavailable=StructuredEvidence(value={"connection": "authenticated host trust not yet established"}),
             )
 
-        # Catalog data is immutable for the duration of this pair verification. Keep
-        # this cache local to one normalization/provision call; all per-VM live
-        # observations below remain independently authenticated.
-        catalog_cache: dict[tuple[str, ...], dict[str, Any]] = {}
         # Authenticate provider observation and install strict known_hosts only after keyscan match.
         updated: dict[str, ProviderVmOutput] = {}
         for role, item in outputs.items():
             detail = vm_values[role]
-            detail.update(self._verify_observed_instance(detail, deployment.scenario, role, deployment.run_id, deployment.deployment_id, catalog_cache=catalog_cache))
+            detail.update(self._verify_observed_instance(detail, deployment.scenario, role, deployment.run_id, deployment.deployment_id))
             evidence = self._verify_host_key(detail)
             host_key_path = evidence["known_hosts_path"]
             connection = RemoteConnectionData(
@@ -1056,36 +1281,97 @@ class AwsProviderDriver:
 
     def _verify_host_key(self, detail: dict[str, Any]) -> dict[str, str]:
         region, instance_id = detail["region"], detail["instance_id"]
-        response = self._aws_json("ec2", "get-console-output", "--instance-id", instance_id, "--latest", "--region", region, "--output", "json")
-        if response.get("InstanceId") != instance_id:
-            raise AwsProviderError("console response is not bound to the expected instance", category="host_identity_mismatch")
-        console = response.get("Output")
-        if not isinstance(console, str):
-            raise AwsProviderError("console output is malformed", category="host_identity_unavailable")
-        boots = re.findall(r"CNB_HOSTKEY_BOOT_ID=([0-9a-f-]{36})", console)
-        fingerprints = re.findall(r"CNB_ED25519_HOST_FINGERPRINT=(SHA256:[A-Za-z0-9+/]+)", console)
-        timestamp = response.get("Timestamp")
-        launch_time = detail.get("launch_time")
-        try:
-            timestamp_value = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
-            launch_value = launch_time if isinstance(launch_time, datetime) else datetime.fromisoformat(str(launch_time).replace("Z", "+00:00"))
-        except (TypeError, ValueError):
-            timestamp_value = launch_value = None
-        if timestamp_value is None or launch_value is None or timestamp_value < launch_value or len(boots) != 1 or len(fingerprints) != 1:
-            raise AwsProviderError("authenticated console lacks one current boot and ED25519 host fingerprint", category="host_identity_unavailable")
+        poll_deadline = self._host_identity_poll_deadline()
+        command_deadline = (time.monotonic() + self.settings.command_timeout_seconds
+                            if poll_deadline is not None else None)
+        poll_cutoff = [poll_deadline]
+
+        def remaining_identity_budget() -> float | None:
+            if poll_cutoff[0] is None or command_deadline is None:
+                return None
+            refreshed = self._host_identity_poll_deadline()
+            if refreshed is None:
+                raise AwsProviderError("AWS identity deadline mapping disappeared during trust verification",
+                    category="host_identity_budget_invalid")
+            poll_cutoff[0] = min(poll_cutoff[0], refreshed)
+            remaining = min(poll_cutoff[0], command_deadline) - time.monotonic()
+            if remaining < 1.0:
+                raise AwsProviderError("AWS console identity polling exhausted its original bounded allowance",
+                    category="host_identity_budget_exhausted")
+            return remaining
+
+        def bounded_command_timeout(original: int) -> int:
+            remaining = remaining_identity_budget()
+            return original if remaining is None else min(original, int(remaining))
+
+        launch_value = self._identity_timestamp(detail.get("launch_time"))
+        if launch_value is None:
+            raise AwsProviderError("instance launch timestamp is invalid", category="host_identity_unavailable")
+        response: dict[str, Any]
+        while True:
+            remaining_identity_budget()
+            timeout = (None if poll_cutoff[0] is None
+                       else bounded_command_timeout(self.settings.command_timeout_seconds))
+            try:
+                response = self._aws_json("ec2", "get-console-output", "--instance-id", instance_id,
+                    "--latest", "--region", region, "--output", "json", timeout=timeout)
+            except AwsProviderError as exc:
+                self._record_host_identity_diagnostic(detail, {}, str(exc.category))
+                raise
+            remaining_identity_budget()  # Detect STOP/clock movement during the API call.
+            if response.get("InstanceId") != instance_id:
+                self._record_host_identity_diagnostic(detail, response, "host_identity_mismatch")
+                raise AwsProviderError("console response is not bound to the expected instance", category="host_identity_mismatch")
+            timestamp_value = self._identity_timestamp(response.get("Timestamp"))
+            if timestamp_value is None or timestamp_value < launch_value:
+                reason = ("console_timestamp_invalid" if timestamp_value is None
+                          else "console_timestamp_precedes_launch")
+                self._record_host_identity_diagnostic(detail, response, reason)
+                raise AwsProviderError("authenticated console timestamp is invalid or predates instance launch",
+                    category="host_identity_unavailable")
+            console = response.get("Output")
+            if console is None:
+                boots, fingerprints = [], []
+            elif isinstance(console, str):
+                boots = re.findall(r"CNB_HOSTKEY_BOOT_ID=([0-9a-f-]{36})", console)
+                fingerprints = re.findall(r"CNB_ED25519_HOST_FINGERPRINT=(SHA256:[A-Za-z0-9+/]+)", console)
+            else:
+                self._record_host_identity_diagnostic(detail, response, "console_output_malformed")
+                raise AwsProviderError("console output is malformed", category="host_identity_unavailable")
+            if len(boots) > 1 or len(fingerprints) > 1:
+                reason = ("console_boot_marker_count_invalid" if len(boots) > 1
+                          else "console_fingerprint_count_invalid")
+                self._record_host_identity_diagnostic(detail, response, reason,
+                    boot_count=len(boots), fingerprint_count=len(fingerprints))
+                raise AwsProviderError("authenticated console contains ambiguous boot or fingerprint markers",
+                    category="host_identity_unavailable")
+            if len(boots) == 1 and len(fingerprints) == 1:
+                remaining_identity_budget()
+                break
+            self._record_host_identity_diagnostic(detail, response, "console_markers_incomplete",
+                boot_count=len(boots), fingerprint_count=len(fingerprints))
+            if poll_cutoff[0] is None:
+                raise AwsProviderError("authenticated console lacks one current boot and ED25519 host fingerprint",
+                    category="host_identity_unavailable")
+            remaining = remaining_identity_budget()
+            self.sleeper(min(1.0, remaining))
+        self._record_host_identity_diagnostic(detail, response, "console_identity_validated",
+            boot_count=len(boots), fingerprint_count=len(fingerprints))
         keyscan = self._run(
             f"aws-host-keyscan-{instance_id}",
             ["ssh-keyscan", "-T", "10", "-t", "ed25519", detail["public_ipv4"]],
-            15,
+            bounded_command_timeout(15),
         )
+        remaining_identity_budget()  # A slow keyscan cannot consume time reserved for later work.
         if not _succeeded(keyscan):
             raise AwsProviderError("host keyscan failed", category="host_keyscan", action_id=keyscan.action_id)
         parsed = self._run(
             f"aws-host-key-fingerprint-{instance_id}",
             ["ssh-keygen", "-E", "sha256", "-lf", "-"],
-            10,
+            bounded_command_timeout(10),
             stdin=keyscan.stdout,
         )
+        remaining_identity_budget()  # Recheck after key parsing and before trusting its result.
         if not _succeeded(parsed):
             raise AwsProviderError("candidate host key fingerprint could not be parsed", category="host_keyscan", action_id=parsed.action_id)
         candidates = re.findall(r"SHA256:[A-Za-z0-9+/]+", parsed.stdout)
@@ -1097,11 +1383,111 @@ class AwsProviderDriver:
         if not host_lines:
             raise AwsProviderError("keyscan produced no host key", category="host_keyscan")
         self._write_private(known_hosts, ("\n".join(host_lines) + "\n").encode())
-        trust = {"known_hosts_path": str(known_hosts), "boot_id": boots[0], "fingerprint": fingerprints[0], "account_id": self.settings.account_id, "region": region, "instance_id": instance_id, "console_timestamp": str(timestamp)}
-        self._write_private(private_dir / f"{instance_id}.host-trust.json", json.dumps(trust, sort_keys=True).encode())
+        trust = {"known_hosts_path": str(known_hosts), "boot_id": boots[0], "fingerprint": fingerprints[0], "account_id": self.settings.account_id, "region": region, "instance_id": instance_id, "console_timestamp": str(response.get("Timestamp"))}
+        trust_path = private_dir / f"{instance_id}.host-trust.json"
+        self._write_private(trust_path, json.dumps(trust, sort_keys=True).encode())
+        try:
+            remaining_identity_budget()  # Trust is accepted only before the fixed source-bound cutoff.
+        except AwsProviderError:
+            known_hosts.unlink(missing_ok=True)
+            trust_path.unlink(missing_ok=True)
+            raise
         return trust
 
-    def _verify_observed_instance(self, expected: dict[str, Any], scenario: Any, role: str, run_id: str, deployment_id: str, *, catalog_cache: dict[tuple[str, ...], dict[str, Any]] | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _identity_timestamp(value: Any) -> datetime | None:
+        try:
+            parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                return None
+            return parsed.astimezone(timezone.utc)
+        except (TypeError, ValueError):
+            return None
+
+    def _host_identity_poll_deadline(self) -> float | None:
+        """Return only a monotone-clamped deadline captured by the original create path."""
+        original_stop = self._identity_precreate_deadline
+        original_pair = self._identity_pair_deadline
+        trigger = self._identity_trigger
+        if original_stop is None or original_pair is None or trigger is None:
+            return None
+        mono_before = time.monotonic()
+        utc_now = self.clock().astimezone(timezone.utc)
+        mono_now = time.monotonic()
+        wall_stop = mono_now + (trigger - utc_now).total_seconds() - self.settings.post_provision_workflow_seconds
+        wall_baseline = self._identity_stop_wall_deadline or original_stop
+        clock_tolerance = max(0.05, mono_now - mono_before + 0.005)
+        if wall_stop < wall_baseline - clock_tolerance:
+            raise AwsProviderError("wall clock advanced beyond the original AWS identity deadline mapping",
+                category="host_identity_budget_clock_advanced")
+        if mono_now < mono_before:
+            raise AwsProviderError("monotonic clock moved backwards during AWS identity deadline mapping",
+                category="host_identity_budget_clock_invalid")
+        return min(original_stop, original_pair, wall_stop)
+
+    def _record_host_identity_diagnostic(self, detail: dict[str, Any], response: dict[str, Any],
+                                         reason: str, *, boot_count: int | None = None,
+                                         fingerprint_count: int | None = None) -> None:
+        """Persist bounded safe identity facts and hashes, never console text."""
+        attempt = getattr(self, "_active_attempt", None)
+        deployment = getattr(self, "_active_deployment", None)
+        if attempt is None or deployment is None:
+            return
+        command = next((row for row in reversed(getattr(self, "_active_commands", []))
+                        if row.get("action_id") == "aws-get-console-output---instance-id"), {})
+        output = response.get("Output")
+        if boot_count is None:
+            boot_count = len(re.findall(r"CNB_HOSTKEY_BOOT_ID=([0-9a-f-]{36})", output)) if isinstance(output, str) else None
+        if fingerprint_count is None:
+            fingerprint_count = len(re.findall(r"CNB_ED25519_HOST_FINGERPRINT=(SHA256:[A-Za-z0-9+/]+)", output)) if isinstance(output, str) else None
+
+        def safe_timestamp(value: Any) -> str | None:
+            try:
+                parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                if parsed.tzinfo is None or parsed.utcoffset() is None:
+                    return None
+                return parsed.astimezone(timezone.utc).isoformat()
+            except (TypeError, ValueError):
+                return None
+
+        instance_pattern = r"i-(?:[a-f0-9]{8}|[a-f0-9]{17})"
+        expected_id = detail.get("instance_id")
+        response_id = response.get("InstanceId")
+        allowed_reasons = {
+            "host_identity_mismatch", "console_output_malformed", "aws_api",
+            "aws_api_response", "console_timestamp_invalid", "console_timestamp_precedes_launch",
+            "console_boot_marker_count_invalid", "console_fingerprint_count_invalid",
+            "console_identity_validated", "console_markers_incomplete",
+        }
+        record = {
+            "expected_instance_id": expected_id if isinstance(expected_id, str) and re.fullmatch(instance_pattern, expected_id) else None,
+            "launch_time": safe_timestamp(detail.get("launch_time")),
+            "response_instance_id": response_id if isinstance(response_id, str) and re.fullmatch(instance_pattern, response_id) else None,
+            "response_timestamp": safe_timestamp(response.get("Timestamp")),
+            "stdout_sha256": command.get("diagnostic", {}).get("stdout_sha256"),
+            "stdout_bytes": command.get("diagnostic", {}).get("stdout_bytes"),
+            "boot_marker_count": boot_count,
+            "fingerprint_count": fingerprint_count,
+            "reason": reason if reason in allowed_reasons else "console_response_unavailable",
+        }
+        if len(json.dumps(record, separators=(",", ":")).encode("utf-8")) > 2048:
+            return
+        try:
+            journal = getattr(self, "_active_journal", None)
+            if not isinstance(journal, dict):
+                journal = self._load_journal(attempt, deployment)
+                self._active_journal = journal
+            diagnostics = journal.setdefault("host_identity_diagnostics", [])
+            if len(diagnostics) < 4:
+                diagnostics.append(record)
+            else:
+                journal["host_identity_diagnostics_truncated"] = True
+            self._save_journal(attempt, journal)
+        except Exception:
+            # A failed diagnostic write must never turn an invalid identity into success.
+            return
+
+    def _verify_observed_instance(self, expected: dict[str, Any], scenario: Any, role: str, run_id: str, deployment_id: str) -> dict[str, Any]:
         region = expected["region"]
         caller = self._aws_json("sts", "get-caller-identity", "--region", region, "--output", "json")
         if caller.get("Account") != self.settings.account_id:
@@ -1125,20 +1511,39 @@ class AwsProviderDriver:
             raise AwsProviderError("observed AWS address differs from Terraform output", category="address_mismatch")
         if placement.get("AvailabilityZone") != expected["zone"] or len(networks) != 1:
             raise AwsProviderError("observed AWS zone or one-NIC shape differs", category="topology_mismatch")
-        actual_zone_id = placement.get("AvailabilityZoneId")
-        if not actual_zone_id or actual_zone_id != expected["zone_id"]:
-            raise AwsProviderError("physical AWS zone ID differs from observed instance placement", category="zone_identity_mismatch")
         expected_group = expected.get("placement_group")
         if placement.get("GroupName") != expected_group:
             raise AwsProviderError("observed placement group differs from the selected scenario", category="placement_mismatch")
         if any(network.get("InterfaceType") == "efa" for network in networks):
             raise AwsProviderError("EFA network interfaces are not part of the selected protocol", category="acceleration_mismatch")
+        zone = self._aws_json("ec2", "describe-instance-topology", "--instance-ids", expected["instance_id"], "--region", region, "--output", "json")
+        topology = zone.get("Instances")
+        self._record_topology_diagnostic(expected, zone, topology)
+        if not isinstance(topology, list):
+            raise AwsProviderError("physical AWS zone ID differs from observed instance topology", category="zone_identity_mismatch")
+        if topology:
+            if (len(topology) != 1 or not isinstance(topology[0], dict)
+                    or topology[0].get("ZoneId") != expected["zone_id"]):
+                raise AwsProviderError("physical AWS zone ID differs from observed instance topology", category="zone_identity_mismatch")
+            actual_zone_id = topology[0]["ZoneId"]
+        else:
+            # DescribeInstanceTopology can return no rows for a valid, running instance.
+            # Resolve the physical ID using AWS's account-scoped AZ mapping, bound to
+            # the AvailabilityZone independently observed from DescribeInstances.
+            availability = self._aws_json(
+                "ec2", "describe-availability-zones", "--all-availability-zones",
+                "--region", region, "--output", "json",
+            ).get("AvailabilityZones")
+            if not isinstance(availability, list):
+                raise AwsProviderError("authoritative AWS AZ mapping is unavailable", category="zone_identity_unavailable")
+            matches = [item for item in availability if isinstance(item, dict)
+                       and item.get("ZoneName") == placement.get("AvailabilityZone")]
+            if (len(matches) != 1 or not matches[0].get("ZoneId")
+                    or matches[0].get("ZoneId") != expected["zone_id"]):
+                raise AwsProviderError("physical AWS zone ID differs from authoritative AZ mapping", category="zone_identity_mismatch")
+            actual_zone_id = matches[0]["ZoneId"]
 
-        catalog_cache = {} if catalog_cache is None else catalog_cache
-        image_key = (self.settings.account_id, region, instance["ImageId"])
-        if image_key not in catalog_cache:
-            catalog_cache[image_key] = self._aws_json("ec2", "describe-images", "--image-ids", instance["ImageId"], "--region", region, "--output", "json")
-        images = catalog_cache[image_key].get("Images", [])
+        images = self._aws_json("ec2", "describe-images", "--image-ids", instance["ImageId"], "--region", region, "--output", "json").get("Images", [])
         if len(images) != 1:
             raise AwsProviderError("authenticated DescribeImages did not return exactly one selected image", category="image_identity_unavailable")
         image = images[0]
@@ -1166,10 +1571,7 @@ class AwsProviderDriver:
         if len(volumes) != 1 or volumes[0].get("Size") != 32 or volumes[0].get("VolumeType") != "gp3":
             raise AwsProviderError("root disk must be one 32 GiB gp3 volume", category="disk_mismatch")
 
-        type_key = (self.settings.account_id, region, "m7i.xlarge")
-        if type_key not in catalog_cache:
-            catalog_cache[type_key] = self._aws_json("ec2", "describe-instance-types", "--instance-types", "m7i.xlarge", "--region", region, "--output", "json")
-        types = catalog_cache[type_key].get("InstanceTypes", [])
+        types = self._aws_json("ec2", "describe-instance-types", "--instance-types", "m7i.xlarge", "--region", region, "--output", "json").get("InstanceTypes", [])
         if len(types) != 1:
             raise AwsProviderError("DescribeInstanceTypes did not return m7i.xlarge", category="shape_metadata_unavailable")
         type_data = types[0]
@@ -1202,6 +1604,77 @@ class AwsProviderDriver:
             "scenario": str(scenario),
         }
 
+    def _record_topology_diagnostic(self, expected: dict[str, Any], response: dict[str, Any],
+                                    topology: Any) -> None:
+        """Persist bounded identity/count/type facts without retaining provider output."""
+        attempt = getattr(self, "_active_attempt", None)
+        deployment = getattr(self, "_active_deployment", None)
+        if attempt is None or deployment is None:
+            return
+        allowed_fields = ("InstanceId", "ZoneId", "InstanceType", "GroupName",
+                          "AvailabilityZone", "NetworkNodes", "CapacityBlockId")
+        allowed_response_fields = {"Instances", "NextToken", "nextToken"}
+        instance_id_pattern = r"i-(?:[a-f0-9]{8}|[a-f0-9]{17})"
+        zone_id_pattern = r"[a-z]{3}[0-9]-az[0-9]+"
+        def safe_identifier(value: Any, pattern: str) -> tuple[str | None, bool]:
+            if isinstance(value, str) and re.fullmatch(pattern, value):
+                return value, True
+            return None, False
+
+        rows = topology if isinstance(topology, list) else []
+        observations = []
+        for row in rows[:2]:
+            if not isinstance(row, dict):
+                observations.append({"row_type": type(row).__name__})
+                continue
+            instance_id, zone_id = row.get("InstanceId"), row.get("ZoneId")
+            safe_instance_id, instance_id_valid = safe_identifier(instance_id, instance_id_pattern)
+            safe_zone_id, zone_id_valid = safe_identifier(zone_id, zone_id_pattern)
+            observations.append({
+                "instance_id": safe_instance_id,
+                "instance_id_valid": instance_id_valid,
+                "zone_id": safe_zone_id,
+                "zone_id_valid": zone_id_valid,
+                "field_types": {key: type(row[key]).__name__ for key in allowed_fields if key in row},
+                "unexpected_field_count": sum(key not in allowed_fields for key in row),
+            })
+        expected_instance_id, expected_instance_id_valid = safe_identifier(
+            expected.get("instance_id"), instance_id_pattern)
+        expected_zone_id, expected_zone_id_valid = safe_identifier(expected.get("zone_id"), zone_id_pattern)
+        response_keys = [key for key in response if isinstance(key, str)]
+        record = {
+            "expected_instance_id": expected_instance_id,
+            "expected_instance_id_valid": expected_instance_id_valid,
+            "expected_zone_id": expected_zone_id,
+            "expected_zone_id_valid": expected_zone_id_valid,
+            "response_type": "dict",
+            "response_fields": sorted(key for key in response_keys if key in allowed_response_fields),
+            "unexpected_response_field_count": sum(key not in allowed_response_fields for key in response_keys),
+            "instances_type": type(response.get("Instances")).__name__,
+            "instance_count": len(rows) if isinstance(topology, list) else None,
+            "instances_truncated": len(rows) > 2 if isinstance(topology, list) else False,
+            "next_token_present": bool(response.get("NextToken") or response.get("nextToken")),
+            "observations": observations,
+        }
+        if len(json.dumps(record, separators=(",", ":")).encode("utf-8")) > 4096:
+            record["observations"] = []
+            record["observations_truncated"] = True
+        try:
+            journal = getattr(self, "_active_journal", None)
+            if not isinstance(journal, dict):
+                journal = self._load_journal(attempt, deployment)
+                self._active_journal = journal
+            diagnostics = journal.setdefault("topology_diagnostics", [])
+            if len(diagnostics) >= 4:
+                journal["topology_diagnostics_truncated"] = True
+                self._save_journal(attempt, journal)
+                return
+            diagnostics.append(record)
+            self._save_journal(attempt, journal)
+        except Exception:
+            # Diagnostics do not change topology acceptance or provisioning outcome.
+            return
+
     def _attempt_dir_for_details(self, _details: dict[str, Any]) -> Path:
         # _normalize_output has already created the deployment attempt directory. Resolve the
         # currently active attempt from the driver's single-call context set by provision().
@@ -1210,7 +1683,9 @@ class AwsProviderDriver:
             raise AwsProviderError("host trust has no active attempt context", category="host_identity_unavailable")
         return path
 
-    def _inventory_region(self, deployment: ProviderDeploymentInput, region: str, failures: list[FailureEvidence]) -> dict[str, Any]:
+    def _inventory_region(self, deployment: ProviderDeploymentInput, region: str,
+                          failures: list[FailureEvidence], *,
+                          known_resource_ids: dict[str, Any] | None = None) -> dict[str, Any]:
         filters = ["--filters", f"Name=tag:cnb_run_id,Values={deployment.run_id}", f"Name=tag:cnb_deployment_id,Values={deployment.deployment_id}", "--region", region, "--output", "json"]
         queries = {
             "instances": ["ec2", "describe-instances", *filters],
@@ -1235,7 +1710,8 @@ class AwsProviderDriver:
         }
         entries: dict[str, Any] = {}
         complete = True
-        known = self._load_journal(self._attempt_dir(deployment), deployment).get("known_resource_ids", {})
+        known = (self._load_journal(self._attempt_dir(deployment), deployment).get("known_resource_ids", {})
+                 if known_resource_ids is None else known_resource_ids)
         for name, argv in queries.items():
             try:
                 data = self._aws_json(*argv)
@@ -1262,7 +1738,10 @@ class AwsProviderDriver:
         if known_remaining:
             complete = False
             entries["known_ids"] = known_remaining
-        return {"complete": complete, "remaining": _remaining_inventory(entries), "resources": entries}
+        return {"complete": complete, "remaining": _remaining_inventory(entries), "resources": entries,
+                "observed_at_utc": self.clock().astimezone(timezone.utc).isoformat(),
+                "scope": {"account_id": self.settings.account_id, "region": region, "run_id": deployment.run_id,
+                          "deployment_id": deployment.deployment_id}}
 
     def _verify_known_resource_ids(self, known: dict[str, Any], region: str, failures: list[FailureEvidence]) -> dict[str, Any]:
         remaining: dict[str, Any] = {}
@@ -1365,6 +1844,18 @@ class AwsProviderDriver:
     def _failed_cleanup(self, inventory: dict[str, Any], secondary: list[FailureEvidence], primary: FailureEvidence | None, failure: FailureEvidence, deployment: ProviderDeploymentInput) -> AwsCleanupResult:
         journal = self._load_journal(self._attempt_dir(deployment), deployment)
         expiry = self._expiry_from_journal(deployment, journal)
+        timing = dict(journal.get("cleanup_acceptance_timing", {}))
+        if timing.get("status") not in {"late", "unknown"}:
+            final_phase_deadline = (self._cleanup_acceptance_deadlines[-1]
+                if self._cleanup_acceptance_deadlines else None)
+            timing["status"] = ("late" if final_phase_deadline is not None
+                and self.clock().astimezone(timezone.utc) >= final_phase_deadline
+                else "within_deadline")
+        if self._cleanup_acceptance_deadlines:
+            timing["routine_deadline_utc"] = self._cleanup_acceptance_deadlines[0].isoformat()
+            if len(self._cleanup_acceptance_deadlines) > 1:
+                timing["absence_deadline_utc"] = self._cleanup_acceptance_deadlines[-1].isoformat()
+        journal["cleanup_acceptance_timing"] = timing
         journal["cleanup_state"] = "failed"
         journal["last_cleanup_inventory"] = inventory
         journal["cleanup_attempted_at"] = self.clock().astimezone(timezone.utc).isoformat()
@@ -1378,7 +1869,7 @@ class AwsProviderDriver:
         return AwsCleanupResult(
             cleanup_state=CleanupState.FAILED,
             cleanup_failure=failure,
-            inventory=StructuredEvidence(value={"regions": inventory, "complete": False}),
+            inventory=StructuredEvidence(value={"regions": inventory, "cleanup_timing": timing, "complete": False}),
             expiry=Evidence[ExpiryEvidence](value=expiry) if expiry else Evidence[ExpiryEvidence](unavailable_reason="expiry registration not available"),
             primary_failure=primary,
             secondary_failures=secondary,
@@ -1389,11 +1880,31 @@ class AwsProviderDriver:
         actual = ((deployment.vm_a.region, deployment.vm_b.region), (deployment.vm_a.zone, deployment.vm_b.zone))
         if actual not in ALLOWED_SCENARIO_LOCALITIES.get(scenario, set()) or any(REGION_FOR_ZONE.get(zone) != region for region, zone in zip(*actual)):
             raise AwsProviderError(f"AWS scenario region/zone combination is unsupported: {actual}", category="scenario_mismatch")
-        if "eu-north-1" in actual[0] and not (
-            scenario == "same_zone" and deployment.mode == "acceptance"
-            and deployment.context == "failure_check" and deployment.experiment_id == "EXP-900"
-        ):
-            raise AwsProviderError("Stockholm is limited to the reviewed EXP-900 acceptance check", category="scenario_mismatch")
+        research_identity = ((scenario == "same_zone" and deployment.experiment_id == "EXP-001")
+                             or (scenario == "placement_optimization" and deployment.experiment_id == "EXP-003"))
+        acceptance_identity = ((scenario == "same_zone" and deployment.experiment_id == "EXP-903")
+                               or (scenario == "placement_optimization" and deployment.experiment_id == "EXP-003"))
+        if ((research_identity and deployment.mode in {"short_study", "calibration", "diagnostic_day"})
+                or (acceptance_identity and deployment.mode == "acceptance" and deployment.context == "standard")):
+            expected = (("eu-north-1", "eu-north-1"), ("eu-north-1a", "eu-north-1a"))
+            if actual != expected:
+                raise AwsProviderError("primary S1/S3 cannot fall back from Stockholm without a reviewed region-specific exception", category="scenario_mismatch")
+        if "eu-north-1" in actual[0]:
+            research = (deployment.mode in {"short_study", "calibration", "diagnostic_day"}
+                        and deployment.context == "standard"
+                        and ((scenario == "same_zone" and deployment.experiment_id == "EXP-001")
+                             or (scenario == "placement_optimization" and deployment.experiment_id == "EXP-003")))
+            replacement = (deployment.mode == "short_study" and deployment.context == "replacement"
+                           and ((scenario == "same_zone" and deployment.experiment_id == "EXP-001")
+                                or (scenario == "placement_optimization" and deployment.experiment_id == "EXP-003"))
+                           and deployment.replaces_run_id is not None
+                           and deployment.replaces_run_id.endswith("-aws"))
+            acceptance = (deployment.mode == "acceptance"
+                          and ((scenario == "same_zone" and deployment.experiment_id == "EXP-900" and deployment.context == "failure_check")
+                               or (scenario == "same_zone" and deployment.experiment_id == "EXP-903" and deployment.context == "standard")
+                               or (scenario == "placement_optimization" and deployment.experiment_id == "EXP-003" and deployment.context == "standard")))
+            if not (research or replacement or acceptance):
+                raise AwsProviderError("Stockholm locality is outside the registered S1/S3 research or acceptance scope", category="scenario_mismatch")
         return list(dict.fromkeys(actual[0]))
 
     def _deployment_scope(self, deployment: ProviderDeploymentInput) -> dict[str, Any]:
@@ -1478,15 +1989,29 @@ class AwsProviderDriver:
 
     def _run(self, action_id: str, argv: list[str], timeout: int, *, cwd: Path | None = None, stdin: str | None = None) -> CommandResult:
         registration_action = action_id.startswith(("aws-expiry-start-", "aws-expiry-recover-", "aws-expiry-confirm-")) and "-cancel-" not in action_id
-        if self._registration_deadline is not None and (registration_action or action_id.startswith("aws-safety-apply-")):
+        reviewed_safety = (action_id.startswith("aws-safety-apply-")
+            and self.settings.plan_review_timeout_seconds > 0
+            and self._registration_review_deadline is not None)
+        if self._registration_deadline is not None and (registration_action or
+                (action_id.startswith("aws-safety-apply-") and not reviewed_safety)):
             remaining = int(self._registration_deadline - time.monotonic())
             if remaining <= 0:
                 raise AwsProviderError("AWS expiry registration exceeded its absolute deadline", category="expiry_registration_timeout", action_id=action_id)
             timeout = min(timeout, remaining)
-        if self._cleanup_deadline is not None and action_id.startswith("aws-expiry-"):
+        if (self.settings.workflow_profile is not None
+                and self.settings.plan_review_timeout_seconds > 0
+                and registration_action):
+            timeout = min(timeout, self.settings.command_timeout_seconds)
+        if reviewed_safety:
+            remaining = int(self._registration_review_deadline - time.monotonic())
+            if remaining <= 0:
+                raise AwsProviderError("AWS protection review exceeded its original registration-stage deadline",
+                    category="expiry_registration_timeout", action_id=action_id)
+            timeout = min(timeout, remaining)
+        if self._cleanup_deadline is not None:
             remaining = int(self._cleanup_deadline - time.monotonic())
             if remaining <= 0:
-                raise AwsProviderError("AWS expiry cleanup exceeded its bounded deadline", category="expiry_cleanup_timeout", action_id=action_id)
+                raise AwsProviderError("AWS cleanup exceeded its original bounded deadline", category="expiry_cleanup_timeout", action_id=action_id)
             timeout = min(timeout, remaining)
         if self._precreate_deadline is not None and action_id == "aws-pair-apply":
             remaining = int(self._precreate_deadline - time.monotonic())
@@ -1505,7 +2030,9 @@ class AwsProviderDriver:
             stdin=stdin,
             environment_classification="contains_secret_references" if self.settings.authentication_reference else "none",
         )
-        initialize_terraform(self.runner, request, self._initialized_terraform)
+        initialization_request = request.model_copy(update={"timeout_seconds": min(
+            timeout, self.settings.command_timeout_seconds)})
+        initialize_terraform(self.runner, initialization_request, self._initialized_terraform)
         remaining_after_init = command_deadline - time.monotonic()
         if remaining_after_init <= 0:
             raise AwsProviderError("original command deadline elapsed during private Terraform initialization", category="cap_insufficient", action_id=action_id)
@@ -1524,6 +2051,12 @@ class AwsProviderDriver:
                 "exit_code": result.exit_code,
                 "redactions_applied": bool(result.redactions),
             }
+            if action_id == "aws-get-console-output---instance-id":
+                console_bytes = result.stdout.encode("utf-8")
+                record["diagnostic"] = {
+                    "stdout_sha256": hashlib.sha256(console_bytes).hexdigest(),
+                    "stdout_bytes": len(console_bytes),
+                }
             if action_id.startswith(("aws-expiry-start-", "aws-expiry-recover-", "aws-expiry-confirm-")):
                 diagnostic = {}
                 for field in ("stdout", "stderr"):
@@ -1548,12 +2081,17 @@ class AwsProviderDriver:
             return result
         if "apply" in request.argv and any(a.startswith("-chdir=") for a in request.argv):
             from ..terraform_plan import reviewed_apply
-            return reviewed_apply(request, execute, review_seconds=self.settings.plan_review_timeout_seconds)
+            return reviewed_apply(request, execute, review_seconds=self.settings.plan_review_timeout_seconds,
+                command_timeout_seconds=self.settings.command_timeout_seconds,
+                review_admission_path=self.settings.plan_review_admission_path,
+                machine_authority=(self.settings.week_plan_authority
+                    or self.settings.acceptance_plan_authority))
         return execute(request)
 
-    def _aws_json(self, *argv: str) -> dict[str, Any]:
+    def _aws_json(self, *argv: str, timeout: int | None = None) -> dict[str, Any]:
         action_id = "aws-" + "-".join(argv[1:3]).replace("_", "-")
-        result = self._run(action_id, [self.settings.aws_cli, *argv], self.settings.command_timeout_seconds)
+        result = self._run(action_id, [self.settings.aws_cli, *argv],
+            timeout if timeout is not None else self.settings.command_timeout_seconds)
         if not _succeeded(result):
             error_match = re.search(r"\(?(Invalid(?:InstanceID|Volume|NetworkInterfaceID)\.NotFound)\)?", result.stderr)
             region_match = re.search(r"--region\s+([a-z0-9-]+)", " ".join(argv))
@@ -1698,15 +2236,8 @@ def _validate_terminal_execution(execution: dict[str, Any], execution_id: str, r
     if status not in TERMINAL_AUTOMATION_STATES | {"Pending", "InProgress"} or step_status not in {"Pending", "InProgress", "Success", "Cancelled", "TimedOut", "Failed"}:
         raise AwsProviderError(f"terminal expiry status evidence is malformed in {region}", category="expiry_terminal_step")
     stop_status = stop[0].get("StepStatus") if stop else None
-    active_sleep = (status == "InProgress" and step_status == "InProgress"
-        and execution.get("CurrentStepName") == "waitUntilExpiry"
-        and execution.get("CurrentAction") == "aws:sleep")
-    cancelled_sleep = (status == "Cancelled" and step_status == "Cancelled")
-    pending_uninitialized_stop = ((active_sleep or cancelled_sleep) and stop_status == "Pending"
-        and stop[0].get("Inputs") == {}) if stop else False
-    if stop and (stop[0].get("Action") != "aws:executeScript"
-            or (not pending_uninitialized_stop
-                and not _expiry_stop_inputs_match(stop[0], parameters, region))):
+    stop_unstarted_placeholder = bool(stop) and stop[0].get("StepStatus") in {"Pending", "Cancelled"} and stop[0].get("Inputs") == {}
+    if stop and (stop[0].get("Action") != "aws:executeScript" or not (stop_unstarted_placeholder or _expiry_stop_inputs_match(stop[0], parameters, region))):
         raise AwsProviderError(f"terminal expiry stop step identity differs in {region}", category="expiry_terminal_step")
     if stop and stop_status not in {"Pending", "InProgress", "Success", "Cancelled", "TimedOut", "Failed"}:
         raise AwsProviderError(f"terminal expiry stop status is malformed in {region}", category="expiry_terminal_step")
@@ -1718,8 +2249,7 @@ def _validate_terminal_execution(execution: dict[str, Any], execution_id: str, r
         if step_status == "Success":
             if not stop or stop_status not in {"Pending", "InProgress"} or execution.get("CurrentStepName") != "discoverAndStopOwnedInstances" or execution.get("CurrentAction") != "aws:executeScript":
                 raise AwsProviderError(f"active expiry stop-step evidence conflicts in {region}", category="expiry_terminal_step")
-        elif step_status != "InProgress" or (stop and not pending_uninitialized_stop
-                and stop_status != "Pending") or execution.get("CurrentStepName") != "waitUntilExpiry" or execution.get("CurrentAction") != "aws:sleep":
+        elif step_status != "InProgress" or (stop and not (stop_status == "Pending" and stop_unstarted_placeholder)) or execution.get("CurrentStepName") != "waitUntilExpiry" or execution.get("CurrentAction") != "aws:sleep":
             raise AwsProviderError(f"active expiry sleep-step evidence conflicts in {region}", category="expiry_terminal_step")
     elif status in {"Failed", "TimedOut"}:
         if not (step_status in {"Failed", "TimedOut"} or stop_status in {"Failed", "TimedOut"}):

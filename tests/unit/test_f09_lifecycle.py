@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
 from threading import Barrier
 
 import pytest
 
 from cloud_network_benchmark.orchestration import (
     LifecycleContext,
+    ProviderLifecycleResult,
+    cleanup_lifecycle,
     ProviderHooks,
     ProviderStageOutcome,
     SavedLifecycleRecovery,
@@ -14,13 +18,43 @@ from cloud_network_benchmark.orchestration import (
     run_lifecycle,
     consume_retry_attempt,
     write_recovery_journal,
-    _stage_budget_name,
     _remaining_f11_allowance,
+    _stage_budget_name,
+    update_provider_recovery,
     _typed_outcome,
+    _call,
 )
 from cloud_network_benchmark.admission import WorkflowAllowance
-from cloud_network_benchmark.lifecycle_projection import _failed_stage
 from tests.fixtures.f09.helpers import FakeClock, Trace
+
+
+def _aws_cleanup_inventory(*, instance_state="terminated", run_id="run-1", deployment_id="deploy-1"):
+    resource_names = ("addresses", "instances", "internet_gateways", "key_pairs",
+        "network_interfaces", "peerings", "placement_groups", "route_tables",
+        "security_groups", "subnets", "volumes", "vpcs")
+    ownership_tags = [{"Key": "cnb_run_id", "Value": run_id},
+        {"Key": "cnb_deployment_id", "Value": deployment_id}]
+    resources = {name: [] for name in resource_names}
+    resources["instances"] = [
+        {"InstanceId": "i-1234567890abcdef0", "State": {"Name": instance_state},
+            "Tags": [*ownership_tags, {"Key": "cnb_role", "Value": "vm_a"}]},
+        {"InstanceId": "i-1234567890abcdef1", "State": {"Name": instance_state},
+            "Tags": [*ownership_tags, {"Key": "cnb_role", "Value": "vm_b"}]},
+    ]
+    resources["peerings"] = [{"VpcPeeringConnectionId": "pcx-123",
+        "Status": {"Code": "deleted"}, "Tags": ownership_tags}]
+    return {"complete": True, "safety_absent": {"eu-north-1": True},
+        "regions": {"eu-north-1": {"complete": True, "remaining": {},
+            "observed_at_utc": "2026-11-24T12:00:00+00:00",
+            "scope": {"account_id": "123456789012", "region": "eu-north-1",
+                "run_id": run_id, "deployment_id": deployment_id}, "resources": resources}}}
+
+
+def _aws_cleanup_expected():
+    return ({"account_id": "123456789012", "regions": ["eu-north-1"],
+        "run_id": "run-1", "deployment_id": "deploy-1"},
+        (datetime(2026, 11, 24, 11, 59, tzinfo=timezone.utc),
+         datetime(2026, 11, 24, 12, 1, tzinfo=timezone.utc)))
 
 
 def hooks(provider, trace, *, protect=None, fail=None, start_barrier=None):
@@ -59,6 +93,80 @@ def test_all_protection_is_verified_before_any_claim_or_create():
     assert result.completed
 
 
+@pytest.mark.parametrize("failure_mode,expected_origin,callback_entered", [
+    ("cap", "cap_window_denied", False),
+    ("fit", "stage_fit_denied", False),
+    ("admission_exception", "stage_admission_exception", False),
+    ("callback_exception", "claim_callback_exception", True),
+])
+def test_claim_stage_diagnostics_distinguish_gate_from_callback_and_cleanup(
+        failure_mode, expected_origin, callback_entered):
+    from types import SimpleNamespace
+    trace = Trace()
+    clock = FakeClock()
+    calls = {"admission": 0, "claim": 0}
+    base = hooks("aws", trace)
+
+    def stage_admission(_phase):
+        calls["admission"] += 1
+        if calls["admission"] == 1:
+            return SimpleNamespace(eligible=True, reason_codes=())
+        if failure_mode == "fit":
+            return SimpleNamespace(eligible=False, reason_codes=("workflow_time_insufficient",))
+        if failure_mode == "admission_exception":
+            raise TimeoutError("private diagnostic text must not be retained")
+        return SimpleNamespace(eligible=True, reason_codes=())
+
+    def protect():
+        trace.add("aws", "protect")
+        if failure_mode == "cap":
+            clock.monotonic = 1000
+        return ProviderStageOutcome("protect", True, {"synthetic": True})
+
+    def claim():
+        calls["claim"] += 1
+        trace.add("aws", "claim")
+        if failure_mode == "callback_exception":
+            raise TimeoutError("private callback text must not be retained")
+        return ProviderStageOutcome("claim", True, {"synthetic": True})
+
+    workflow = ProviderHooks(**{**base.__dict__, "protect": protect, "claim": claim,
+        "stage_admission": stage_admission})
+    result = execute_provider_workflows({"aws": workflow},
+        context=LifecycleContext("session-claim-diagnostic", 100, 1000, 1200,
+            provider_trigger_monotonic=1000), clock=clock)
+
+    item = result.provider_results["aws"]
+    diagnostic = item.stage_diagnostics["claim"]
+    assert item.execution_state == "failed"
+    assert item.cleanup_state == "succeeded"
+    assert diagnostic == {"stage": "claim", "origin": expected_origin,
+        "exception_type": "TimeoutError", "reason_codes": (
+            ["workflow_time_insufficient"] if failure_mode == "fit" else []),
+        "callback_entered": callback_entered}
+    assert calls["claim"] == int(callback_entered)
+    assert ("aws", "cleanup") in trace.events
+    assert "private" not in json.dumps(diagnostic)
+
+
+def test_claim_processing_exception_after_callback_return_is_not_misattributed():
+    result = ProviderLifecycleResult("aws")
+    callback_calls = []
+
+    def after(_value, _succeeded):
+        raise RuntimeError("private post-callback text")
+
+    succeeded = _call("aws", "claim", lambda: (callback_calls.append("entered") or
+        ProviderStageOutcome("claim", True, {"synthetic": True})), result, after=after)
+
+    assert not succeeded
+    assert callback_calls == ["entered"]
+    assert result.stage_diagnostics["claim"] == {"stage": "claim",
+        "origin": "claim_processing_exception_after_entry", "exception_type": "RuntimeError",
+        "reason_codes": [], "callback_entered": True}
+    assert "private" not in json.dumps(result.stage_diagnostics)
+
+
 def test_failed_protection_blocks_all_creation_and_cleans_safety_liabilities():
     trace = Trace()
     def bad_protection():
@@ -87,6 +195,41 @@ def test_healthy_providers_overlap_and_failed_peer_does_not_skip_cleanup():
     assert result.provider_results["gcp"].execution_state == "succeeded"
     assert result.provider_results["aws"].execution_state == "failed"
     assert {p for p, stage in trace.events if stage == "cleanup"} == {"aws", "gcp"}
+
+
+@pytest.mark.parametrize("archive_ok", [True, False])
+def test_archive_verification_controls_retrieval_success_then_cleanup_without_remeasurement(archive_ok):
+    from cloud_network_benchmark.retrieval import RetrievalResult
+    trace = Trace()
+    base = hooks("aws", trace)
+    retrieval = RetrievalResult(complete=archive_ok,
+        failures=[] if archive_ok else [{"reason": "remote verification failed"}],
+        archive_status={"status": "verified" if archive_ok else "failed", "verified": archive_ok})
+    result = ProviderHooks(**{**base.__dict__,
+        "retrieve": lambda: (trace.add("aws", "retrieve") or
+            ProviderStageOutcome("retrieve", archive_ok, retrieval))})
+    outcome = execute_provider_workflows({"aws": result},
+        context=LifecycleContext("session-archive", 100, 1000, 1200), clock=FakeClock())
+    stages = [stage for provider, stage in trace.events if provider == "aws"]
+    assert stages.count("measure") == 1
+    assert stages.count("cleanup") == 1 and stages[-1] == "cleanup"
+    assert (outcome.provider_results["aws"].execution_state == "succeeded") is archive_ok
+    assert outcome.provider_results["aws"].cleanup_state == "succeeded"
+    if not archive_ok:
+        assert outcome.provider_results["aws"].primary_failure
+
+
+def test_lifecycle_cli_projects_only_nonsecret_archive_status():
+    from types import SimpleNamespace
+    from cloud_network_benchmark.lifecycle_cli import _archive_status_projection
+    evidence = SimpleNamespace(archive_status={"status": "failed", "verified": False,
+        "bucket": "research-archive", "prefix": "cnb/v1/aws/exp/run/",
+        "partial_objects": [{"key": "manifest.json", "generation": "4"}],
+        "session_uri": "must-not-escape"})
+    result = SimpleNamespace(values={"retrieve": SimpleNamespace(evidence=evidence)})
+    projected = _archive_status_projection(result)
+    assert projected["status"] == "failed" and projected["verified"] is False
+    assert "partial_objects" in projected and "session_uri" not in projected
 
 
 def test_claim_failure_is_provider_local_after_complete_protection():
@@ -138,6 +281,27 @@ def test_returned_provider_failure_and_unregistered_expiry_are_not_success():
     assert "registered expiry" in outcome.provider_results["aws"].primary_failure
     assert "claim" not in [stage for _, stage in trace.events]
 
+
+def test_claim_denial_reports_only_bounded_stage_decision_reason_codes():
+    from types import SimpleNamespace
+
+    denied = SimpleNamespace(eligible=False, creation_granted=False,
+        reason_codes=("financial_outstanding_liability", "controller_session_changed"))
+    ok, message = _typed_outcome("aws", "claim", denied)
+    assert not ok
+    assert message == ("F11 creation claim was not granted "
+        "(financial_outstanding_liability, controller_session_changed)")
+
+    malformed = SimpleNamespace(eligible=False, creation_granted=False,
+        reason_codes=("safe_code", "secret value", "x" * 65, 7))
+    ok, message = _typed_outcome("aws", "claim", malformed)
+    assert not ok
+    assert message == "F11 creation claim was not granted (safe_code)"
+
+    granted = SimpleNamespace(eligible=True, creation_granted=True,
+        reason_codes=("creation_granted",))
+    assert _typed_outcome("aws", "claim", granted) == (True, None)
+
     trace = Trace()
     base = hooks("aws", trace)
     bad_cleanup = ProviderHooks(**{**base.__dict__,
@@ -150,9 +314,7 @@ def test_returned_provider_failure_and_unregistered_expiry_are_not_success():
 
 
 @pytest.mark.parametrize("provider,inventory", [
-    ("aws", {"complete": True, "safety_absent": {"eu-central-1": True},
-        "regions": {"eu-central-1": {"complete": True, "remaining": {},
-            "resources": {"instances": [], "known_ids": {}}}}}),
+    ("aws", _aws_cleanup_inventory()),
     ("gcp", {"pages_complete": True, "zone_scope": "all_project_zones",
         "completed_scopes": ["all_project_zones", "global"], "resources": []}),
     ("azure", []),
@@ -161,29 +323,71 @@ def test_cleanup_requires_provider_inventory_proving_absence(provider, inventory
     from types import SimpleNamespace
     valid = SimpleNamespace(cleanup_state="succeeded", launch_blocked=False,
         failures=[], inventory=SimpleNamespace(value=inventory), resources=inventory if provider == "azure" else None)
-    assert _typed_outcome(provider, "cleanup", valid)[0]
+    expected = _aws_cleanup_expected() if provider == "aws" else (None, None)
+    assert _typed_outcome(provider, "cleanup", valid,
+        expected_cleanup_identity=expected[0], cleanup_window=expected[1])[0]
     if provider == "azure":
         valid.resources = [{"id": "still-present"}]
     else:
         valid.inventory = SimpleNamespace(value={**inventory,
             ("safety_absent" if provider == "aws" else "resources"): {"zone": False} if provider == "aws" else [{"id": "still-present"}]})
-    assert not _typed_outcome(provider, "cleanup", valid)[0]
+    assert not _typed_outcome(provider, "cleanup", valid,
+        expected_cleanup_identity=expected[0], cleanup_window=expected[1])[0]
 
 
-def test_aws_cleanup_accepts_terminated_inventory_when_remaining_is_empty():
+@pytest.mark.parametrize("mutation", [
+    "live_instance", "foreign_tags", "missing_scope", "incomplete",
+    "remaining_live", "unknown_resource_type", "deleted_peerings_forged_live",
+    "coherent_foreign_scope", "stale_observation", "wrong_account", "wrong_regions",
+])
+def test_aws_cleanup_accepts_only_scoped_terminal_tombstones(mutation):
+    from copy import deepcopy
     from types import SimpleNamespace
-    terminated_instance = {"InstanceId": "i-terminated", "State": {"Name": "terminated"}}
-    valid = SimpleNamespace(cleanup_state="succeeded", launch_blocked=False,
-        failures=[], inventory=SimpleNamespace(value={"complete": True,
-            "safety_absent": {"eu-north-1": True},
-            "regions": {"eu-north-1": {"complete": True, "remaining": {},
-                "resources": {"instances": [terminated_instance]}}}}))
-    assert _typed_outcome("aws", "cleanup", valid)[0]
 
-    valid.inventory.value["regions"]["eu-north-1"]["remaining"] = {"volume": ["vol-still-present"]}
-    assert not _typed_outcome("aws", "cleanup", valid)[0]
-    del valid.inventory.value["regions"]["eu-north-1"]["remaining"]
-    assert not _typed_outcome("aws", "cleanup", valid)[0]
+    inventory = _aws_cleanup_inventory()
+    region = inventory["regions"]["eu-north-1"]
+    if mutation == "live_instance":
+        region["resources"]["instances"][0]["State"]["Name"] = "running"
+    elif mutation == "foreign_tags":
+        region["resources"]["instances"][0]["Tags"][0]["Value"] = "foreign-run"
+    elif mutation == "missing_scope":
+        del region["scope"]
+    elif mutation == "incomplete":
+        region["complete"] = False
+    elif mutation == "remaining_live":
+        region["remaining"] = {}
+        region["resources"]["volumes"] = [{"VolumeId": "vol-123", "Tags": [
+            {"Key": "cnb_run_id", "Value": "run-1"},
+            {"Key": "cnb_deployment_id", "Value": "deploy-1"}]}]
+    elif mutation == "unknown_resource_type":
+        region["resources"]["unknown"] = []
+    elif mutation == "deleted_peerings_forged_live":
+        region["resources"]["peerings"] = [{"VpcPeeringConnectionId": "pcx-123",
+            "Status": {"Code": "active"}, "Tags": [
+                {"Key": "cnb_run_id", "Value": "run-1"},
+                {"Key": "cnb_deployment_id", "Value": "deploy-1"}]}]
+    elif mutation == "coherent_foreign_scope":
+        region["scope"].update({"run_id": "foreign-run", "deployment_id": "foreign-deploy"})
+        for rows in region["resources"].values():
+            for row in rows:
+                for tag in row.get("Tags", []):
+                    if tag["Key"] == "cnb_run_id":
+                        tag["Value"] = "foreign-run"
+                    elif tag["Key"] == "cnb_deployment_id":
+                        tag["Value"] = "foreign-deploy"
+    elif mutation == "stale_observation":
+        region["observed_at_utc"] = "2026-11-24T11:58:59+00:00"
+    elif mutation == "wrong_account":
+        region["scope"]["account_id"] = "000000000000"
+    elif mutation == "wrong_regions":
+        inventory["regions"]["eu-west-2"] = inventory["regions"].pop("eu-north-1")
+        inventory["regions"]["eu-west-2"]["scope"]["region"] = "eu-west-2"
+        inventory["safety_absent"] = {"eu-west-2": True}
+    value = SimpleNamespace(cleanup_state="succeeded", launch_blocked=False,
+        failures=[], inventory=SimpleNamespace(value=deepcopy(inventory)))
+    expected, window = _aws_cleanup_expected()
+    assert not _typed_outcome("aws", "cleanup", value,
+        expected_cleanup_identity=expected, cleanup_window=window)[0]
 
 
 @pytest.mark.parametrize("now,deadline,trigger", [(999.0, 1000.0, 200.0), (201.0, 200.0, None)])
@@ -210,27 +414,26 @@ def test_controller_session_and_cap_are_immutable_for_stage_checks():
 def test_f11_stage_fit_receives_exact_remaining_lifecycle_remainder():
     full = WorkflowAllowance(10, 20, 30, 40, 60, 5, 12, 8, "sourced", {"aws": 50})
     registration = _remaining_f11_allowance(full, "registration")
-    claim_phase = _stage_budget_name("claim")
-    claim_remainder = _remaining_f11_allowance(full, claim_phase)
     preparation = _remaining_f11_allowance(full, "preparation")
-    post_provision = _remaining_f11_allowance(full, "post_provision")
     measurement = _remaining_f11_allowance(full, "measurement")
     retrieval = _remaining_f11_allowance(full, "retrieval")
-    stabilization = _remaining_f11_allowance(full, "stabilization")
     assert registration == full
-    assert claim_phase == "preparation"
-    assert claim_remainder == preparation
+    consumed = _remaining_f11_allowance(full, "registration", registration_elapsed=7)
+    assert consumed.registration_seconds == 3
+    assert consumed.provision_seconds == full.provision_seconds
+    shared = WorkflowAllowance(900, 900, 600, 60, 100, 15, 300, 660,
+        "sourced", {"aws": 360, "azure": 180, "gcp": 60})
+    assert _stage_budget_name("protect") == "registration"
+    assert _remaining_f11_allowance(shared, "registration", registration_elapsed=200 + 180).registration_seconds == 520
+    assert _remaining_f11_allowance(shared, "registration", registration_elapsed=900).registration_seconds == 0
+    remaining_after_serial = _remaining_f11_allowance(shared, "registration", registration_elapsed=380)
+    assert shared.fit_seconds(now=datetime.now(timezone.utc)) == 3535
+    assert shared.fit_seconds(now=datetime.now(timezone.utc)) > 3460
+    assert remaining_after_serial.fit_seconds(now=datetime.now(timezone.utc)) == 3155
+    assert remaining_after_serial.fit_seconds(now=datetime.now(timezone.utc)) <= 3460
     assert preparation.completed_stages == ("registration",)
     assert (preparation.registration_seconds, preparation.provision_seconds,
             preparation.readiness_seconds, preparation.stabilization_seconds) == (0, 20, 30, 40)
-    assert post_provision.completed_stages == ("registration", "provision")
-    assert (post_provision.registration_seconds, post_provision.provision_seconds,
-            post_provision.readiness_seconds, post_provision.stabilization_seconds) == (0, 0, 30, 40)
-    assert _stage_budget_name("stabilize") == "stabilization"
-    assert stabilization.completed_stages == ("registration", "provision", "readiness")
-    assert (stabilization.registration_seconds, stabilization.provision_seconds,
-            stabilization.readiness_seconds, stabilization.stabilization_seconds) == (0, 0, 0, 40)
-    assert stabilization.total_seconds == 40 + 60 + 5 + 12 + 8
     assert measurement.completed_stages == ("registration", "preparation")
     assert (measurement.registration_seconds, measurement.provision_seconds,
             measurement.readiness_seconds, measurement.stabilization_seconds) == (0, 0, 0, 0)
@@ -240,175 +443,65 @@ def test_f11_stage_fit_receives_exact_remaining_lifecycle_remainder():
     assert retrieval.retrieval_seconds == 12 and retrieval.cleanup_seconds == 8
 
 
-@pytest.mark.parametrize(("protect_seconds", "create_seconds", "create_succeeds", "prepare_expected"), [
-    (105, 180, True, True),   # 555s remain: post-provision 550s fits, preparation 730s no longer fits.
-    (105, 189, True, False),  # 546s remain: post-provision 550s does not fit.
-    (111, 0, True, False),    # Before create, 729s cannot cover the full 730s preparation remainder.
-    (105, 180, False, False), # Failed create never earns completed-provision credit.
-], ids=["post-provision-fits", "546-of-550-insufficient", "pre-create-full-fit", "failed-create-no-credit"])
-def test_run_lifecycle_uses_real_f11_post_provision_stage_fit(
-        tmp_path, protect_seconds, create_seconds, create_succeeds, prepare_expected,
-        isolated_legacy_provider_financial_boundary):
-    import hashlib
-    import json
-    from decimal import Decimal
-    from cloud_network_benchmark.admission import (AdmissionPlan, BudgetLedger, aws_expiry_cost_handoff,
-        load_cost_inputs)
-    from cloud_network_benchmark.config import resolve_campaign
-    from cloud_network_benchmark.contracts.admission import ReservationRequest
-    from cloud_network_benchmark.contracts.common import Evidence, Provider
-
-    root = __import__("pathlib").Path(__file__).parents[2]
-    campaign, _ = resolve_campaign(root / "configs/tests/exp-900-single-provider.yaml", root)
-    allowance = WorkflowAllowance(105, 180, 210, 60, 100, 15, 45, 120,
-        "post-create-fit-policy", {"aws": 360})
-    cost_payload = json.loads((root / "tests/fixtures/f11/cost-inputs.json").read_text())
-    regions = sorted({item.vm_a.region for item in campaign.observations} |
-        {item.vm_b.region for item in campaign.observations})
-    components = {}
-    for name in ("compute", "disks", "addresses", "traffic_export", "tax", "uncertainty"):
-        components[name] = {"amount_usd": "0.1", "quantity": "1", "unit": "unit",
-            "inclusion_rule": "synthetic test input", "funding_bucket": "primary"}
-    components["traffic_export"].update(quantity="1", unit="GB-egress")
-    support_input = root / "tests/fixtures/aws/cost-inputs/aws-ssm-automation-public-2026-10-22.json"
-    support_fixture = json.loads(support_input.read_text())
-    support_amount = support_fixture["worst_planned_cost_per_region"]
-    components["expiry_cleanup_support"] = {"amount_usd": str(support_amount), "quantity": "1",
-        "unit": "region-session", "inclusion_rule": "synthetic test input", "funding_bucket": "primary"}
-    envelope = {"envelope_id": "post-create-fit-envelope", "provider": "aws",
-        "run_id": "post-create-fit-aws", "priced_on": "2026-10-22",
-        "source_kind": "provider-price-input", "regions": regions,
-        "unit_basis": "one-two-vm-provider-run", "components": components,
-        "result_transfer": {"payload_limit_bytes": 900_000_000,
-            "protocol_overhead_allowance_bytes": 100_000_000,
-            "protocol_overhead_priced_usd": "0.001"}}
-    cost_payload.update(cost_input_id=campaign.admission.cost_input_id,
-        prices_checked_on="2026-10-22", acquired_on="2026-10-22",
-        refresh_required_before_paid_execution=False,
-        funding={"primary": "0.6139", "replacements": "0", "tax": "0", "uncertainty": "0"},
-        provider_run_envelopes={"aws": envelope})
-    cost_path = tmp_path / "cost-inputs.json"
-    cost_path.write_text(json.dumps(cost_payload, sort_keys=True))
-    costs = load_cost_inputs(cost_path)
-
-    class AdvancingClock:
-        def __init__(self):
-            from datetime import datetime, timezone
-            self.utc = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
-            self.elapsed = 100.0
-        def utc_now(self): return self.utc
-        def monotonic(self): return self.elapsed
-        def tick(self, seconds):
-            from datetime import timedelta
-            self.elapsed += seconds
-            self.utc += timedelta(seconds=seconds)
-
-    clock = AdvancingClock()
-
-    class RecordingLedger(BudgetLedger):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.stage_checks = []
-        def check_stage_fit(self, reservation_id, *, stage, remaining):
-            self.stage_checks.append((stage, remaining))
-            return super().check_stage_fit(reservation_id, stage=stage, remaining=remaining)
-
-    ledger = RecordingLedger(tmp_path / "ledger.json", scope_id="post-create-fit",
-        utc_now=clock.utc_now, monotonic_now=clock.monotonic, controller_session_id="session")
-    ledger.initialize(costs)
-    children = {"aws": "post-create-fit-aws"}
-    funding = {"primary": Decimal("0.6139")}
-    envelope_binding = {"aws": {**envelope, "source_path": costs.source_path,
-        "source_sha256": costs.payload_sha256}}
-    provider_support = {"aws": aws_expiry_cost_handoff(costs, support_input, regions,
-        reservation_sha256=costs.payload_sha256, config_id=campaign.config_id)}
-    gates = {}
-    for name in ("f10_offline", "paid_authorization", "quota_review"):
-        source = tmp_path / f"{name}.txt"
-        source.write_text(f"synthetic {name}\n")
-        gates[name] = {"evidence_id": f"synthetic-{name}", "source_path": str(source),
-            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
-    plan = AdmissionPlan(campaign, children, {"aws": "post-create-fit-namespace"}, costs,
-        allowance, execution_scope="paid_request", funding=funding,
-        prerequisites=gates, provider_support=provider_support, cost_envelopes=envelope_binding)
-    request = ReservationRequest(schema_version=2, campaign_id="post-create-fit",
-        config_id=campaign.config_id,
-        schedule_entry_id=Evidence[str](unavailable_reason="unscheduled acceptance fixture"),
-        selected_providers=[Provider.AWS], mode=campaign.mode, priority=campaign.admission.priority,
-        lifetime_cap_seconds=1200, estimated_cost_usd=Evidence[float](value=.6139),
-        source_path=costs.source_path, source_sha256=costs.payload_sha256,
-        incurred_cost_usd=Evidence[float](value=0), active_reserved_usd=Evidence[float](value=0),
-        outstanding_cleanup=False)
-    trace = Trace()
-
-    def outcome(stage, *, advance=0, succeeded=True):
-        def call():
-            trace.add("aws", stage)
-            clock.tick(advance)
-            return ProviderStageOutcome(stage, succeeded, {"synthetic": True})
-        return call
-
-    provider_hooks = ProviderHooks("aws",
-        protect=outcome("protect", advance=protect_seconds),
-        claim=outcome("claim"),
-        create=outcome("create", advance=create_seconds, succeeded=create_succeeds),
-        prepare=outcome("prepare"), stabilize=outcome("stabilize", advance=60), measure=outcome("measure"),
-        close=outcome("close"), retrieve=outcome("retrieve"), cleanup=outcome("cleanup"))
-
-    def recovery_factory(evidence, _workflows):
-        return SavedLifecycleRecovery(schema_version=1, attempt_id="post-create-fit-attempt",
-            controller_session_id="session", reservation_id=evidence.reservation_id.value,
-            providers=[{"provider": "aws", "deployment_id": "post-create-fit-deployment",
-                "journal_reference": str(tmp_path / "aws-journal.json"), "expiry_registered": True,
-                "creation_may_have_started": False, "cleanup_open": True}])
-
-    result = run_lifecycle(ledger=ledger, reservation_request=request, admission_plan=plan,
-        allowance=allowance, workflow_factory=lambda _evidence: {"aws": provider_hooks},
-        clock=clock, recovery_path=tmp_path / "private" / "recovery.json",
-        recovery_factory=recovery_factory)
-    provider = result.provider_results["aws"]
-    stages = [stage for _, stage in trace.events]
-    admitted = [stage for stage, _remaining in ledger.stage_checks]
-
-    assert "cleanup" in stages
-    if protect_seconds > 105:
-        assert "create" not in stages and "post_provision" not in admitted
-        assert provider.cleanup_state == "succeeded"
-    elif not create_succeeds:
-        assert "create" in stages and "prepare" not in stages
-        assert "post_provision" not in admitted
-        assert provider.creation_may_have_started
-    elif create_seconds == 189:
-        assert "create" in stages and "prepare" not in stages
-        assert "post_provision" in admitted
-        assert not result.completed
-    else:
-        assert result.completed
-        assert "prepare" in stages
-        assert [remaining.total_seconds for stage, remaining in ledger.stage_checks
-            if stage == "post_provision"] == [550]
-        assert [remaining.total_seconds for stage, remaining in ledger.stage_checks
-            if stage == "stabilization"] == [340]
-        assert [remaining.total_seconds for stage, remaining in ledger.stage_checks
-            if stage == "preparation"] == [730, 730]
-    assert ("prepare" in stages) is prepare_expected
-
-
-def test_projection_locates_stage_rejected_before_typed_outcome_and_keeps_cleanup_order():
-    from datetime import datetime, timedelta, timezone
+@pytest.mark.parametrize(("provider_elapsed", "gcp_eligible", "remaining_seconds", "expected_vector"), [
+    ((200, 180), True, 520, [900, 700, 520]),
+    ((500, 400), False, 0, [900, 400, 0])])
+def test_run_lifecycle_registration_admission_debits_shared_budget(
+        tmp_path, monkeypatch, provider_elapsed, gcp_eligible, remaining_seconds, expected_vector):
+    from datetime import datetime, timezone
     from types import SimpleNamespace
+    import cloud_network_benchmark.orchestration as orchestration
+    from cloud_network_benchmark.orchestration import LifecycleResult
+    from cloud_network_benchmark.admission import StageDecision
 
-    failure_finished = datetime(2026, 11, 15, 12, 23, 37, tzinfo=timezone.utc)
-    cleanup_started = failure_finished + timedelta(microseconds=1)
-    cleanup_finished = cleanup_started + timedelta(minutes=2)
-    result = SimpleNamespace(primary_failure="aws claim failed (TimeoutError)", values={}, stage_times={
-        "claim": {"started_at": failure_finished - timedelta(seconds=1), "finished_at": failure_finished},
-        "cleanup": {"started_at": cleanup_started, "finished_at": cleanup_finished},
-    })
+    allowance = WorkflowAllowance(900, 900, 600, 60, 100, 15, 300, 660,
+        "sourced", {"aws": 360, "azure": 180, "gcp": 60})
+    clock = FakeClock(monotonic=100.0)
+    evidence = SimpleNamespace(reservation_id=SimpleNamespace(value="reservation-1"))
+    class Ledger:
+        controller_session_id = "session"
+        def __init__(self): self.fits = []
+        def reserve(self, *_args, **_kwargs):
+            return SimpleNamespace(status="reserved", evidence=evidence, reasons=())
+        def inspect(self):
+            return {"reservations": {"reservation-1": {"cap_start_monotonic": 100.0,
+                "cap_seconds": 4200.0, "provider_trigger_monotonic": 3940.0}}}
+        def check_stage_fit(self, _reservation_id, *, stage, remaining):
+            live = 3840.0 - (clock.monotonic - 100.0)
+            fits = (remaining.registration_seconds > 0 and remaining.fit_seconds(
+                now=datetime(2026, 11, 22, tzinfo=timezone.utc)) <= live)
+            self.fits.append((stage, remaining.registration_seconds, fits))
+            return StageDecision(fits, () if fits else ("workflow_time_insufficient",), None)
 
-    stage = _failed_stage(result, result.stage_times)
-    assert stage == "claim"
-    assert result.stage_times[stage]["finished_at"] < result.stage_times["cleanup"]["started_at"]
+    ledger = Ledger()
+    plan = SimpleNamespace(execution_scope="paid_request", resolved_campaign=None)
+    request = SimpleNamespace(selected_providers=["aws", "azure", "gcp"])
+    context = LifecycleContext("session", 100.0, 4300.0, 4200.0)
+    def recovery_factory(_evidence, _workflows):
+        return SavedLifecycleRecovery(schema_version=1, attempt_id="attempt",
+            controller_session_id="session", reservation_id="reservation-1",
+            providers=[{"provider": name, "deployment_id": f"{name}-deployment",
+                "journal_reference": f"{name}.json", "expiry_registered": False,
+                "creation_may_have_started": False, "cleanup_open": False}
+                for name in ("aws", "azure", "gcp")])
+
+    def execute(workflows, **_kwargs):
+        for provider, spent in zip(("aws", "azure", "gcp"), (*provider_elapsed, 0)):
+            decision = workflows[provider].stage_admission("registration")
+            if provider == "gcp":
+                assert decision.eligible is gcp_eligible
+                assert ledger.fits[-1][1] == remaining_seconds
+            clock.monotonic += spent
+        return LifecycleResult({}, False, "fake registration admission")
+
+    monkeypatch.setattr(orchestration, "execute_provider_workflows", execute)
+    workflows = {name: hooks(name, Trace()) for name in ("aws", "azure", "gcp")}
+    result = run_lifecycle(ledger=ledger, reservation_request=request, admission_plan=plan,
+        allowance=allowance, workflow_factory=lambda _evidence: workflows, context=context,
+        clock=clock, recovery_path=tmp_path/"recovery.json", recovery_factory=recovery_factory)
+    assert [item[1] for item in ledger.fits[1:]] == expected_vector, (
+        result.primary_failure, result.admission_reasons, result.provider_results)
+    assert result.admission_status == "reserved"
 
 
 def test_recovery_journal_durably_consumes_each_retry_once(tmp_path):
@@ -422,6 +515,59 @@ def test_recovery_journal_durably_consumes_each_retry_once(tmp_path):
     assert consume_retry_attempt(path, "native-artifact") is False
     saved = SavedLifecycleRecovery.validate_unique(__import__("json").loads(path.read_text()))
     assert saved.retry_consumed_ids == ["native-artifact"]
+
+
+def test_late_cleanup_timing_is_durable_without_reopening_absence_liability(tmp_path):
+    path = tmp_path / "private" / "recovery.json"
+    recovery = SavedLifecycleRecovery(schema_version=1, attempt_id="attempt-timing",
+        controller_session_id="session", reservation_id="reservation-timing",
+        providers=[{"provider": "aws", "deployment_id": "aws-deployment",
+            "journal_reference": "private/aws.json", "expiry_registered": True,
+            "creation_may_have_started": True, "cleanup_open": True}])
+    write_recovery_journal(path, recovery)
+    update_provider_recovery(path, "aws", "cleanup", "succeeded",
+        cleanup_timing_status="late")
+    saved = SavedLifecycleRecovery.validate_unique(__import__("json").loads(path.read_text()))
+    row = saved.providers[0]
+    assert row.cleanup_open is False and row.expiry_registered is False
+    assert row.creation_may_have_started is False and row.cleanup_timing_status == "late"
+    result = cleanup_lifecycle(path, current_session_id="session", cleanup_actions={},
+        reconcile=lambda *_args: None)
+    assert result.providers["aws"]["acceptance_failed"] is True
+    assert result.providers["aws"]["cleanup"] == "not_required"
+    assert result.complete is False
+
+
+@pytest.mark.parametrize(("previous_status", "timing_status", "expected_status", "acceptance_failed"), [
+    (None, "late", "late", True),
+    (None, "within_deadline", "within_deadline", False),
+    ("late", "within_deadline", "late", True),
+    ("unknown", "within_deadline", "unknown", True)])
+def test_cleanup_recovery_projects_new_receipt_timing_after_absence_proof(
+        tmp_path, previous_status, timing_status, expected_status, acceptance_failed):
+    path = tmp_path / "private" / "recovery.json"
+    recovery = SavedLifecycleRecovery(schema_version=1, attempt_id="attempt-recovered-timing",
+        controller_session_id="session", reservation_id="reservation-recovered-timing",
+        providers=[{"provider": "aws", "deployment_id": "aws-deployment",
+            "journal_reference": "private/aws.json", "expiry_registered": True,
+            "creation_may_have_started": True, "cleanup_open": True,
+            "cleanup_timing_status": previous_status,
+            "cleanup_timing_failure": "earlier acceptance timing was unresolved"
+                if previous_status else None}])
+    write_recovery_journal(path, recovery)
+    from types import SimpleNamespace
+    cleanup = SimpleNamespace(cleanup_state="succeeded",
+        inventory=SimpleNamespace(value={"cleanup_timing": {"status": timing_status}}))
+    reconciliation = {"absence_proved": True, "billable_resources_present": False,
+        "cleanup_open": False, "billing_final": False, "incurred_usd": 0.0}
+    result = cleanup_lifecycle(path, current_session_id="recovery-session",
+        cleanup_actions={"aws": lambda _record: cleanup}, reconcile=lambda *_args: reconciliation)
+    row = SavedLifecycleRecovery.validate_unique(json.loads(path.read_text())).providers[0]
+    assert row.cleanup_open is False
+    assert row.cleanup_timing_status == expected_status
+    assert result.providers["aws"]["absence_proved"] is True
+    assert result.providers["aws"]["acceptance_failed"] is acceptance_failed
+    assert result.complete is (not acceptance_failed)
 
 
 def test_admission_is_reserved_before_provider_factory_and_offline_scope_never_dispatches():

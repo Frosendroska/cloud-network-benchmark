@@ -6,10 +6,12 @@ adapt the merged AWS, Azure and GCP drivers to ``ProviderHooks``.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import os
+import re
 import signal
 import stat
 import threading
@@ -75,6 +77,10 @@ class ProviderHooks:
     stage_admission: Callable[[str], Any] | None = None
     cleanup_reconcile: Callable[[Any], Any] | None = None
     cleanup_resource_ids: Callable[[], list[str]] | None = None
+    # AWS-only source-bound cleanup identity captured by the production hook.
+    # This remains available when expiry registration partially succeeds or
+    # returns a failed outcome, so cleanup never has to trust its own payload.
+    aws_cleanup_identity: Callable[[], Mapping[str, Any] | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +106,7 @@ class ProviderLifecycleResult:
     interrupted: bool = False
     creation_may_have_started: bool = False
     stage_times: dict[str, dict[str, datetime]] = field(default_factory=dict)
+    stage_diagnostics: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -112,6 +119,7 @@ class LifecycleResult:
     admission_status: str = "not_evaluated"
     admission_reasons: tuple[str, ...] = ()
     reservation_evidence: Any = None
+    registration_gate_started_monotonic: float | None = None
 
 
 class SavedProviderRecovery(StrictModel):
@@ -122,6 +130,10 @@ class SavedProviderRecovery(StrictModel):
     creation_may_have_started: bool
     cleanup_open: bool
     cleanup_settings_reference: str | None = None
+    cleanup_timing_status: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    cleanup_timing_failure: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    archive_status: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
+    guest_free_space_evidence: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SavedLifecycleRecovery(StrictModel):
@@ -197,7 +209,29 @@ def consume_retry_attempt(recovery_path: Path, artifact_id: str) -> bool:
     return _mutate_recovery_journal(recovery_path, update)
 
 
-def update_provider_recovery(recovery_path: Path, provider: str, stage: str, status: str) -> None:
+def update_provider_guest_free_space(recovery_path: Path, provider: str,
+        evidence: Mapping[str, Any]) -> None:
+    """Persist the DAY27 pre-F03 guest storage witness in the recovery journal."""
+    if provider not in {"aws", "azure", "gcp"} or not isinstance(evidence, Mapping):
+        raise ValueError("guest free-space recovery evidence identity is invalid")
+    if evidence.get("status") not in {"passed", "failed"} or evidence.get("required_free_bytes") != 17_381_195_776:
+        raise ValueError("guest free-space recovery evidence does not match the fixed DAY27 floor")
+    roles = evidence.get("roles")
+    if not isinstance(roles, list) or not roles or any(row.get("role") not in {"vm_a", "vm_b"} for row in roles):
+        raise ValueError("guest free-space recovery evidence requires exact VM role rows")
+    def update(recovery: SavedLifecycleRecovery):
+        matches = [item for item in recovery.providers if item.provider == provider]
+        if len(matches) != 1:
+            raise ValueError("provider recovery record is missing or ambiguous")
+        rows = [({**item.model_dump(), "guest_free_space_evidence": dict(evidence)}
+            if item.provider == provider else item.model_dump()) for item in recovery.providers]
+        return SavedLifecycleRecovery.model_validate({**recovery.model_dump(), "providers": rows}), None
+    _mutate_recovery_journal(recovery_path, update)
+
+
+def update_provider_recovery(recovery_path: Path, provider: str, stage: str, status: str, *,
+                             cleanup_timing_status: str | None = None,
+                             cleanup_timing_failure: str | None = None) -> None:
     """Fsync current provider liabilities around resource-creating stages."""
     if provider not in {"aws", "azure", "gcp"} or status not in {"started", "succeeded", "failed"}:
         raise ValueError("provider recovery update identity/status is invalid")
@@ -217,9 +251,63 @@ def update_provider_recovery(recovery_path: Path, provider: str, stage: str, sta
                     payload["creation_may_have_started"] = True
                 if stage == "protect" and status == "succeeded":
                     payload["expiry_registered"] = True
-                if stage == "cleanup" and status == "succeeded":
-                    payload.update(expiry_registered=False, creation_may_have_started=False, cleanup_open=False)
+                if stage == "cleanup":
+                    if cleanup_timing_status in {"within_deadline", "late", "unknown"}:
+                        payload["cleanup_timing_status"] = cleanup_timing_status
+                        payload["cleanup_timing_failure"] = cleanup_timing_failure
+                    if status == "succeeded":
+                        payload.update(expiry_registered=False, creation_may_have_started=False, cleanup_open=False)
             rows.append(payload)
+        return SavedLifecycleRecovery.model_validate({**recovery.model_dump(), "providers": rows}), None
+    _mutate_recovery_journal(recovery_path, update)
+
+
+def _sticky_cleanup_timing(previous: str | None, current: str | None) -> str | None:
+    """Keep an earlier acceptance failure when later cleanup evidence is better."""
+    priority = {"within_deadline": 0, "unknown": 1, "late": 2}
+    if previous not in priority:
+        return current
+    if current not in priority:
+        return previous
+    return previous if priority[previous] >= priority[current] else current
+
+
+def _saved_cleanup_timing_status(recovery_path: Path, provider: str) -> str | None:
+    recovery = SavedLifecycleRecovery.validate_unique(
+        json.loads(recovery_path.read_text(encoding="utf-8")))
+    matches = [item for item in recovery.providers if item.provider == provider]
+    if len(matches) != 1:
+        raise ValueError("provider recovery record is missing or ambiguous")
+    return matches[0].cleanup_timing_status
+
+
+def _saved_cleanup_timing_failure(recovery_path: Path, provider: str) -> str | None:
+    recovery = SavedLifecycleRecovery.validate_unique(
+        json.loads(recovery_path.read_text(encoding="utf-8")))
+    matches = [item for item in recovery.providers if item.provider == provider]
+    if len(matches) != 1:
+        raise ValueError("provider recovery record is missing or ambiguous")
+    return matches[0].cleanup_timing_failure
+
+
+def update_archive_recovery(recovery_path: Path, provider: str, archive_status: Mapping[str, Any]) -> None:
+    """Persist exact archive object liabilities without changing cleanup authority."""
+    if provider not in {"aws", "azure", "gcp"}:
+        raise ValueError("archive recovery provider is invalid")
+    partial = archive_status.get("partial_objects")
+    if archive_status.get("status") not in {"uploading", "failed"} or not isinstance(partial, list) or not partial:
+        return
+    def update(recovery: SavedLifecycleRecovery):
+        rows = []
+        found = False
+        for item in recovery.providers:
+            payload = item.model_dump()
+            if item.provider == provider:
+                payload["archive_status"] = dict(archive_status)
+                found = True
+            rows.append(payload)
+        if not found:
+            raise ValueError("archive recovery provider is missing or ambiguous")
         return SavedLifecycleRecovery.model_validate({**recovery.model_dump(), "providers": rows}), None
     _mutate_recovery_journal(recovery_path, update)
 
@@ -318,37 +406,54 @@ def cleanup_lifecycle(recovery_path: Path, *, current_session_id: str,
         raise ValueError("current controller session is required for cleanup")
     outcomes: dict[str, dict[str, Any]] = {}
     for record in recovery.providers:
+        cleanup_timing = {
+            "cleanup_timing_status": record.cleanup_timing_status,
+            "cleanup_timing_failure": record.cleanup_timing_failure,
+            "acceptance_failed": record.cleanup_timing_status in {"late", "unknown"},
+        }
         liability = record.cleanup_open or record.expiry_registered or record.creation_may_have_started
         ledger_reservation = None
         if ledger is not None and callable(getattr(ledger, "inspect", None)) and recovery.reservation_id is not None:
             ledger_reservation = ledger.inspect().get("reservations", {}).get(recovery.reservation_id)
             from .lifecycle_cleanup import replay_saved_cleanup_receipt
             try:
-                receipt_reconciled = replay_saved_cleanup_receipt(record, recovery=recovery, ledger=ledger)
+                receipt_reconciled = replay_saved_cleanup_receipt(record, recovery=recovery,
+                    ledger=ledger, recovery_path=recovery_path)
             except (RuntimeError, ValueError, OSError) as exc:
                 outcomes[record.provider] = {"cleanup": "failed", "reconciled": False,
-                    "errors": [str(exc)], "launch_blocked": True}
+                    "errors": [str(exc)], "launch_blocked": True, **cleanup_timing}
                 continue
             if receipt_reconciled:
                 try:
                     update_provider_recovery(recovery_path, record.provider, "cleanup", "succeeded")
                     outcomes[record.provider] = {"cleanup": "not_required", "reconciled": True,
                         "absence_proved": True, "billable_resources_present": False,
+                        "cleanup_open": False,
                         "reason": "saved source receipt acknowledged by the original F11 ledger",
-                        "launch_blocked": False}
+                        "launch_blocked": False, **cleanup_timing}
                     continue
                 except BaseException as exc:
                     outcomes[record.provider] = {"cleanup": "failed", "reconciled": False,
                         "errors": [f"recovery journal update failed ({type(exc).__name__})"],
-                        "launch_blocked": True}
+                        "launch_blocked": True, **cleanup_timing}
                     continue
             if isinstance(ledger_reservation, Mapping):
-                # A local journal flag or stale receipt cannot override an open
-                # original F11 provider cleanup liability.
-                liability = True
+                provider_cleanup = ledger_reservation.get("provider_cleanup", {})
+                acknowledged = provider_cleanup.get(record.provider) if isinstance(provider_cleanup, Mapping) else None
+                if acknowledged is True:
+                    # A closed F11 provider without its exact replayable source
+                    # receipt is blocked. Never repeat an inventory to replace
+                    # missing or corrupt closure evidence.
+                    outcomes[record.provider] = {"cleanup": "failed", "reconciled": False,
+                        "errors": ["F11 acknowledges cleanup but the bound receipt is unavailable"],
+                        "launch_blocked": True, **cleanup_timing}
+                    continue
+                if acknowledged is False:
+                    liability = True
         if not liability:
             outcomes[record.provider] = {"cleanup": "not_required", "reconciled": True,
-                                         "reason": "journal proves no safety or compute allocation began"}
+                                         "reason": "journal proves no safety or compute allocation began",
+                                         **cleanup_timing}
             continue
         cleanup_result: Any = None
         errors: list[str] = []
@@ -360,6 +465,33 @@ def cleanup_lifecycle(recovery_path: Path, *, current_session_id: str,
                 cleanup_result = action(record)
             except BaseException as exc:
                 errors.append(f"cleanup failed ({type(exc).__name__})")
+        cleanup_inventory = getattr(getattr(cleanup_result, "inventory", None), "value", None)
+        cleanup_timing_row = (cleanup_inventory.get("cleanup_timing")
+            if isinstance(cleanup_inventory, Mapping) else None)
+        cleanup_timing_status = (cleanup_timing_row.get("status")
+            if isinstance(cleanup_timing_row, Mapping) else
+            cleanup_result.get("timing_status") if isinstance(cleanup_result, Mapping) else
+            getattr(cleanup_result, "timing_status", None))
+        cleanup_timing_status = _sticky_cleanup_timing(record.cleanup_timing_status, cleanup_timing_status)
+        cleanup_timing_failure = getattr(cleanup_result, "timing_failure", None)
+        if cleanup_timing_failure is not None and not isinstance(cleanup_timing_failure, str):
+            cleanup_timing_failure = getattr(cleanup_timing_failure, "message", str(cleanup_timing_failure))
+            if not isinstance(cleanup_timing_failure, str):
+                cleanup_timing_failure = str(cleanup_timing_failure)
+        if (record.cleanup_timing_status == cleanup_timing_status
+                and cleanup_timing_failure is None):
+            cleanup_timing_failure = record.cleanup_timing_failure
+        if cleanup_timing_status in {"within_deadline", "late", "unknown"}:
+            cleanup_timing = {"cleanup_timing_status": cleanup_timing_status,
+                "cleanup_timing_failure": cleanup_timing_failure,
+                "acceptance_failed": cleanup_timing_status in {"late", "unknown"}}
+            try:
+                update_provider_recovery(recovery_path, record.provider, "cleanup",
+                    "failed",
+                    cleanup_timing_status=cleanup_timing_status,
+                    cleanup_timing_failure=cleanup_timing_failure)
+            except BaseException as exc:
+                errors.append(f"cleanup timing recovery update failed ({type(exc).__name__})")
         try:
             reconciliation = reconcile(record, cleanup_result)
             if ledger is not None:
@@ -395,7 +527,9 @@ def cleanup_lifecycle(recovery_path: Path, *, current_session_id: str,
             # Clear durable liability only after explicit absence and ledger
             # reconciliation evidence; callback return alone is insufficient.
             try:
-                update_provider_recovery(recovery_path, record.provider, "cleanup", "succeeded")
+                update_provider_recovery(recovery_path, record.provider, "cleanup", "succeeded",
+                    cleanup_timing_status=cleanup_timing_status,
+                    cleanup_timing_failure=cleanup_timing_failure)
             except BaseException as exc:
                 errors.append(f"recovery journal update failed ({type(exc).__name__})")
                 reconciled = False
@@ -410,21 +544,51 @@ def cleanup_lifecycle(recovery_path: Path, *, current_session_id: str,
                                          if not isinstance(reconciliation, Mapping) else reconciliation.get("incurred_usd")),
                                      "cleanup_result": cleanup_result,
                                      "reconciliation": reconciliation, "errors": errors,
-                                     "launch_blocked": not reconciled}
+                                     "launch_blocked": not reconciled, **cleanup_timing}
     complete = all(item.get("cleanup") in {"succeeded", "not_required"} and item.get("reconciled", True)
-                   for item in outcomes.values())
+                   and not item.get("acceptance_failed", False) for item in outcomes.values())
     # Cleanup callbacks do not get to claim success from a requested delete;
     # the reconciliation adapter must independently prove absence.
     for row in outcomes.values():
         if row.get("cleanup") == "attempted" and row.get("reconciled"):
             row["cleanup"] = "succeeded"
     complete = all(item.get("cleanup") in {"succeeded", "not_required"} and item.get("reconciled", True)
-                   for item in outcomes.values())
+                   and not item.get("acceptance_failed", False) for item in outcomes.values())
     return CleanupLifecycleResult(recovery.attempt_id, recovery.controller_session_id,
                                   current_session_id, outcomes, complete)
 
 
-def _typed_outcome(provider: str, stage: str, value: Any) -> tuple[bool, str | None]:
+def _expected_aws_cleanup_identity(result: ProviderLifecycleResult) -> Mapping[str, Any] | None:
+    """Bind AWS cleanup to the exact successful protection evidence for this workflow."""
+    from .contracts.admission import ExpiryEvidence
+
+    protected = result.values.get("protect")
+    if (not isinstance(protected, ExpiryEvidence) or protected.state != "registered"
+            or getattr(protected.provider, "value", protected.provider) != "aws"
+            or protected.registration_id.value != f"aws-ssm:{protected.deployment_id}"):
+        return None
+    match = re.fullmatch(
+        r"account=([0-9]{12});regions=([a-z]{2}-[a-z]+-[0-9](?:,[a-z]{2}-[a-z]+-[0-9])*)"
+        r";tags=cnb_run_id:([^;&,]+)&cnb_deployment_id:([^;&,]+)",
+        protected.target_selector,
+    )
+    if match is None:
+        return None
+    account_id, region_list, selector_run_id, selector_deployment_id = match.groups()
+    regions = region_list.split(",")
+    if len(regions) != len(set(regions)):
+        return None
+    if (protected.run_id != selector_run_id
+            or protected.deployment_id != selector_deployment_id
+            or protected.deployment_id != f"{protected.run_id}-deployment"):
+        return None
+    return {"account_id": account_id, "regions": regions,
+            "run_id": protected.run_id, "deployment_id": protected.deployment_id}
+
+
+def _typed_outcome(provider: str, stage: str, value: Any, *,
+                   expected_cleanup_identity: Mapping[str, Any] | None = None,
+                   cleanup_window: tuple[datetime, datetime] | None = None) -> tuple[bool, str | None]:
     """Interpret provider contract results and explicit adapter outcomes."""
     if stage == "cancel":
         return True, None
@@ -443,8 +607,19 @@ def _typed_outcome(provider: str, stage: str, value: Any) -> tuple[bool, str | N
         return (isinstance(value, ExpiryEvidence) and value.state == "registered"
                 and actual_provider == provider, reason)
     if stage == "claim":
-        return (getattr(value, "eligible", None) is True and getattr(value, "creation_granted", None) is True,
-                "F11 creation claim was not granted")
+        granted = (getattr(value, "eligible", None) is True
+                   and getattr(value, "creation_granted", None) is True)
+        if granted:
+            return True, None
+        # StageDecision reason codes are internal, fixed identifiers. Keep the
+        # operational error useful while excluding arbitrary adapter payloads.
+        reasons = getattr(value, "reason_codes", ())
+        reasons = reasons if isinstance(reasons, (tuple, list)) else ()
+        safe_reasons = tuple(code for code in reasons[:8]
+            if isinstance(code, str) and code.isascii() and code.replace("_", "").isalnum()
+            and len(code) <= 64)
+        detail = f" ({', '.join(safe_reasons)})" if safe_reasons else ""
+        return False, f"F11 creation claim was not granted{detail}"
     if stage == "create":
         from .contracts.deployment import ProviderDeploymentOutput
         deployment = value if isinstance(value, ProviderDeploymentOutput) else getattr(value, "deployment", None)
@@ -496,15 +671,91 @@ def _typed_outcome(provider: str, stage: str, value: Any) -> tuple[bool, str | N
         if isinstance(value, Mapping):
             inventory = value.get("inventory", inventory)
         inventory_proves_absence = False
+        def aws_region_proves_absence(region: str, item: Any) -> bool:
+            resource_types = {
+                "addresses", "instances", "internet_gateways", "key_pairs",
+                "network_interfaces", "peerings", "placement_groups", "route_tables",
+                "security_groups", "subnets", "volumes", "vpcs",
+            }
+            if not isinstance(item, Mapping) or item.get("complete") is not True:
+                return False
+            scope = item.get("scope")
+            if (not isinstance(scope, Mapping) or scope.get("region") != region
+                    or expected_cleanup_identity is None
+                    or scope.get("run_id") != expected_cleanup_identity.get("run_id")
+                    or scope.get("deployment_id") != expected_cleanup_identity.get("deployment_id")
+                    or scope.get("account_id") != expected_cleanup_identity.get("account_id")):
+                return False
+            run_id, deployment_id = scope.get("run_id"), scope.get("deployment_id")
+            if not isinstance(run_id, str) or not run_id.strip() or not isinstance(deployment_id, str) or not deployment_id.strip():
+                return False
+            if item.get("remaining") != {}:
+                return False
+            if cleanup_window is None or len(cleanup_window) != 2:
+                return False
+            observed_at = item.get("observed_at_utc")
+            try:
+                observed = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+            except (AttributeError, TypeError, ValueError):
+                return False
+            started, finished = cleanup_window
+            if (observed.tzinfo is None or observed.utcoffset() is None
+                    or started.tzinfo is None or started.utcoffset() is None
+                    or finished.tzinfo is None or finished.utcoffset() is None
+                    or observed.astimezone(timezone.utc) < started.astimezone(timezone.utc)
+                    or observed.astimezone(timezone.utc) > finished.astimezone(timezone.utc)):
+                return False
+            resources = item.get("resources")
+            if not isinstance(resources, Mapping) or set(resources) != resource_types:
+                return False
+            seen_instances: set[str] = set()
+            for name, rows in resources.items():
+                if not isinstance(rows, list):
+                    return False
+                if name not in {"instances", "peerings"} and rows:
+                    return False
+                for row in rows:
+                    if not isinstance(row, Mapping):
+                        return False
+                    tags = row.get("Tags")
+                    if not isinstance(tags, list) or any(not isinstance(tag, Mapping) for tag in tags):
+                        return False
+                    tag_map = {tag.get("Key"): tag.get("Value") for tag in tags}
+                    if len(tag_map) != len(tags):
+                        return False
+                    if (tag_map.get("cnb_run_id") != run_id
+                            or tag_map.get("cnb_deployment_id") != deployment_id):
+                        return False
+                    if name == "instances":
+                        instance_id = row.get("InstanceId")
+                        state = row.get("State")
+                        if (not isinstance(instance_id, str) or not instance_id.strip()
+                                or instance_id in seen_instances
+                                or tag_map.get("cnb_role") not in {"vm_a", "vm_b"}
+                                or not isinstance(state, Mapping) or state.get("Name") != "terminated"):
+                            return False
+                        seen_instances.add(instance_id)
+                        if len(seen_instances) > 2:
+                            return False
+                    elif name == "peerings":
+                        peering_id = row.get("VpcPeeringConnectionId")
+                        status = row.get("Status")
+                        if (not isinstance(peering_id, str) or not peering_id.strip()
+                                or not isinstance(status, Mapping) or status.get("Code") != "deleted"):
+                            return False
+            return True
         if provider == "aws" and isinstance(inventory, Mapping):
             safety = inventory.get("safety_absent")
             regions = inventory.get("regions")
+            expected_regions = (expected_cleanup_identity.get("regions")
+                if isinstance(expected_cleanup_identity, Mapping) else None)
             inventory_proves_absence = (inventory.get("complete") is True
                 and isinstance(safety, Mapping) and bool(safety) and all(item is True for item in safety.values())
                 and isinstance(regions, Mapping) and bool(regions)
-                and all(isinstance(item, Mapping) and item.get("complete") is True
-                        and isinstance(item.get("remaining"), Mapping) and not item["remaining"]
-                        for item in regions.values()))
+                and isinstance(expected_regions, (list, tuple)) and bool(expected_regions)
+                and set(regions) == set(expected_regions)
+                and set(safety) == set(regions)
+                and all(aws_region_proves_absence(region, item) for region, item in regions.items()))
         elif provider == "gcp" and isinstance(inventory, Mapping):
             inventory_proves_absence = (inventory.get("pages_complete") is True
                 and inventory.get("zone_scope") == "all_project_zones"
@@ -523,19 +774,36 @@ def _typed_outcome(provider: str, stage: str, value: Any) -> tuple[bool, str | N
 def _call(provider: str, stage: str, action: Callable[[], Any], result: ProviderLifecycleResult,
           *, before: Callable[[], None] | None = None,
           after: Callable[[Any, bool], None] | None = None,
-          verify: Callable[[Any], None] | None = None) -> bool:
+          verify: Callable[[Any], None] | None = None,
+          aws_cleanup_identity: Callable[[], Mapping[str, Any] | None] | None = None,
+          cleanup_window: list[datetime] | None = None) -> bool:
+    callback_entered = False
+    callback_returned = False
     try:
         if before is not None:
             try:
                 before()
-            except BaseException:
+            except BaseException as exc:
                 if stage != "cleanup":
+                    if stage == "claim":
+                        result.stage_diagnostics[stage] = _claim_stage_diagnostic(
+                            exc, callback_entered=False)
                     raise
         if stage == "create":
             result.creation_may_have_started = True
+        callback_entered = True
         value = action()
+        callback_returned = True
         result.values[stage] = value
-        succeeded, reason = _typed_outcome(provider, stage, value)
+        outcome_window = (cleanup_window[0], cleanup_window[1]) if cleanup_window is not None and len(cleanup_window) == 2 else None
+        if provider == "aws" and stage == "cleanup":
+            expected_identity = (aws_cleanup_identity() if aws_cleanup_identity is not None
+                else _expected_aws_cleanup_identity(result))
+        else:
+            expected_identity = None
+        succeeded, reason = _typed_outcome(provider, stage, value,
+            expected_cleanup_identity=expected_identity,
+            cleanup_window=outcome_window)
         if succeeded and verify is not None:
             verify(value)
         if succeeded and stage == "create" and not isinstance(value, ProviderStageOutcome):
@@ -549,8 +817,17 @@ def _call(provider: str, stage: str, action: Callable[[], Any], result: Provider
         if after is not None:
             after(value, succeeded)
         if succeeded:
+            if stage == "claim":
+                result.stage_diagnostics[stage] = {
+                    "stage": "claim", "origin": "claim_callback_result",
+                    "exception_type": None, "reason_codes": [], "callback_entered": True}
             return True
         failure = f"{provider} {stage} failed ({reason})"
+        if stage == "claim":
+            result.stage_diagnostics[stage] = {
+                "stage": "claim", "origin": "claim_callback_denied",
+                "exception_type": None, "reason_codes": _safe_reason_codes(
+                    getattr(value, "reason_codes", ())), "callback_entered": True}
     except BaseException as exc:
         result.interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
         if stage == "create":
@@ -561,6 +838,9 @@ def _call(provider: str, stage: str, action: Callable[[], Any], result: Provider
             except BaseException:
                 pass
         failure = f"{provider} {stage} failed ({type(exc).__name__})"
+        if stage == "claim":
+            result.stage_diagnostics[stage] = _claim_stage_diagnostic(
+                exc, callback_entered=callback_entered, callback_returned=callback_returned)
     if result.primary_failure is None:
         result.primary_failure = failure
     else:
@@ -568,20 +848,53 @@ def _call(provider: str, stage: str, action: Callable[[], Any], result: Provider
     return False
 
 
+_CLAIM_DIAGNOSTIC_ATTR = "_cnb_claim_stage_diagnostic"
+_SAFE_REASON_CODE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_SAFE_EXCEPTION_TYPE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+
+
+def _safe_reason_codes(values: Any) -> list[str]:
+    if not isinstance(values, (tuple, list)):
+        return []
+    return [value for value in values[:8]
+        if isinstance(value, str) and _SAFE_REASON_CODE.fullmatch(value)]
+
+
+def _safe_exception_type(value: Any) -> str:
+    return value if isinstance(value, str) and _SAFE_EXCEPTION_TYPE.fullmatch(value) else "OtherException"
+
+
+def _claim_stage_diagnostic(exc: BaseException, *, callback_entered: bool,
+                            callback_returned: bool = False) -> dict[str, Any]:
+    marker = getattr(exc, _CLAIM_DIAGNOSTIC_ATTR, None)
+    if isinstance(marker, Mapping):
+        origin = marker.get("origin")
+        if origin not in {"cap_window_denied", "stage_fit_denied", "stage_admission_exception"}:
+            origin = "before_stage_exception"
+        return {"stage": "claim", "origin": origin,
+            "exception_type": _safe_exception_type(marker.get("exception_type")
+                if origin == "stage_admission_exception" else type(exc).__name__),
+            "reason_codes": _safe_reason_codes(marker.get("reason_codes", ())),
+            "callback_entered": False}
+    return {"stage": "claim",
+        "origin": ("claim_processing_exception_after_entry" if callback_returned else
+            "claim_callback_exception" if callback_entered else "before_stage_exception"),
+        "exception_type": _safe_exception_type(type(exc).__name__), "reason_codes": [],
+        "callback_entered": callback_entered}
+
+
 def _stage_budget_name(stage: str) -> str:
-    return {"protect":"registration", "claim":"preparation", "create":"preparation",
-        "prepare":"post_provision", "stabilize":"stabilization", "measure":"measurement",
+    return {"protect":"registration", "claim":"registration", "create":"preparation",
+        "prepare":"preparation", "stabilize":"preparation", "measure":"measurement",
         "close":"retrieval", "retrieve":"retrieval", "cleanup":"cleanup"}[stage]
 
 
-def _remaining_f11_allowance(allowance: Any, stage: str) -> Any:
+def _remaining_f11_allowance(allowance: Any, stage: str, *, registration_elapsed: float = 0.0) -> Any:
     """Represent the reserved allowance after completed lifecycle phases."""
     from dataclasses import replace
     completed = {
         "registration": (),
         "preparation": ("registration",),
-        "post_provision": ("registration", "provision"),
-        "stabilization": ("registration", "provision", "readiness"),
         "measurement": ("registration", "preparation"),
         "retrieval": ("registration", "preparation", "measurement"),
     }
@@ -590,13 +903,14 @@ def _remaining_f11_allowance(allowance: Any, stage: str) -> Any:
     fields = {
         "registration": (),
         "preparation": ("registration_seconds",),
-        "post_provision": ("registration_seconds", "provision_seconds"),
-        "stabilization": ("registration_seconds", "provision_seconds", "readiness_seconds"),
         "measurement": ("registration_seconds", "provision_seconds", "readiness_seconds", "stabilization_seconds"),
         "retrieval": ("registration_seconds", "provision_seconds", "readiness_seconds", "stabilization_seconds",
                       "measurement_seconds", "measurement_shutdown_seconds"),
     }[stage]
-    return replace(allowance, **{name: 0.0 for name in fields}, completed_stages=completed[stage])
+    updates = {name: 0.0 for name in fields}
+    if stage == "registration":
+        updates["registration_seconds"] = max(0.0, allowance.registration_seconds - registration_elapsed)
+    return replace(allowance, **updates, completed_stages=completed[stage])
 
 
 def _before_stage(context: LifecycleContext, clock: Any, provider: str, stage: str,
@@ -610,15 +924,28 @@ def _before_stage(context: LifecycleContext, clock: Any, provider: str, stage: s
         now = time.monotonic()
     limit = context.provider_trigger_monotonic or context.cap_deadline_monotonic
     if now < context.cap_started_monotonic or now >= limit:
-        raise TimeoutError(f"{provider} {stage} no longer fits the original cap/provider trigger")
+        exc = TimeoutError(f"{provider} {stage} no longer fits the original cap/provider trigger")
+        if stage == "claim":
+            setattr(exc, _CLAIM_DIAGNOSTIC_ATTR, {"origin": "cap_window_denied"})
+        raise exc
     phase = _stage_budget_name(stage)
     if phase in context.stage_remainders:
         context.require_fit(phase, 0, now_monotonic=now)
     if hooks.stage_admission is not None:
-        decision = hooks.stage_admission(phase)
+        try:
+            decision = hooks.stage_admission(phase)
+        except BaseException as exc:
+            if stage == "claim":
+                setattr(exc, _CLAIM_DIAGNOSTIC_ATTR, {
+                    "origin": "stage_admission_exception", "exception_type": type(exc).__name__})
+            raise
         if getattr(decision, "eligible", None) is not True:
             reasons = tuple(getattr(decision, "reason_codes", ()))
-            raise TimeoutError(f"{provider} {stage} denied by F11 stage fit: {','.join(reasons) or 'unknown'}")
+            exc = TimeoutError(f"{provider} {stage} denied by F11 stage fit: {','.join(reasons) or 'unknown'}")
+            if stage == "claim":
+                setattr(exc, _CLAIM_DIAGNOSTIC_ATTR, {
+                    "origin": "stage_fit_denied", "reason_codes": _safe_reason_codes(reasons)})
+            raise exc
 
 
 @contextmanager
@@ -681,6 +1008,7 @@ def execute_provider_workflows(
     def call(provider: str, stage: str, action: Callable[[], Any], *, verify=None) -> bool:
         nonlocal interrupted
         started_at = utc_now()
+        cleanup_times: list[datetime] = [started_at]
         try:
             before = None if stage == "cancel" else lambda: _before_stage(context, clock, provider, stage, workflows[provider])
             if recovery_path is not None and stage != "cancel":
@@ -690,12 +1018,49 @@ def execute_provider_workflows(
                         stage_before()
                     update_provider_recovery(recovery_path, provider, stage, "started")
                 def after(_value, success):
+                    timing_status = None
+                    if stage == "cleanup":
+                        inventory = getattr(getattr(_value, "inventory", None), "value", None)
+                        timing = inventory.get("cleanup_timing") if isinstance(inventory, Mapping) else None
+                        timing_status = (timing.get("status") if isinstance(timing, Mapping)
+                            else getattr(_value, "timing_status", None))
+                        timing_status = _sticky_cleanup_timing(
+                            _saved_cleanup_timing_status(recovery_path, provider), timing_status)
+                    timing_failure = getattr(_value, "timing_failure", None) if stage == "cleanup" else None
+                    if timing_failure is not None and not isinstance(timing_failure, str):
+                        timing_failure = getattr(timing_failure, "message", str(timing_failure))
+                        if not isinstance(timing_failure, str):
+                            timing_failure = str(timing_failure)
+                    if timing_failure is None:
+                        timing_failure = _saved_cleanup_timing_failure(recovery_path, provider)
                     update_provider_recovery(recovery_path, provider, stage,
-                                             "succeeded" if success else "failed")
+                        "succeeded" if success else "failed",
+                        cleanup_timing_status=timing_status,
+                        cleanup_timing_failure=timing_failure)
+                    if stage == "cleanup":
+                        if timing_status in {"late", "unknown"}:
+                            result = results[provider]
+                            result.execution_state = "failed"
+                            result.primary_failure = result.primary_failure or (
+                                f"{provider} cleanup completed with {timing_status} acceptance timing")
+                    if stage == "retrieve":
+                        evidence = getattr(_value, "evidence", None)
+                        archive_status = getattr(evidence, "archive_status", None)
+                        if isinstance(archive_status, Mapping):
+                            update_archive_recovery(recovery_path, provider, archive_status)
             else:
                 after = None
+            if stage == "cleanup":
+                original_action = action
+                def action():
+                    value = original_action()
+                    cleanup_times.append(utc_now())
+                    return value
             succeeded = _call(provider, stage, action, results[provider], before=before,
-                              after=after, verify=verify)
+                              after=after, verify=verify,
+                              aws_cleanup_identity=(workflows[provider].aws_cleanup_identity
+                                  if provider == "aws" and stage == "cleanup" else None),
+                              cleanup_window=cleanup_times)
         except BaseException as exc:
             results[provider].stage_times[stage] = {
                 "started_at": started_at, "finished_at": utc_now()}
@@ -915,8 +1280,6 @@ def run_lifecycle(*, ledger: Any, reservation_request: Any, admission_plan: Any,
                 stage_remainders={
                     "registration": allowance.registration_seconds,
                     "preparation": allowance.preparation_seconds,
-                    "post_provision": _remaining_f11_allowance(allowance, "post_provision").total_seconds,
-                    "stabilization": _remaining_f11_allowance(allowance, "stabilization").total_seconds,
                     "measurement": allowance.measurement_seconds+allowance.measurement_shutdown_seconds,
                     "retrieval": allowance.retrieval_seconds,
                     "cleanup": allowance.cleanup_seconds,
@@ -927,15 +1290,7 @@ def run_lifecycle(*, ledger: Any, reservation_request: Any, admission_plan: Any,
                 or abs(context.cap_deadline_monotonic-(cap_start+cap_seconds)) > 1e-6
                 or abs(context.lifetime_cap_seconds-cap_seconds) > 1e-6):
             raise ValueError("caller lifecycle context does not match the original F11 reservation")
-        stage_remainders = dict(context.stage_remainders)
-        stage_remainders["preparation"] = max(stage_remainders.get("preparation", 0.0),
-                                                allowance.preparation_seconds)
-        stage_remainders["post_provision"] = max(stage_remainders.get("post_provision", 0.0),
-            _remaining_f11_allowance(allowance, "post_provision").total_seconds)
-        stage_remainders["stabilization"] = max(stage_remainders.get("stabilization", 0.0),
-            _remaining_f11_allowance(allowance, "stabilization").total_seconds)
-        context = __import__("dataclasses").replace(context, provider_trigger_monotonic=provider_trigger,
-                                                     stage_remainders=stage_remainders)
+        context = __import__("dataclasses").replace(context, provider_trigger_monotonic=provider_trigger)
     except (KeyError, TypeError, ValueError) as exc:
         return initialization_failed("reserved_timing_invalid",
             f"reserved attempt timing is unavailable or inconsistent ({type(exc).__name__})")
@@ -950,15 +1305,29 @@ def run_lifecycle(*, ledger: Any, reservation_request: Any, admission_plan: Any,
     except BaseException as exc:
         return initialization_failed("workflow_factory_failed",
             f"workflow_factory_failed ({type(exc).__name__}: {exc})")
+    registration_started_monotonic: float | None = None
     def f11_stage_fit(stage: str):
+        nonlocal registration_started_monotonic
         if stage == "cleanup":
             return None
+        observed = getattr(clock, "monotonic", None)
+        monotonic_now = observed() if callable(observed) else observed
+        if isinstance(monotonic_now, bool) or not isinstance(monotonic_now, (int, float)):
+            import time
+            monotonic_now = time.monotonic()
+        if stage == "registration":
+            if registration_started_monotonic is None:
+                registration_started_monotonic = monotonic_now
+            elapsed = max(0.0, monotonic_now-registration_started_monotonic)
+        else:
+            elapsed = 0.0
         return ledger.check_stage_fit(reservation_id, stage=stage,
-            remaining=_remaining_f11_allowance(allowance, stage))
+            remaining=_remaining_f11_allowance(allowance, stage, registration_elapsed=elapsed))
     workflows = {provider: replace(hooks, stage_admission=f11_stage_fit)
                  for provider, hooks in workflows.items()}
     result = execute_provider_workflows(workflows, context=context, clock=clock, max_workers=max_workers,
                                         recovery_path=recovery_path)
+    result.registration_gate_started_monotonic = registration_started_monotonic
     result.admission_status = decision.status
     result.reservation_evidence = decision.evidence
     return result

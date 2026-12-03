@@ -22,6 +22,7 @@ from .common import (
     StrictModel,
     VmRole,
 )
+from ..validation_profiles import DAY_26H_PROFILE, DAY_27H_PROFILE, DAY_PROFILES, PROFILE_SPECS
 
 
 Scalar = Union[str, int, float, bool]
@@ -363,6 +364,20 @@ class CampaignConfiguration(StrictModel):
     admission: AdmissionRequirements
     replacement_context: Optional[ReplacementContext] = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def exact_profile_input_types(cls, value):
+        if isinstance(value, dict):
+            admission = value.get("admission") or {}
+            if isinstance(admission, dict) and admission.get("timing_profile") == "azure_exp901_sweden_acceptance_v1":
+                azure = (value.get("provider_configs") or {}).get("azure") or {}
+                regions, zones = azure.get("regions") or {}, azure.get("zones") or {}
+                if (regions.get("vm_a") != "swedencentral" or regions.get("vm_b") != "swedencentral"
+                        or type(zones.get("vm_a")) is not str or zones.get("vm_a") != "1"
+                        or type(zones.get("vm_b")) is not str or zones.get("vm_b") != "1"):
+                    raise ValueError("timing profile region and zone inputs must use canonical string values")
+        return value
+
     @field_validator("scheduled_start")
     @classmethod
     def timezone_required(cls, value: Optional[datetime]) -> Optional[datetime]:
@@ -388,7 +403,50 @@ class CampaignConfiguration(StrictModel):
         all_clouds = providers == {Provider.AWS, Provider.AZURE, Provider.GCP}
         _validate_protocol_scope(mode, self.context, self.replacement_context, providers, self.scenario,
                                  complete_campaign=True)
-        admission_expected = AdmissionRequirements.expected_for(mode, Scenario(self.scenario))
+        _validate_registered_acceptance_identity(mode, self.context, self.experiment_id,
+                                                 providers, self.scenario)
+        profile = self.admission.timing_profile
+        workflow_profile = self.admission.workflow_profile
+        admission_expected = AdmissionRequirements.expected_for(mode, Scenario(self.scenario), profile, workflow_profile)
+        proposed_week_cap = self.admission.week_workflow_lifetime_cap_seconds
+        if proposed_week_cap is not None:
+            if (mode != ExperimentMode.SHORT_STUDY or profile is not None or workflow_profile is not None
+                    or proposed_week_cap != self.admission.lifetime_cap_seconds):
+                raise ValueError("week_workflow_lifetime_cap_seconds must exactly bind a scheduled short_study config")
+            admission_expected["lifetime_cap_seconds"] = proposed_week_cap
+        if profile == "azure_exp901_sweden_acceptance_v1":
+            azure = self.provider_configs.get(Provider.AZURE)
+            if (self.experiment_id != "EXP-901" or mode != ExperimentMode.ACCEPTANCE
+                    or self.context != "failure_check" or providers != {Provider.AZURE}
+                    or Scenario(self.scenario) != Scenario.SAME_ZONE or azure is None
+                    or azure.vm_shape != "Standard_D4s_v5"
+                    or azure.regions.vm_a != "swedencentral" or azure.regions.vm_b != "swedencentral"
+                    or str(azure.zones.vm_a) != "1" or str(azure.zones.vm_b) != "1"
+                    or azure.placement.kind != "none"):
+                raise ValueError("Azure EXP-901 timing profile requires the exact reviewed Sweden Central zone 1 acceptance scope")
+        elif profile is not None:
+            raise ValueError("unsupported timing profile")
+        if workflow_profile is not None:
+            from ..validation_profiles import PROFILE_SPECS
+            spec = PROFILE_SPECS.get(workflow_profile)
+            expected_providers = {Provider.AWS, Provider.AZURE, Provider.GCP}
+            failure_providers = {"EXP-900": {Provider.AWS}, "EXP-901": {Provider.AZURE}, "EXP-902": {Provider.GCP}}
+            allowed = ((workflow_profile == "all_cloud_acceptance_v1" and self.experiment_id in {"EXP-903", "EXP-003"}
+                        and mode == ExperimentMode.ACCEPTANCE and self.context == "standard"
+                        and providers == expected_providers)
+                       or (workflow_profile == "all_cloud_calibration_v1" and self.experiment_id == "EXP-001"
+                           and mode == ExperimentMode.CALIBRATION and self.context == "standard"
+                           and providers == expected_providers)
+                       or (workflow_profile == "all_cloud_failure_acceptance_v1"
+                           and self.experiment_id in failure_providers
+                           and mode == ExperimentMode.ACCEPTANCE and self.context == "failure_check"
+                           and providers == failure_providers[self.experiment_id])
+                       or (workflow_profile in DAY_PROFILES and self.config_id == "exp-001-day"
+                           and self.experiment_id == "EXP-001" and mode == ExperimentMode.DIAGNOSTIC_DAY
+                           and self.context == "standard" and Scenario(self.scenario) == Scenario.SAME_ZONE
+                           and providers == expected_providers))
+            if spec is None or not allowed:
+                raise ValueError("workflow profile requires the registered all-cloud S1/S3 or calibration scope")
         for name, expected in admission_expected.items():
             if getattr(self.admission, name) != expected:
                 raise ValueError(f"admission.{name} does not match mode/scenario")
@@ -434,29 +492,63 @@ class CampaignConfiguration(StrictModel):
             }[provider][scenario]
             locality = (tuple(item.regions.model_dump().values()), tuple(item.zones.model_dump().values()))
             northern_localities = {
-                Provider.AZURE: (("swedencentral", "swedencentral"), ("1", "1")),
-                Provider.AWS: (("eu-north-1", "eu-north-1"), ("eu-north-1a", "eu-north-1a")),
-                Provider.GCP: {
-                    (("europe-north1", "europe-north1"), (zone, zone))
-                    for zone in ("europe-north1-a", "europe-north1-b", "europe-north1-c")
+                Provider.AZURE: {
+                    Scenario.SAME_ZONE: (("swedencentral", "swedencentral"), ("1", "1")),
+                    Scenario.PLACEMENT_OPTIMIZATION: (("swedencentral", "swedencentral"), ("1", "1")),
                 },
-            }.get(provider)
-            northern_locality_matches = (
-                locality in northern_localities if provider == Provider.GCP else locality == northern_localities
-            )
-            northern_acceptance = (
-                scenario == Scenario.SAME_ZONE
-                and mode == ExperimentMode.ACCEPTANCE
-                and self.context == "failure_check"
-                and providers == {provider}
-                and self.experiment_id == {Provider.AWS: "EXP-900", Provider.AZURE: "EXP-901", Provider.GCP: "EXP-902"}.get(provider)
-                and northern_locality_matches
-            )
-            if locality != expected_locality and not northern_acceptance:
+                Provider.AWS: {
+                    Scenario.SAME_ZONE: (("eu-north-1", "eu-north-1"), ("eu-north-1a", "eu-north-1a")),
+                    Scenario.PLACEMENT_OPTIMIZATION: (("eu-north-1", "eu-north-1"), ("eu-north-1a", "eu-north-1a")),
+                },
+                Provider.GCP: {
+                    Scenario.SAME_ZONE: (("europe-north1", "europe-north1"), ("europe-north1-c", "europe-north1-c")),
+                    Scenario.PLACEMENT_OPTIMIZATION: (("europe-north1", "europe-north1"), ("europe-north1-c", "europe-north1-c")),
+                },
+            }[provider].get(scenario)
+            research_identity = self.experiment_id == ("EXP-001" if scenario == Scenario.SAME_ZONE else "EXP-003")
+            research = (mode in {ExperimentMode.SHORT_STUDY, ExperimentMode.CALIBRATION, ExperimentMode.DIAGNOSTIC_DAY}
+                        and self.context == "standard" and research_identity
+                        and scenario in {Scenario.SAME_ZONE, Scenario.PLACEMENT_OPTIMIZATION}
+                        and (scenario != Scenario.PLACEMENT_OPTIMIZATION or item.placement.kind != "none"))
+            replacement = (mode == ExperimentMode.SHORT_STUDY and self.context == "replacement"
+                           and providers == {provider} and research_identity
+                           and self.replacement_context is not None
+                           and self.replacement_context.replaces_run_id.endswith(f"-{provider.value}")
+                           and scenario in {Scenario.SAME_ZONE, Scenario.PLACEMENT_OPTIMIZATION}
+                           and (scenario != Scenario.PLACEMENT_OPTIMIZATION or item.placement.kind != "none"))
+            acceptance = (mode == ExperimentMode.ACCEPTANCE
+                and ((scenario == Scenario.SAME_ZONE and self.context == "failure_check" and providers == {provider}
+                      and self.experiment_id == {Provider.AWS: "EXP-900", Provider.AZURE: "EXP-901", Provider.GCP: "EXP-902"}[provider])
+                     or (self.context == "standard" and providers == {Provider.AWS, Provider.AZURE, Provider.GCP}
+                         and ((scenario == Scenario.SAME_ZONE and self.experiment_id == "EXP-903")
+                              or (scenario == Scenario.PLACEMENT_OPTIMIZATION and self.experiment_id == "EXP-003")))))
+            northern_supported = locality == northern_localities and (research or replacement or acceptance)
+            if locality != expected_locality and not northern_supported:
                 raise ValueError(f"{provider.value} regions/zones do not match the registered {scenario.value} design")
             expected_collocated = provider == Provider.GCP and scenario == Scenario.PLACEMENT_OPTIMIZATION
             if item.placement.collocated != expected_collocated:
                 raise ValueError("GCP placement intent must use COLLOCATED only for placement_optimization")
+        primary_study = (
+            self.context == "standard"
+            and ((mode in {ExperimentMode.SHORT_STUDY, ExperimentMode.CALIBRATION, ExperimentMode.DIAGNOSTIC_DAY}
+                  and self.experiment_id in {"EXP-001", "EXP-003"})
+                 or (mode == ExperimentMode.ACCEPTANCE and
+                     ((scenario == Scenario.SAME_ZONE and self.experiment_id == "EXP-903")
+                      or (scenario == Scenario.PLACEMENT_OPTIMIZATION and self.experiment_id == "EXP-003"))))
+        )
+        if primary_study:
+            expected_north = {
+                Provider.AWS: {"eu-north-1": "eu-north-1a"},
+                Provider.AZURE: {"swedencentral": "1"},
+                Provider.GCP: {"europe-north1": "europe-north1-c"},
+            }
+            for provider in providers:
+                item = self.provider_configs[provider]
+                selected = expected_north[provider]
+                if any(item.regions.model_dump()[role] not in selected
+                       or item.zones.model_dump()[role] != selected[item.regions.model_dump()[role]]
+                       for role in ("vm_a", "vm_b")):
+                    raise ValueError("primary S1/S3 configs must use the exercised northern regions; Frankfurt needs an explicit reviewed fallback")
         return self
 
     @classmethod
@@ -478,6 +570,69 @@ class CampaignConfiguration(StrictModel):
             for mode, values in mode_specs.items()
         ]
         _add_protocol_scope_schema(schema)
+        schema.setdefault("allOf", []).append({
+            "if": {"properties": {"admission": {"properties": {
+                "timing_profile": {"const": "azure_exp901_sweden_acceptance_v1"}},
+                "required": ["timing_profile"]}}, "required": ["admission"]},
+            "then": {
+                "properties": {
+                    "experiment_id": {"const": "EXP-901"}, "mode": {"const": "acceptance"},
+                    "context": {"const": "failure_check"}, "scenario": {"const": "same_zone"},
+                    "selected_providers": {"const": ["azure"]},
+                    "admission": {"properties": {"lifetime_cap_seconds": {"const": 1800}}},
+                    "provider_configs": {"properties": {"azure": {"properties": {
+                        "vm_shape": {"const": "Standard_D4s_v5"},
+                        "regions": {"properties": {"vm_a": {"const": "swedencentral"}, "vm_b": {"const": "swedencentral"}}},
+                        "zones": {"properties": {"vm_a": {"const": "1"}, "vm_b": {"const": "1"}}},
+                        "placement": {"properties": {"kind": {"const": "none"}}}},
+                        "required": ["vm_shape", "regions", "zones", "placement"]}}, "required": ["azure"]}
+                },
+                "required": ["experiment_id", "mode", "context", "scenario", "selected_providers", "admission", "provider_configs"]
+            }
+        })
+        schema.setdefault("allOf", []).append({
+            "if": {"properties": {"admission": {"properties": {
+                "workflow_profile": {"const": DAY_26H_PROFILE}}, "required": ["workflow_profile"]}},
+                "required": ["admission"]},
+            "then": {"properties": {
+                "config_id": {"const": "exp-001-day"},
+                "experiment_id": {"const": "EXP-001"},
+                "mode": {"const": "diagnostic_day"},
+                "context": {"const": "standard"},
+                "scenario": {"const": "same_zone"},
+                "selected_providers": {"const": ["aws", "azure", "gcp"]},
+                "admission": {"properties": {
+                    "workflow_profile": {"const": DAY_26H_PROFILE},
+                    "lifetime_cap_seconds": {"const": 93600},
+                    "requires_schedule": {"const": True}}},
+            }, "required": ["config_id", "experiment_id", "mode", "context", "scenario",
+                "selected_providers", "admission"]}
+        })
+        schema.setdefault("allOf", []).append({
+            "if": {"properties": {"admission": {"properties": {
+                "workflow_profile": {"const": DAY_27H_PROFILE}}, "required": ["workflow_profile"]}},
+                "required": ["admission"]},
+            "then": {"properties": {
+                "config_id": {"const": "exp-001-day"},
+                "experiment_id": {"const": "EXP-001"},
+                "mode": {"const": "diagnostic_day"},
+                "context": {"const": "standard"},
+                "scenario": {"const": "same_zone"},
+                "selected_providers": {"const": ["aws", "azure", "gcp"]},
+                "admission": {"properties": {
+                    "workflow_profile": {"const": DAY_27H_PROFILE},
+                    "lifetime_cap_seconds": {"const": 97200},
+                    "requires_schedule": {"const": True}}},
+            }, "required": ["config_id", "experiment_id", "mode", "context", "scenario",
+                "selected_providers", "admission"]}
+        })
+        schema.setdefault("allOf", []).append({
+            "if": {"properties": {"mode": {"const": "acceptance"}, "scenario": {"const": "same_zone"}},
+                "required": ["mode", "scenario"],
+                "not": {"properties": {"admission": {"properties": {"timing_profile": {
+                    "const": "azure_exp901_sweden_acceptance_v1"}}, "required": ["timing_profile"]}}}},
+            "then": {"properties": {"admission": {"properties": {"lifetime_cap_seconds": {"const": 1200}}}}}
+        })
         return schema
 
 
@@ -547,6 +702,12 @@ class ResolvedObservation(StrictModel):
             scheduled_start=self.scheduled_start, schedule_entry=self.schedule_entry.value,
             benchmark=self.benchmark, measurement_units=self.measurement_units, admission=self.admission,
         )
+        if self.admission.timing_profile:
+            pc = self.provider_config
+            if (Provider(self.provider) != Provider.AZURE or pc.vm_shape != "Standard_D4s_v5"
+                    or pc.regions.vm_a != "swedencentral" or pc.regions.vm_b != "swedencentral"
+                    or pc.zones.vm_a != "1" or pc.zones.vm_b != "1" or pc.placement.kind != "none"):
+                raise ValueError("resolved timing profile is not bound to the reviewed Azure pair")
         expected_layout = ArtifactLayout.for_mode(self.mode, self.measurement_units)
         if self.artifact_layout.mode is None:
             object.__setattr__(self, "artifact_layout", expected_layout)
@@ -603,6 +764,12 @@ class ResolvedCampaign(StrictModel):
                 self.config_id, self.experiment_id, self.mode, self.context, self.replacement_context, self.scenario, self.scheduled_start,
                 self.schedule_entry, self.measurement_units, self.admission, self.benchmark, self.options):
                 raise ValueError("observation shared intent must match campaign")
+            if self.admission.timing_profile:
+                pc = item.provider_config
+                if (pc.vm_shape != "Standard_D4s_v5" or pc.regions.vm_a != "swedencentral"
+                        or pc.regions.vm_b != "swedencentral" or pc.zones.vm_a != "1"
+                        or pc.zones.vm_b != "1" or pc.placement.kind != "none"):
+                    raise ValueError("resolved timing profile is not bound to the reviewed Azure pair")
         return self
 
     @classmethod
@@ -670,6 +837,28 @@ def _validate_protocol_scope(
         raise ValueError("replacement context must select only the replaced provider")
 
 
+def _validate_registered_acceptance_identity(
+    mode: ExperimentMode, context: str, experiment_id: str,
+    providers: set[Provider] | list[Provider], scenario: Scenario,
+) -> None:
+    mode = ExperimentMode(mode)
+    context = str(getattr(context, "value", context))
+    scenario = Scenario(scenario)
+    if mode != ExperimentMode.ACCEPTANCE:
+        return
+    if context == "failure_check":
+        expected = {Provider.AWS: "EXP-900", Provider.AZURE: "EXP-901", Provider.GCP: "EXP-902"}
+        if scenario != Scenario.SAME_ZONE or len(providers) != 1:
+            raise ValueError("failure_check requires one registered provider-specific same_zone acceptance identity")
+        provider = next(iter(providers))
+        if experiment_id != expected[Provider(provider)]:
+            raise ValueError("failure_check experiment identity must match its registered provider")
+    elif context == "standard":
+        expected = {Scenario.SAME_ZONE: "EXP-903", Scenario.PLACEMENT_OPTIMIZATION: "EXP-003"}
+        if scenario in expected and experiment_id != expected[scenario]:
+            raise ValueError("standard S1/S3 acceptance requires its registered experiment identity")
+
+
 def _add_protocol_scope_schema(schema: Dict[str, Any], *, observation: bool = False) -> None:
     same_zone = {"if": {"properties": {"mode": {"enum": ["calibration", "diagnostic_day"]}},
                          "required": ["mode"]},
@@ -692,11 +881,31 @@ def _add_protocol_scope_schema(schema: Dict[str, Any], *, observation: bool = Fa
         "else": {"properties": {"replacement_context": {"type": "null"}}},
     }
     failure_check = {"if": {"properties": {"context": {"const": "failure_check"}}, "required": ["context"]},
-                     "then": {"properties": {"mode": {"const": "acceptance"}}}}
+                     "then": {"properties": {"mode": {"const": "acceptance"},
+                         "scenario": {"const": "same_zone"}}}}
     schema.setdefault("allOf", []).extend([same_zone, replacement, failure_check])
     if observation:
         # Provider-specific suffix validation is emitted as one conditional per provider.
         for provider in ("aws", "azure", "gcp"):
+            acceptance_id = {"aws": "EXP-900", "azure": "EXP-901", "gcp": "EXP-902"}[provider]
+            schema["allOf"].append({
+                "if": {"properties": {"context": {"const": "failure_check"}, "provider": {"const": provider}},
+                      "required": ["context", "provider"]},
+                "then": {"properties": {"experiment_id": {"const": acceptance_id},
+                                             "scenario": {"const": "same_zone"}}},
+            })
+            schema["allOf"].append({
+                "if": {"properties": {"mode": {"const": "acceptance"}, "context": {"const": "standard"},
+                        "scenario": {"const": "same_zone"}},
+                      "required": ["mode", "context", "scenario"]},
+                "then": {"properties": {"experiment_id": {"const": "EXP-903"}}},
+            })
+            schema["allOf"].append({
+                "if": {"properties": {"mode": {"const": "acceptance"}, "context": {"const": "standard"},
+                        "scenario": {"const": "placement_optimization"}},
+                      "required": ["mode", "context", "scenario"]},
+                "then": {"properties": {"experiment_id": {"const": "EXP-003"}}},
+            })
             schema["allOf"].append({
                 "if": {"properties": {"provider": {"const": provider}, "context": {"const": "replacement"}},
                       "required": ["provider", "context"]},
@@ -706,6 +915,10 @@ def _add_protocol_scope_schema(schema: Dict[str, Any], *, observation: bool = Fa
             })
     else:
         schema["allOf"].append({
+            "if": {"properties": {"context": {"const": "failure_check"}}, "required": ["context"]},
+            "then": {"properties": {"selected_providers": {"minItems": 1, "maxItems": 1}}},
+        })
+        schema["allOf"].append({
             "if": {"not": {"properties": {"context": {"enum": ["failure_check", "replacement"]}},
                              "required": ["context"]}},
             "then": {"properties": {"selected_providers": {
@@ -714,6 +927,25 @@ def _add_protocol_scope_schema(schema: Dict[str, Any], *, observation: bool = Fa
             }}}
         })
         for provider in ("aws", "azure", "gcp"):
+            acceptance_id = {"aws": "EXP-900", "azure": "EXP-901", "gcp": "EXP-902"}[provider]
+            schema["allOf"].append({
+                "if": {"properties": {"context": {"const": "failure_check"},
+                        "selected_providers": {"contains": {"const": provider}}},
+                      "required": ["context", "selected_providers"]},
+                "then": {"properties": {"experiment_id": {"const": acceptance_id}}},
+            })
+            schema["allOf"].append({
+                "if": {"properties": {"mode": {"const": "acceptance"}, "context": {"const": "standard"},
+                        "scenario": {"const": "same_zone"}},
+                      "required": ["mode", "context", "scenario"]},
+                "then": {"properties": {"experiment_id": {"const": "EXP-903"}}},
+            })
+            schema["allOf"].append({
+                "if": {"properties": {"mode": {"const": "acceptance"}, "context": {"const": "standard"},
+                        "scenario": {"const": "placement_optimization"}},
+                      "required": ["mode", "context", "scenario"]},
+                "then": {"properties": {"experiment_id": {"const": "EXP-003"}}},
+            })
             schema["allOf"].append({
                 "if": {"properties": {"context": {"const": "replacement"}, "replacement_context": {
                     "properties": {"replaces_run_id": {"pattern": f"-{provider}$"}}, "required": ["replaces_run_id"]}},
@@ -733,15 +965,58 @@ def _validate_resolved_protocol(
 ) -> None:
     normalized_mode = ExperimentMode(mode)
     normalized_context = str(getattr(context, "value", context))
+    profile = admission.timing_profile
+    workflow_profile = admission.workflow_profile
+    if profile == "azure_exp901_sweden_acceptance_v1":
+        if (experiment_id != "EXP-901" or normalized_mode != ExperimentMode.ACCEPTANCE
+                or normalized_context != "failure_check" or set(map(Provider, provider_set)) != {Provider.AZURE}
+                or Scenario(scenario) != Scenario.SAME_ZONE
+                or (observation_provider is not None and Provider(observation_provider) != Provider.AZURE)):
+            raise ValueError("resolved Azure EXP-901 timing profile identity mismatch")
+    elif profile is not None:
+        raise ValueError("unsupported timing profile")
+    if workflow_profile is not None:
+        failure_scope = {"EXP-900": {Provider.AWS}, "EXP-901": {Provider.AZURE}, "EXP-902": {Provider.GCP}}
+        def provider_scope_matches(expected):
+            selected = set(map(Provider, provider_set))
+            if observation_provider is None:
+                return selected == expected
+            return selected == {Provider(observation_provider)} and Provider(observation_provider) in expected
+
+        valid = ((workflow_profile == "all_cloud_acceptance_v1" and normalized_mode == ExperimentMode.ACCEPTANCE
+                  and experiment_id in {"EXP-903", "EXP-003"} and normalized_context == "standard"
+                  and provider_scope_matches({Provider.AWS, Provider.AZURE, Provider.GCP}))
+                 or (workflow_profile == "all_cloud_calibration_v1" and normalized_mode == ExperimentMode.CALIBRATION
+                     and experiment_id == "EXP-001" and normalized_context == "standard"
+                     and provider_scope_matches({Provider.AWS, Provider.AZURE, Provider.GCP}))
+                 or (workflow_profile == "all_cloud_failure_acceptance_v1" and normalized_mode == ExperimentMode.ACCEPTANCE
+                     and experiment_id in failure_scope and normalized_context == "failure_check"
+                     and provider_scope_matches(failure_scope[experiment_id]))
+                 or (workflow_profile in DAY_PROFILES and config_id == "exp-001-day"
+                     and normalized_mode == ExperimentMode.DIAGNOSTIC_DAY
+                     and experiment_id == "EXP-001" and normalized_context == "standard"
+                     and Scenario(scenario) == Scenario.SAME_ZONE
+                     and provider_scope_matches({Provider.AWS, Provider.AZURE, Provider.GCP})))
+        if not valid:
+            raise ValueError("resolved workflow profile identity/scope mismatch")
     benchmark.validate_mode(normalized_mode)
     _validate_protocol_scope(normalized_mode, context, replacement_context, provider_set, scenario,
                              observation_provider=observation_provider,
                              complete_campaign=observation_provider is None)
+    _validate_registered_acceptance_identity(normalized_mode, context, experiment_id,
+                                             provider_set, scenario)
     if measurement_units != derive_measurement_units(normalized_mode, benchmark):
         raise ValueError("resolved measurement units must be derived from benchmark mode and N state")
-    for name, expected in AdmissionRequirements.expected_for(normalized_mode, scenario).items():
+    for name, expected in AdmissionRequirements.expected_for(normalized_mode, scenario, profile, workflow_profile).items():
+        if name == "lifetime_cap_seconds" and admission.week_workflow_lifetime_cap_seconds is not None:
+            if (normalized_mode != ExperimentMode.SHORT_STUDY
+                    or admission.week_workflow_lifetime_cap_seconds != admission.lifetime_cap_seconds):
+                raise ValueError("resolved WEEK lifetime input differs from its admission cap")
+            expected = admission.week_workflow_lifetime_cap_seconds
         if getattr(admission, name) != expected:
             raise ValueError(f"resolved identity admission.{name} must match mode and scenario")
+    if admission.week_workflow_lifetime_cap_seconds is not None and normalized_mode != ExperimentMode.SHORT_STUDY:
+        raise ValueError("resolved WEEK lifetime binding is only valid for short_study")
     if scheduled_start is not None and (scheduled_start.tzinfo is None or scheduled_start.utcoffset() is None):
         raise ValueError("resolved scheduled_start must include a timezone")
     if schedule_entry is not None:
@@ -842,16 +1117,28 @@ def _resolved_protocol_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
             scheduled = mode in {"short_study", "calibration", "diagnostic_day"}
             admission_values = {
                 "priority": priority,
-                "lifetime_cap_seconds": 1200 if mode in {"acceptance", "short_study"} else 1800 if mode == "calibration" else 87600,
+                **({} if mode == "acceptance" and scenario == "same_zone" else {
+                    "lifetime_cap_seconds": ({"type": "integer", "minimum": 1200, "maximum": 21600}
+                        if mode == "short_study" else
+                        1200 if mode == "acceptance" else 1800 if mode == "calibration" else 87600)}),
                 "requires_common_n": mode in {"short_study", "diagnostic_day"},
                 "requires_schedule": scheduled,
                 "requires_primary_review": scheduled and priority in {"P2", "P3"},
                 "requires_expiry": True,
             }
+            schema_if = {"allOf": [mode_condition["if"], {"properties": {"scenario": {"const": scenario}}, "required": ["scenario"]}]}
+            profile_ids = {"acceptance": ("all_cloud_acceptance_v1", "all_cloud_failure_acceptance_v1"),
+                           "calibration": ("all_cloud_calibration_v1",),
+                           "diagnostic_day": tuple(sorted(DAY_PROFILES))}.get(mode, ())
+            if profile_ids:
+                schema_if["not"] = {"anyOf": [{"properties": {"admission": {"properties": {
+                    "workflow_profile": {"const": profile_id}}, "required": ["workflow_profile"]}}, "required": ["admission"]}
+                    for profile_id in profile_ids]}
             schema_constraints.append({
-                "if": {"allOf": [mode_condition["if"], {"properties": {"scenario": {"const": scenario}}, "required": ["scenario"]}]},
+                "if": schema_if,
                 "then": {"properties": {"admission": {"properties": {
-                    key: {"const": value} for key, value in admission_values.items()
+                    key: value if isinstance(value, dict) else {"const": value}
+                    for key, value in admission_values.items()
                 }}}},
             })
         if n_index >= 0:
@@ -886,7 +1173,88 @@ def _resolved_protocol_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
                     ] + [{"properties": {"streams": {"const": common_n}}}]}}},
                 }
                 schema_constraints.append(stream_constraint)
+    schema_constraints.append({
+        "if": {"properties": {"mode": {"const": "acceptance"}, "scenario": {"const": "same_zone"}},
+               "required": ["mode", "scenario"],
+               "not": {"anyOf": [
+                   {"properties": {"admission": {"properties": {"timing_profile": {
+                       "const": "azure_exp901_sweden_acceptance_v1"}}, "required": ["timing_profile"]}}},
+                   {"properties": {"admission": {"properties": {"workflow_profile": {
+                       "const": "all_cloud_acceptance_v1"}}, "required": ["workflow_profile"]}}},
+                   {"properties": {"admission": {"properties": {"workflow_profile": {
+                       "const": "all_cloud_failure_acceptance_v1"}}, "required": ["workflow_profile"]}}}] }},
+        "then": {"properties": {"admission": {"properties": {"lifetime_cap_seconds": {"const": 1200}}}}}
+    })
+    schema_constraints.append({
+        "if": {"properties": {"mode": {"const": "short_study"}, "admission": {
+            "properties": {"lifetime_cap_seconds": {"minimum": 1201}},
+            "required": ["lifetime_cap_seconds"]}}, "required": ["mode", "admission"]},
+        "then": {"properties": {"admission": {
+            "required": ["week_workflow_lifetime_cap_seconds"],
+            "properties": {"week_workflow_lifetime_cap_seconds": {"type": "integer",
+                "minimum": 1200, "maximum": 21600}}}}}
+    })
+    for workflow_profile, spec in PROFILE_SPECS.items():
+        profile_context = "failure_check" if workflow_profile == "all_cloud_failure_acceptance_v1" else "standard"
+        profile_properties = {"mode": {"const": spec["mode"]},
+            "context": {"const": profile_context},
+            "admission": {"properties": {"lifetime_cap_seconds": {"const": spec["cap_seconds"]}}}}
+        if workflow_profile in DAY_PROFILES:
+            profile_properties.update({
+                "config_id": {"const": "exp-001-day"},
+                "experiment_id": {"const": "EXP-001"},
+                "scenario": {"const": "same_zone"},
+                "selected_providers": {"const": ["aws", "azure", "gcp"]},
+            })
+            profile_properties["admission"]["properties"]["requires_schedule"] = {"const": True}
+        schema_constraints.append({
+            "if": {"properties": {"admission": {"properties": {"workflow_profile": {"const": workflow_profile}},
+                "required": ["workflow_profile"]}}, "required": ["admission"]},
+            "then": {"properties": profile_properties}
+        })
     schema.setdefault("allOf", []).extend(schema_constraints)
+    profile_then = {"properties": {
+        "experiment_id": {"const": "EXP-901"}, "mode": {"const": "acceptance"},
+        "context": {"const": "failure_check"}, "scenario": {"const": "same_zone"},
+        "admission": {"properties": {"lifetime_cap_seconds": {"const": 1800}}}
+    }}
+    if "provider" in schema.get("properties", {}):
+        profile_then["properties"]["provider"] = {"const": "azure"}
+        profile_then["properties"]["provider_config"] = {"properties": {
+            "vm_shape": {"const": "Standard_D4s_v5"},
+            "regions": {"properties": {"vm_a": {"const": "swedencentral"}, "vm_b": {"const": "swedencentral"}}},
+            "zones": {"properties": {"vm_a": {"const": "1"}, "vm_b": {"const": "1"}}},
+            "placement": {"properties": {"kind": {"const": "none"}}}
+        }}
+    else:
+        profile_then["properties"]["selected_providers"] = {"const": ["azure"]}
+        profile_then["properties"]["observations"] = {
+            "items": {
+                "properties": {
+                    "admission": {"properties": {"timing_profile": {"const": "azure_exp901_sweden_acceptance_v1"},
+                                                     "lifetime_cap_seconds": {"const": 1800}}},
+                    "provider": {"const": "azure"},
+                    "provider_config": {"properties": {
+                        "vm_shape": {"const": "Standard_D4s_v5"},
+                        "regions": {"properties": {"vm_a": {"const": "swedencentral"}, "vm_b": {"const": "swedencentral"}}},
+                        "zones": {"properties": {"vm_a": {"const": "1"}, "vm_b": {"const": "1"}}},
+                        "placement": {"properties": {"kind": {"const": "none"}}}
+                    }},
+                },
+                "required": ["admission", "provider", "provider_config"],
+            }
+        }
+    schema_constraints.extend([
+        {"if": {"properties": {"admission": {"properties": {"timing_profile": {
+            "const": "azure_exp901_sweden_acceptance_v1"}}, "required": ["timing_profile"]}},
+            "required": ["admission"]}, "then": profile_then},
+        {"if": {"properties": {"mode": {"const": "acceptance"}, "scenario": {"const": "same_zone"}},
+            "required": ["mode", "scenario"],
+            "not": {"properties": {"admission": {"properties": {"timing_profile": {
+                "const": "azure_exp901_sweden_acceptance_v1"}}, "required": ["timing_profile"]}}}},
+         "then": {"properties": {"admission": {"properties": {"lifetime_cap_seconds": {"const": 1200}}}}}}
+    ])
+    schema.setdefault("allOf", []).extend(schema_constraints[-2:])
     return schema
 
 

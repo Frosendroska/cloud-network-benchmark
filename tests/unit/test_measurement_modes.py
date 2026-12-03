@@ -15,6 +15,8 @@ def test_acceptance_uses_idle_single_aggregate_order_and_two_pauses(repository_r
     assert result.executed_unit_ids == tuple(unit.unit_id for unit in item.measurement_units)
     assert [h.request.argv[0] for h in processes.handles] == ["sockperf", "sockperf", "iperf3", "sockperf", "iperf3"]
     iperf = [h.request.argv for h in processes.handles if h.request.argv[0] == "iperf3"]
+    probes = [h.request.argv for h in processes.handles if h.request.argv[0] == "sockperf"]
+    assert [argv[argv.index("-t") + 1] for argv in probes] == ["20", "20", "20"]
     assert all(argv[argv.index("-t") + 1] == "10" for argv in iperf)
     assert [argv[argv.index("-P") + 1] for argv in iperf] == ["1", "4"]
     assert clock.waits == [10, 10]
@@ -143,7 +145,7 @@ def test_short_study_uses_sixty_second_units_and_fixed_order(repository_root, tm
     assert [handle.request.argv[handle.request.argv.index("-t") + 1]
             for handle in processes.handles if handle.request.argv[0] == "iperf3"] == ["60", "60"]
     probes = [handle.request.argv for handle in processes.handles if handle.request.argv[0] == "sockperf"]
-    assert [argv[argv.index("-t") + 1] for argv in probes] == ["66", "70", "70"]
+    assert [argv[argv.index("-t") + 1] for argv in probes] == ["70", "70", "70"]
     assert len(result.executed_unit_ids) == 3
     assert clock.waits == [10, 10]
 

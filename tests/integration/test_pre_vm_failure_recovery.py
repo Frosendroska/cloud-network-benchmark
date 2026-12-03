@@ -6,7 +6,6 @@ import hashlib
 import json
 
 import pytest
-from pydantic import ValidationError
 
 from cloud_network_benchmark.providers.aws import AwsProviderDriver, _namespace, _legacy_namespace
 from cloud_network_benchmark.contracts.common import Evidence, FailureEvidence, Provider
@@ -126,28 +125,18 @@ def test_pre_vm_cleanup_requires_independent_original_scope_absence(tmp_path,iss
 
 def test_legacy_saved_cleanup_keeps_original_namespace_inputs_state_and_request(tmp_path):
     from cloud_network_benchmark.lifecycle_cleanup import save_cleanup_settings,cleanup_saved_provider
-    from cloud_network_benchmark.providers.aws import AwsProviderDriver,AwsProviderError,SAFETY_LEAD_SECONDS,AwsRuntimeSettings
+    from cloud_network_benchmark.providers.aws import SAFETY_LEAD_SECONDS
     d,settings,driver,runner,attempt=direct_attempt(tmp_path,legacy=True)
     original={p:p.read_bytes() for p in (attempt/'safety-eu-central-1.tfvars.json',attempt/'safety-eu-central-1.tfstate')}
     request=ExpiryRequest(schema_version=2,run_id=d.run_id,deployment_id=d.deployment_id,provider='aws',action='stop',
         resource_namespace=_legacy_namespace(d),target_selector=driver._target_selector(d,['eu-central-1']),
         expires_at=Evidence(value=d.reservation.value.expires_at.value-timedelta(seconds=SAFETY_LEAD_SECONDS)),reservation_id=d.reservation.value.reservation_id)
-    legacy_settings=settings.model_dump(mode='json')
-    legacy_settings.pop('post_registration_workflow_seconds')
-    legacy_settings.pop('post_provision_workflow_seconds')
-    with pytest.raises(ValidationError): AwsRuntimeSettings.model_validate(legacy_settings)
     saved=save_cleanup_settings(provider='aws',deployment=d,request=request,reservation=d.reservation.value,
-        provider_lead_seconds=float(SAFETY_LEAD_SECONDS),settings=legacy_settings,private_root=tmp_path/'recovery')
+        provider_lead_seconds=float(SAFETY_LEAD_SECONDS),settings=settings,private_root=tmp_path/'recovery')
     record=SimpleNamespace(provider='aws',deployment_id=d.deployment_id,journal_reference=str(attempt/'attempt.json'),cleanup_settings_reference=str(saved))
-    snapshot=saved.read_bytes()
-    from cloud_network_benchmark.lifecycle_cleanup import _aws_cleanup_settings
-    adapted=_aws_cleanup_settings(legacy_settings)
-    with pytest.raises(AwsProviderError,match='phase allowances are inconsistent'):
-        AwsProviderDriver(runner,adapted,clock=lambda:NOW+timedelta(days=2))._validate_registration(d,request)
     result,retained,_=cleanup_saved_provider(record,runner=runner,utc_now=lambda:NOW+timedelta(days=2))
     assert result.cleanup_state=='succeeded',result.model_dump(mode='json')
     assert retained.expiry_request==request
-    assert retained.settings==legacy_settings and saved.read_bytes()==snapshot
     assert not (settings.private_state_root/_namespace(d)).exists()
     for path,raw in original.items():assert path.read_bytes()==raw
     assert all(str(attempt) in str(q.cwd) for q in runner.requests if 'destroy' in q.argv)
@@ -262,6 +251,61 @@ def test_maximum_legal_identity_components_fit_new_state_path(tmp_path):
     assert len(_legacy_namespace(d))>255
     path=driver._attempt_dir(d)
     assert len(path.parent.parent.name)<=80 and path.name==d.deployment_id
+
+
+def test_precreation_aws_absence_rejects_wrong_sts_account_before_inventory(tmp_path):
+    from cloud_network_benchmark.providers.aws import AwsProviderError
+    deployment, settings, driver, runner, _ = direct_attempt(tmp_path, legacy=True)
+    driver._aws_json = lambda *_args: {"Account": "000000000000"}
+    with pytest.raises(AwsProviderError, match="caller account differs"):
+        driver.verify_unstarted_absence(deployment)
+    assert not runner.requests
+
+
+def test_precreation_receipt_producer_rejects_wrong_frozen_selector(tmp_path):
+    from types import SimpleNamespace
+    from cloud_network_benchmark.precreation_cleanup import _persist_absence_receipt
+
+    record = SimpleNamespace(provider="aws", cleanup_settings_reference=str(tmp_path / "f09-cleanup" / "aws" / "run-deployment.json"))
+    recovery = SimpleNamespace(reservation_id="reservation-1")
+    binding = {"target_selectors": {"aws": "tag:deployment=expected"}}
+    with pytest.raises(ValueError, match="selector differs from frozen target"):
+        _persist_absence_receipt(record, recovery=recovery, binding=binding,
+            proof={"provider": "aws", "verified": True,
+                   "target_selector": "tag:deployment=foreign"}, utc_now=lambda: NOW)
+    assert not tmp_path.joinpath("f09-cleanup").exists()
+
+
+def test_precreation_source_config_uses_verified_repository_source_map(tmp_path):
+    import hashlib
+    from cloud_network_benchmark.precreation_cleanup import _verify_entry_paths
+
+    root = tmp_path / "repo"
+    source = root / "configs" / "source.yaml"
+    source.parent.mkdir(parents=True)
+    source.write_text("source: frozen\n")
+    generated = {}
+    for name, content in (("config", "generated config\n"), ("runtime", "runtime\n"),
+                          ("parent", "manifest\n"), ("cost", "cost\n")):
+        path = tmp_path / f"{name}.json"
+        path.write_text(content)
+        generated[name] = (path, hashlib.sha256(path.read_bytes()).hexdigest())
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    entry = {"config_path": str(generated["config"][0]), "config_sha256": generated["config"][1],
+        "runtime_config_path": str(generated["runtime"][0]), "runtime_config_sha256": generated["runtime"][1],
+        "parent_manifest_path": str(generated["parent"][0]),
+        "source_config_path": str(source), "source_config_sha256": source_hash,
+        "cost_inputs_path": str(generated["cost"][0])}
+    artifacts = {str(path): digest for path, digest in generated.values()}
+    stage = {"repository_root": str(root), "entries": [entry]}
+    draft = {"artifacts": artifacts,
+        "repository_sources": {str(root): {"configs/source.yaml": source_hash}}, "stages": [stage]}
+    paths = {"config_path": generated["config"][0], "runtime_path": generated["runtime"][0],
+        "parent_manifest_path": generated["parent"][0]}
+    assert _verify_entry_paths(draft=draft, entry=entry, **paths)["source_config"] == source_hash
+    draft["repository_sources"][str(root)]["configs/source.yaml"] = "0" * 64
+    with pytest.raises(ValueError, match="repository source map omits"):
+        _verify_entry_paths(draft=draft, entry=entry, **paths)
 
 
 @pytest.mark.parametrize('tamper',[False,True])

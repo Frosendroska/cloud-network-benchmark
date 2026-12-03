@@ -22,6 +22,19 @@ def deadline() -> RemoteDeadline:
 def bootstrap_config() -> BootstrapConfig:
     return BootstrapConfig(sources=[SourceBuild(tool="sockperf", source_url="https://example.invalid/sockperf.tar.gz", source_reference="sockperf-src", archive_name="sockperf.tar.gz", source_sha256="a"*64), SourceBuild(tool="iperf3", source_url="https://example.invalid/iperf3.tar.gz", source_reference="iperf3-src", archive_name="iperf3.tar.gz", source_sha256="b"*64)], remote_root="/var/lib/cnb", workspace="/var/lib/cnb/work", install_prefix="/var/lib/cnb/install")
 
+def cloud_init_status_output(*, recoverable: bool = False) -> str:
+    warning = "synthetic recoverable warning"
+    recoverable_errors = {"modules-final": [warning]} if recoverable else {}
+    return json.dumps({"datasource": "DataSourceNoCloud", "boot_status_code": "enabled-by-generator",
+        "status": "done", "extended_status": "degraded done" if recoverable else "done",
+        "detail": "DataSourceNoCloud", "errors": [], "recoverable_errors": recoverable_errors,
+        "last_update": "Tue, 29 Nov 2026 00:00:00 +0000", "stage": None,
+        "init-local": {"start": 1.0, "finished": 2.0, "errors": []},
+        "init": {"start": 2.0, "finished": 3.0, "errors": []},
+        "modules-config": {"start": 3.0, "finished": 4.0, "errors": []},
+        "modules-final": {"start": 4.0, "finished": 5.0, "errors": [],
+            "recoverable_errors": recoverable_errors}})
+
 def result(action_id: str, stdout: str="", success: bool=True, stderr: str="") -> CommandResult:
     now=datetime.now(timezone.utc)
     return CommandResult(action_id=action_id, outcome="succeeded" if success else "failed", started_at=now, finished_at=now, duration_seconds=0, exit_code=0 if success else 1, stdout=stdout, stderr=stderr)
@@ -41,15 +54,15 @@ class BootstrapRunner:
     def run(self, request):
         self.requests.append(request); aid=request.action_id
         if aid==self.fail_action: return result(aid, success=False, stderr="failed")
-        if aid.endswith("cloud-init"): out="status: done"
+        if aid.endswith("cloud-init"): out=cloud_init_status_output()
         elif "listener-verify-" in aid:
             tool=aid.rsplit("-",1)[-1]
             port=11111 if tool=="sockperf" else 5201
             args=f"server -i 10.0.0.2 -p {port}" if tool=="sockperf" else f"-s -B 10.0.0.2 -p {port} --json-stream --forceflush"
-            out=f"LoadState=loaded\nActiveState=active\nMainPID={20 if tool=='sockperf' else 21}\nExecStart={{ path=/var/lib/cnb/install/bin/{tool}; argv[]=/var/lib/cnb/install/bin/{tool} {args}; }}\nStandardOutput=append:/var/lib/cnb/results/{'server-logs/sockperf.log' if tool=='sockperf' else 'server-logs/iperf3-server.jsonl'}\nStandardError=append:/var/lib/cnb/results/{'server-logs/sockperf.err' if tool=='sockperf' else 'server-logs/iperf3-server.err'}\nRestart=no\n"
+            out=f"LoadState=loaded\nActiveState=active\nMainPID={20 if tool=='sockperf' else 21}\nExecStart={{ path=/var/lib/cnb/install/bin/{tool}; argv[]=/var/lib/cnb/install/bin/{tool} {args}; }}\nStandardOutput=append:/var/lib/cnb/work/{'server-logs/sockperf.log' if tool=='sockperf' else 'server-logs/iperf3-server.jsonl'}\nStandardError=append:/var/lib/cnb/work/{'server-logs/sockperf.err' if tool=='sockperf' else 'server-logs/iperf3-server.err'}\nRestart=no\n"
         elif "listener-config-" in aid:
             tool=aid.rsplit("-",1)[-1]
-            out=f"# /run/systemd/transient/cnb-campaign-aws-deployment-{tool}.service\n[Service]\nStandardOutput=append:/var/lib/cnb/results/{'server-logs/sockperf.log' if tool=='sockperf' else 'server-logs/iperf3-server.jsonl'}\nStandardError=append:/var/lib/cnb/results/{'server-logs/sockperf.err' if tool=='sockperf' else 'server-logs/iperf3-server.err'}\n"
+            out=f"# /run/systemd/transient/cnb-campaign-aws-deployment-{tool}.service\n[Service]\nStandardOutput=append:/var/lib/cnb/work/{'server-logs/sockperf.log' if tool=='sockperf' else 'server-logs/iperf3-server.jsonl'}\nStandardError=append:/var/lib/cnb/work/{'server-logs/sockperf.err' if tool=='sockperf' else 'server-logs/iperf3-server.err'}\n"
         elif "listener-process-" in aid:
             tool=aid.rsplit("-",1)[-1]; pid=20 if tool=="sockperf" else 21
             out=f"/var/lib/cnb/install/bin/{tool}\n"+"c"*64+f" /proc/{pid}/exe"
@@ -58,7 +71,7 @@ class BootstrapRunner:
             if not self.existing_listeners: out="LoadState=not-found\n"
             else:
                 port=11111 if tool=="sockperf" else (5202 if self.mismatched_listener else 5201)
-                out=f"LoadState=loaded\nActiveState=active\nMainPID={20 if tool=='sockperf' else 21}\nExecStart={{ path=/var/lib/cnb/install/bin/{tool}; argv[]=/var/lib/cnb/install/bin/{tool} {'server -i 10.0.0.2 -p '+str(port) if tool=='sockperf' else '-s -B 10.0.0.2 -p '+str(port)+' --json-stream --forceflush'}; }}\nStandardOutput=append:/var/lib/cnb/results/{'server-logs/sockperf.log' if tool=='sockperf' else 'server-logs/iperf3-server.jsonl'}\nStandardError=append:/var/lib/cnb/results/{'server-logs/sockperf.err' if tool=='sockperf' else 'server-logs/iperf3-server.err'}\nRestart=no\n"
+                out=f"LoadState=loaded\nActiveState=active\nMainPID={20 if tool=='sockperf' else 21}\nExecStart={{ path=/var/lib/cnb/install/bin/{tool}; argv[]=/var/lib/cnb/install/bin/{tool} {'server -i 10.0.0.2 -p '+str(port) if tool=='sockperf' else '-s -B 10.0.0.2 -p '+str(port)+' --json-stream --forceflush'}; }}\nStandardOutput=append:/var/lib/cnb/work/{'server-logs/sockperf.log' if tool=='sockperf' else 'server-logs/iperf3-server.jsonl'}\nStandardError=append:/var/lib/cnb/work/{'server-logs/sockperf.err' if tool=='sockperf' else 'server-logs/iperf3-server.err'}\nRestart=no\n"
         elif "acl" in aid and "inspect" in aid:
             if self.existing_acl or self.created_acl: out=nft_listing("campaign-aws-deployment", numeric_priority=" -y " in request.argv[-1])
             else: return result(aid,success=False,stderr="No such file or directory")
@@ -68,7 +81,6 @@ class BootstrapRunner:
         elif aid.endswith("-6") and any(f"-{tool}-6" in aid for tool in ("sockperf","iperf3")): out="sockperf version 3.10" if "sockperf" in aid else "iperf3 version 3.17"
         elif aid.endswith("-7") and any(f"-{tool}-7" in aid for tool in ("sockperf","iperf3")): out="c"*64+f" /var/lib/cnb/install/bin/{'sockperf' if 'sockperf' in aid else 'iperf3'}"
         elif aid.endswith("-8") and any(f"-{tool}-8" in aid for tool in ("sockperf","iperf3")): out=("Usage: sockperf [options]\nserver under-load" if "sockperf" in aid else "Usage: iperf3 [options]\n-s -c -B -p -P -t -O -i -l -C cubic -Z -J --get-server-output --json-stream --forceflush")
-        elif request.argv and request.argv[-1].startswith("python3 -c "): out="CNB_TCP_CONGESTION=cubic"
         elif aid.endswith("-9") and "sockperf" in aid: out="Usage: sockperf server -i -p"
         elif aid.endswith("-10") and "sockperf" in aid: out="Usage: sockperf under-load -i -p -m --mps --reply-every --full-rtt --no-rdtsc --full-log -t"
         elif "listener-" in aid: out="Active: active (running)"
@@ -93,7 +105,7 @@ def readiness_output(request, prepared):
     if "unit-config-" in aid:
         tool="sockperf" if "sockperf" in aid else "iperf3"
         return f"[Service]\nStandardOutput=append:{next(item.stdout_path for item in prepared.listeners if item.tool==tool)}\nStandardError=append:{next(item.stderr_path for item in prepared.listeners if item.tool==tool)}"
-    if "cloud-init" in aid: return "status: done"
+    if "cloud-init" in aid: return cloud_init_status_output()
     if "private-icmp" in aid: return "64 bytes from 10.0.0.2"
     if "private-tcp" in aid: return ""
     if "service-" in aid:

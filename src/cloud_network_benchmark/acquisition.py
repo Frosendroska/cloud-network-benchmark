@@ -50,15 +50,6 @@ class SourceWindow:
     omitted: bool | None
     source_byte_offset: int
     source_byte_length: int
-    native_line: int | None = None
-    native_bytes: int | None = None
-    native_sum_start_seconds: float | None = None
-    native_sum_end_seconds: float | None = None
-    native_sum_seconds: float | None = None
-    native_sum_bytes: int | None = None
-    # Original monotonic source bounds, before reset clipping of temporal support.
-    original_start_us: int | None = None
-    original_end_us: int | None = None
 
     def __post_init__(self) -> None:
         vals = (self.start_earliest_ns, self.start_latest_ns, self.end_earliest_ns, self.end_latest_ns)
@@ -125,19 +116,6 @@ def _native_int(value: object, name: str) -> int:
     return value
 
 
-def _native_receiver_sum(value: object) -> Mapping[str, object] | None:
-    if not isinstance(value, Mapping) or value.get("sender") is not False:
-        return None
-    try:
-        start = _finite_number(value.get("start"), "native sum start")
-        end = _finite_number(value.get("end"), "native sum end")
-        seconds = _finite_number(value.get("seconds"), "native sum seconds")
-        _native_int(value.get("bytes"), "native sum bytes")
-    except ValueError:
-        return None
-    return value if end > start and seconds > 0 else None
-
-
 def _same_common(record: Mapping[str, object], source: AcquisitionSource) -> None:
     expected = {"tool": source.tool, "semantics_id": source.semantics_id,
                 "invocation_id": source.invocation_id, "boot_id": source.boot_id,
@@ -173,8 +151,6 @@ def _iperf_windows(records: Iterator[ParsedRecord], source: AcquisitionSource,
     interval_count = 0
     native_streams = (native["stream_factory"]() if native is not None
                       and not native.get("_preflight_complete") else None)
-    preflight_lines = (native.get("_native_proof_by_source_record", {})
-                       if native is not None and native.get("_preflight_complete") else {})
     for record in records:
         value = record.value
         _same_common(value, source)
@@ -273,20 +249,9 @@ def _iperf_windows(records: Iterator[ParsedRecord], source: AcquisitionSource,
         # preserve the native interval end and byte count without prorating.
         start_ns, end_ns = max(start_us, origin_us) * 1000, end_us * 1000
         interval_count += 1
-        proof = (native_row if native_streams is not None else
-            preflight_lines.get((record.byte_offset, record.byte_length)))
-        native_line = proof.get("_native_line") if isinstance(proof, Mapping) else None
-        native_sum = proof.get("_native_sum") if isinstance(proof, Mapping) else None
-        sum_start = _finite_number(native_sum.get("start"), "native sum start") if isinstance(native_sum, Mapping) else None
-        sum_end = _finite_number(native_sum.get("end"), "native sum end") if isinstance(native_sum, Mapping) else None
-        sum_seconds = _finite_number(native_sum.get("seconds"), "native sum seconds") if isinstance(native_sum, Mapping) else None
-        sum_bytes = _native_int(native_sum.get("bytes"), "native sum bytes") if isinstance(native_sum, Mapping) else None
-        native_bytes = _native_int(value.get("bytes"), "bytes")
         yield SourceWindow("receiver_measured", "iperf3", str(source.producer), source.boot_id,
             source.clock_domain, source.session_id, stream, start_ns, start_ns + 1000,
-            end_ns, end_ns + 1000, omitted, record.byte_offset, record.byte_length,
-            native_line if isinstance(native_line, int) and not isinstance(native_line, bool) else None,
-            native_bytes, sum_start, sum_end, sum_seconds, sum_bytes, start_us, end_us)
+            end_ns, end_ns + 1000, omitted, record.byte_offset, record.byte_length)
     if settings is None:
         raise ValueError("iperf native session settings are missing")
     if len({stream for phase, stream in origins if phase == "initial"}) != settings["num_streams"]:
@@ -377,8 +342,7 @@ def _check_iperf_settings(settings: Mapping[str, object], native: Mapping[str, o
 
 
 def _preflight_iperf_source(records_factory, source: AcquisitionSource,
-                            native: Mapping[str, object], outcome: object,
-                            *, capture_native_lines: bool = False) -> None:
+                            native: Mapping[str, object], outcome: object) -> None:
     """Check shared session proof and interval/native correspondence before any yield."""
     settings: Mapping[str, object] | None = None
     origins: dict[tuple[str, str], int] = {}
@@ -390,12 +354,9 @@ def _preflight_iperf_source(records_factory, source: AcquisitionSource,
     native_tail = False
     matched_count = 0
     stream_rows = native["stream_factory"]()
-    client_stream_factory = native.get("client_stream_factory")
-    client_stream_rows = client_stream_factory() if callable(client_stream_factory) else None
     settings_checked = False
     missing_native_row = False
     filtered_streams: dict[str, dict[str, int]] = {}
-    native_proof_by_source_record: dict[tuple[int, int], Mapping[str, object]] = {}
     try:
         for record in records_factory():
             value = record.value
@@ -472,21 +433,8 @@ def _preflight_iperf_source(records_factory, source: AcquisitionSource,
                         if native_row is None:
                             missing_native_row = True
                         else:
-                            if client_stream_rows is not None:
-                                client_row = next(client_stream_rows, None)
-                                if client_row is None:
-                                    raise ValueError("native iperf client intervals do not match the source count")
-                                _corroborate_iperf_interval(value, stream, origin, client_row,
-                                                            native["client_server_output"])
                             _corroborate_iperf_interval(value, stream, origin, native_row,
                                                         native["server_output"])
-                            native_line = native_row.get("_native_line")
-                            if (capture_native_lines and isinstance(native_line, int)
-                                    and not isinstance(native_line, bool)):
-                                native_sum = native_row.get("_native_sum")
-                                if isinstance(native_sum, Mapping):
-                                    native_proof_by_source_record[(record.byte_offset, record.byte_length)] = {
-                                        "_native_line": native_line, "_native_sum": native_sum}
                             matched_count += 1
                 if missing_native_row:
                     outcome_value = getattr(outcome, "value", outcome)
@@ -542,18 +490,12 @@ def _preflight_iperf_source(records_factory, source: AcquisitionSource,
     partial_allowed = partial_allowed or native_tail
     if extra is not None and not partial_allowed:
         raise ValueError("native iperf receiver intervals do not match the source count")
-    if client_stream_rows is not None:
-        client_extra = next(client_stream_rows, None)
-        if client_extra is not None and not partial_allowed:
-            raise ValueError("native iperf client intervals do not match the source count")
     if matched_count == 0:
         raise ValueError("native iperf receiver has no independently corroborated interval")
     native["partial_allowed"] = partial_allowed
     native["validated_interval_count"] = matched_count
     native["native_tail"] = native_tail
     native["filtered_tail"] = ({"streams": filtered_streams} if filtered_tail else None)
-    if capture_native_lines:
-        native["_native_proof_by_source_record"] = native_proof_by_source_record
     native["_preflight_complete"] = True
 
 
@@ -565,7 +507,7 @@ def _expected_build_identity(tool: str) -> tuple[str, str, str, str]:
                 "a35a1daf310551b9f675af4fb7d95a6a10389fda4c7605d70a21554be0773f8e")
     return ("2acfcfe94e928e74542c9f107e02aa6dd4748a79",
             "tool_patches/iperf-3.17.1-acquisition.patch",
-            "11b96daadb4a1f17dc24376bb3d0d7feec330efeedc550b1979b1566e9b81661",
+            "0289cff268d6baba375d519d4643afc92f4f54fc482b64455ec6588d49556fa7",
             "d6b4d2c7b20157c5b7fbd2de66f22bd3428958b5f2e28899151b6e22745886fe")
 
 
@@ -601,8 +543,8 @@ def _parse_build_identity(raw: bytes) -> dict[str, object]:
 def iter_source_windows(child_root: Path, source: AcquisitionSource,
                         artifact_records: Sequence[ArtifactRecord], commands: Sequence[CommandEvidence],
                         build_evidence: Sequence[object], clock_mappings: Sequence[ClockMapping] = (),
-                        *, capture_native_lines: bool = False,
-                        receiver_artifact: ArtifactRecord | None = None) -> Iterator[SourceWindow]:
+                        *, sealed_prefix_receipts: Sequence[object] = (),
+                        run_identity: Mapping[str, object] | None = None) -> Iterator[SourceWindow]:
     """Verify source references and stream raw-derived windows; never trust declared totals."""
     by_id: dict[str, list[ArtifactRecord]] = {}
     for item in artifact_records:
@@ -614,13 +556,21 @@ def iter_source_windows(child_root: Path, source: AcquisitionSource,
             raise ValueError(f"artifact reference {artifact_id!r} does not resolve uniquely")
         return matches[0]
 
+    def verify(record: ArtifactRecord) -> None:
+        if sealed_prefix_receipts:
+            from .day_checkpoint_replay import verify_artifact_or_prefix
+            verify_artifact_or_prefix(record, child_root, receipts=sealed_prefix_receipts,
+                commands=commands, identity=run_identity or {})
+        else:
+            record.verify_materialized_file(child_root)
+
     log = one(source.log_artifact_id)
     if log.path != source.log_path or log.producer != source.producer or log.deployment_id == "":
         raise ValueError("acquisition log artifact identity does not match source")
     native = [one(item) for item in source.native_artifact_ids]
     if log.kind != f"{source.tool}-observation-stderr":
         raise ValueError("acquisition log has an unexpected artifact kind")
-    log.verify_materialized_file(child_root)
+    verify(log)
     command = [item for item in commands if item.result.get("action_id") == source.command_action_id
                or item.request.get("action_id") == source.command_action_id]
     if len(command) != 1 or command[0].deployment_id != log.deployment_id:
@@ -655,17 +605,7 @@ def iter_source_windows(child_root: Path, source: AcquisitionSource,
                 raise ValueError("iperf3 source references an unsupported native artifact")
         if source.tool == "sockperf" and item.unit_id not in {None, command[0].unit_id}:
             raise ValueError("Sockperf native artifact must match its producing measurement unit")
-        item.verify_materialized_file(child_root)
-    if receiver_artifact is not None:
-        if (source.tool != "iperf3" or receiver_artifact.deployment_id != log.deployment_id
-                or receiver_artifact.producer != VmRole.VM_B or receiver_artifact.unit_id is not None
-                or receiver_artifact.kind != "iperf3-server-jsonl"
-                or receiver_artifact.retrieval_state != "verified" or receiver_artifact.closed is not True):
-            raise ValueError("supplemental VM B receiver artifact lacks closed same-deployment identity")
-        receiver_artifact.verify_materialized_file(child_root)
-        if native_receiver is not None and native_receiver != receiver_artifact:
-            raise ValueError("supplemental receiver artifact conflicts with the declared source artifact")
-        native_receiver = receiver_artifact
+        verify(item)
     native_metadata: Mapping[str, object] | None = None
     if source.tool == "iperf3":
         if native_client is None:
@@ -797,8 +737,7 @@ def iter_source_windows(child_root: Path, source: AcquisitionSource,
         if not found_session_anchor:
             raise ValueError("iperf session clock anchor is missing")
     if native_metadata is not None:
-        _preflight_iperf_source(iperf_records, source, native_metadata, outcome,
-            capture_native_lines=capture_native_lines)
+        _preflight_iperf_source(iperf_records, source, native_metadata, outcome)
     yield from _iperf_windows(iperf_records(), source, native_metadata)
     if outcome not in {None, "succeeded"}:
         raise ValueError(f"acquisition producer command outcome {outcome!r} leaves an unknown tail")
@@ -807,14 +746,29 @@ def iter_source_windows(child_root: Path, source: AcquisitionSource,
 def bind_acquisition_sources(*, child_root: Path, run_identity: object, commands: Sequence[CommandEvidence],
                              build_evidence: Sequence[object], source_artifact_records: Sequence[ArtifactRecord],
                              receiver_command_evidence: Sequence[CommandEvidence] = (),
-                             clock_mappings: Sequence[ClockMapping] = ()) -> tuple[AcquisitionSource, ...]:
+                             clock_mappings: Sequence[ClockMapping] = (),
+                             sealed_prefix_receipts: Sequence[object] = ()) -> tuple[AcquisitionSource, ...]:
     """Construct references only from materialized records already present in the run context."""
     deployment_id = getattr(run_identity, "deployment_id", None)
     if not isinstance(deployment_id, str):
         raise ValueError("run identity lacks deployment_id")
+    def verify(record: ArtifactRecord) -> None:
+        if sealed_prefix_receipts:
+            from .day_checkpoint_replay import verify_artifact_or_prefix
+            verify_artifact_or_prefix(record, child_root, receipts=sealed_prefix_receipts,
+                commands=(*commands, *receiver_command_evidence), identity={
+                    "run_id": getattr(run_identity, "run_id", None),
+                    "deployment_id": deployment_id,
+                    "provider": str(getattr(getattr(run_identity, "provider", None), "value",
+                        getattr(run_identity, "provider", "")))})
+        else:
+            record.verify_materialized_file(child_root)
+
     candidates = [record for record in source_artifact_records if record.deployment_id == deployment_id
                   and record.kind in {"sockperf-observation-stderr", "iperf3-observation-stderr"}
-                  and record.closed and record.retrieval_state == "verified"]
+                  and ((record.closed and record.retrieval_state == "verified")
+                       or any(item.artifact_id == record.artifact_id and item.path == record.path
+                           for item in sealed_prefix_receipts))]
     result: list[AcquisitionSource] = []
     all_commands = (*commands, *receiver_command_evidence)
     for record in candidates:
@@ -825,7 +779,7 @@ def bind_acquisition_sources(*, child_root: Path, run_identity: object, commands
         if not build or not getattr(build, "observation_capability", None):
             continue
         try:
-            record.verify_materialized_file(child_root)
+            verify(record)
         except (OSError, ValueError):
             # A corrupt candidate cannot invalidate a different independently
             # materialized source from another unit or receiver session.
@@ -878,7 +832,7 @@ def bind_acquisition_sources(*, child_root: Path, run_identity: object, commands
             if len(matching) != 1 or len(native) != 1:
                 continue
             try:
-                native[0].verify_materialized_file(child_root)
+                verify(native[0])
             except (OSError, ValueError):
                 # A corrupt unit-local native file only makes this candidate
                 # unavailable. It must not erase independent units below.
@@ -901,7 +855,7 @@ def bind_acquisition_sources(*, child_root: Path, run_identity: object, commands
             matching_clients: list[ArtifactRecord] = []
             for item in native_clients:
                 try:
-                    item.verify_materialized_file(child_root)
+                    verify(item)
                 except (OSError, ValueError):
                     continue
                 if _native_iperf_cookie(resolve_artifact_path(child_root, item.path), cookie):
@@ -925,7 +879,7 @@ def bind_acquisition_sources(*, child_root: Path, run_identity: object, commands
                 matching_servers = []
                 for item in server_candidates:
                     try:
-                        item.verify_materialized_file(child_root)
+                        verify(item)
                         metadata = _native_iperf_metadata(client_path, cookie,
                             resolve_artifact_path(child_root, item.path))
                     except (OSError, ValueError):
@@ -1122,7 +1076,7 @@ def _iter_server_streams(path: Path, expected_cookie: str) -> Iterator[Mapping[s
     active = False
     starts = 0
     with path.open("r", encoding="utf-8") as stream:
-        for line_no, line in enumerate(stream, 1):
+        for line in stream:
             if not line.strip():
                 continue
             if not line.endswith("\n"):
@@ -1147,10 +1101,8 @@ def _iter_server_streams(path: Path, expected_cookie: str) -> Iterator[Mapping[s
                 data = value.get("data")
                 streams = data.get("streams") if isinstance(data, Mapping) else None
                 if isinstance(streams, list):
-                    sum_row = data.get("sum") if isinstance(data, Mapping) else None
-                    native_sum = _native_receiver_sum(sum_row)
-                    yield from ({**row, "_native_line": line_no, "_native_sum": native_sum} for row in streams
-                                if isinstance(row, Mapping) and row.get("sender") is False)
+                    yield from (row for row in streams if isinstance(row, Mapping)
+                                and row.get("sender") is False)
             elif event == "end" and active:
                 active = False
     if starts != 1:
@@ -1191,24 +1143,6 @@ def _native_iperf_metadata(path: Path, expected_cookie: str,
                 for row in interval["streams"] if isinstance(row, Mapping))
             if not streams:
                 return None
-            if receiver_path is not None:
-                receiver = _native_server_metadata(receiver_path, expected_cookie)
-                b_settings = receiver.get("receiver_settings") if isinstance(receiver, Mapping) else None
-                embedded_cookie = receiver_start.get("cookie") if isinstance(receiver_start, Mapping) else None
-                setting_keys = ("protocol", "num_streams", "omit", "duration", "blksize", "reverse", "interval")
-                if (receiver is None or not isinstance(b_settings, Mapping) or embedded_cookie != expected_cookie
-                        or any(key not in receiver_settings or key not in b_settings for key in setting_keys)
-                        or any(_normalized_native_settings({key: receiver_settings.get(key)})
-                            != _normalized_native_settings({key: b_settings.get(key)}) for key in setting_keys)
-                        or not isinstance(receiver.get("server_output"), Mapping)):
-                    return None
-                return {"cookie": expected_cookie, "client_settings": settings,
-                    "receiver_settings": b_settings, "client_server_output": server_output,
-                    "server_output": receiver["server_output"],
-                    "client_stream_factory": lambda: iter(streams),
-                    "stream_factory": lambda: _iter_server_streams(receiver_path, expected_cookie),
-                    "receiver_complete": receiver.get("receiver_complete") is True,
-                    "client_complete": isinstance(value.get("end"), Mapping), "client_tail": False}
             return {"cookie": expected_cookie, "client_settings": settings,
                 "receiver_settings": receiver_settings, "server_output": server_output,
                 "streams": streams, "stream_factory": lambda: iter(streams),
@@ -1222,8 +1156,8 @@ def _native_iperf_metadata(path: Path, expected_cookie: str,
         receiver = _native_server_metadata(receiver_path, expected_cookie)
         if receiver is None:
             return None
-        return {**client, **receiver,
-                "stream_factory": lambda: _iter_server_streams(receiver_path, expected_cookie)}
+        return {**client,
+                **receiver, "stream_factory": lambda: _iter_server_streams(receiver_path, expected_cookie)}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None
 

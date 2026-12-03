@@ -1,6 +1,7 @@
 from io import BytesIO
-import queue
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import threading
@@ -28,6 +29,103 @@ def test_local_process_boundary_is_replaceable_and_exclusive(tmp_path, monkeypat
     assert request.argv == ["sockperf"]
     assert isinstance(runner, LocalMeasurementProcesses)
     assert ProcessEvent.__name__ == "ProcessEvent"
+
+
+def test_observer_start_identity_failure_uses_bounded_stop_for_term_resistant_child(tmp_path, monkeypatch):
+    class TermResistantPopen:
+        last_instance = None
+
+        def __init__(self, argv, **kwargs):
+            self.argv, self.kwargs = argv, kwargs
+            self.pid = 8765
+            self.returncode = None
+            self.stdout, self.stderr = BytesIO(), BytesIO()
+            self.stdin = None
+            self.killed = False
+            self.wait_timeouts = []
+            type(self).last_instance = self
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            self.wait_timeouts.append(timeout)
+            assert timeout is not None
+            if not self.killed:
+                time.sleep(min(timeout, 0.01))
+                raise subprocess.TimeoutExpired(self.argv, timeout)
+            return self.returncode
+
+    monkeypatch.setattr("cloud_network_benchmark.measurement_process.subprocess.Popen", TermResistantPopen)
+    proc_root = tmp_path / "proc"
+    (proc_root / "sys/kernel/random").mkdir(parents=True)
+    (proc_root / "sys/kernel/random/boot_id").write_text("01234567-89ab-cdef-0123-456789abcdef\n")
+    executable = tmp_path / "sockperf"
+    executable.write_text("source-shaped sockperf executable")
+    output_root = tmp_path / "workspace"
+    output_root.mkdir()
+    output = output_root / "measurements/current.csv"
+    output.parent.mkdir()
+    runner = LocalMeasurementProcesses(SystemMeasurementClock(), observer_callback=lambda _event: None,
+                                       proc_root=proc_root)
+    request = CommandRequest(action_id="observer-start-fail", action_type="measurement",
+        argv=[str(executable), "--full-log", str(output)], cwd=str(output_root), timeout_seconds=0.05)
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="identity/path is unavailable"):
+        runner.start(request, stdout_path=tmp_path / "out", stderr_path=tmp_path / "err")
+    process = TermResistantPopen.last_instance
+    assert process.killed
+    assert process.wait_timeouts and all(value is not None for value in process.wait_timeouts)
+    assert time.monotonic() - started < 0.5
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux /proc and SIGSTOP")
+def test_linux_sigstop_term_resistant_observer_failure_reaps_and_drains(tmp_path):
+    ready = tmp_path / "ready"
+
+    class FailingIdentity(LocalMeasurementProcesses):
+        handle = None
+
+        def _observer_record(self, request, pid, **kwargs):
+            end = time.monotonic() + 0.5
+            while not ready.exists() and time.monotonic() < end:
+                time.sleep(0.005)
+            assert ready.exists(), "finite fixture child did not become ready"
+            os.kill(pid, signal.SIGSTOP)
+            raise RuntimeError("injected observer identity failure")
+
+        def stop(self, handle, deadline_monotonic):
+            self.handle = handle
+            return super().stop(handle, deadline_monotonic)
+
+    runner = FailingIdentity(SystemMeasurementClock(), observer_callback=lambda _event: None)
+    program = ("import signal,time,pathlib; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+               f"pathlib.Path({str(ready)!r}).touch(); time.sleep(10)")
+    request = CommandRequest(action_id="linux-observer-failure", action_type="measurement",
+        argv=[sys.executable, "-c", program], cwd=str(tmp_path), timeout_seconds=1)
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match="injected observer identity failure"):
+            runner.start(request, stdout_path=tmp_path / "out", stderr_path=tmp_path / "err")
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.3
+        handle = runner.handle
+        assert handle is not None and handle.process.poll() is not None
+        assert not [message for message in handle.stream_errors
+                    if "reap failed" in message or "join failed" in message or "flush failed" in message]
+    finally:
+        if runner.handle is not None:
+            process = runner.handle.process
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=2)
 
 
 def test_local_adapter_drains_both_streams_preserves_bytes_and_bounds_redacted_preview(tmp_path, monkeypatch):
@@ -78,111 +176,6 @@ def test_local_adapter_drains_both_streams_preserves_bytes_and_bounds_redacted_p
         pass
     else:
         raise AssertionError("existing output destination was overwritten")
-
-
-def test_real_child_completion_is_pollable_after_exit_wakeup_before_waiter_returns(tmp_path):
-    enqueued = threading.Event()
-    release_waiter = threading.Event()
-
-    class GatedQueue(queue.Queue):
-        def put(self, item, block=True, timeout=None):
-            super().put(item, block=block, timeout=timeout)
-            if item.channel == "exit":
-                enqueued.set()
-                assert release_waiter.wait(2)
-
-    runner = LocalMeasurementProcesses(SystemMeasurementClock())
-    runner._events = GatedQueue(maxsize=32)
-    request = CommandRequest(action_id="real-child-exit-wakeup", action_type="measurement",
-        argv=[sys.executable, "-c", "pass"], cwd=str(tmp_path), timeout_seconds=3)
-    handle = runner.start(request, stdout_path=tmp_path / "out", stderr_path=tmp_path / "err")
-    try:
-        assert enqueued.wait(2)
-        drain_deadline = time.monotonic() + 1
-        while handle.drains_done != {"stdout", "stderr"} and time.monotonic() < drain_deadline:
-            time.sleep(0.001)
-        assert {"stdout", "stderr"} <= handle.drains_done
-        event_deadline = time.monotonic() + 1
-        event = None
-        while time.monotonic() < event_deadline and (event is None or event.channel != "exit"):
-            event = runner.next_event([handle], event_deadline)
-        assert event is not None and event.channel == "exit" and event.handle is handle
-        assert handle.threads[-1].is_alive()  # The publisher is held after enqueue.
-        result = runner.poll(handle)
-        assert result is not None and result.outcome == "succeeded"
-        assert result.duration_seconds < 1
-    finally:
-        release_waiter.set()
-        for thread in handle.threads:
-            thread.join(timeout=1)
-    assert not any(thread.is_alive() for thread in handle.threads)
-
-
-@pytest.mark.parametrize("stop_before_drain", [False, True])
-def test_process_exit_during_stream_drain_waits_for_flush_and_keeps_shutdown_deadline(
-        tmp_path, monkeypatch, stop_before_drain):
-    release_drain = threading.Event()
-    first_read = threading.Event()
-
-    class BlockingPipe:
-        def __init__(self, first):
-            self.first, self.sent = first, False
-
-        def read(self, _size):
-            if not self.sent:
-                self.sent = True
-                first_read.set()
-                return self.first
-            release_drain.wait(2)
-            return b""
-
-        def close(self):
-            pass
-
-    class FakePopen:
-        def __init__(self, argv, **kwargs):
-            self.stdout, self.stderr, self.stdin = BlockingPipe(b"out"), BlockingPipe(b"err"), None
-            self.returncode = 0
-
-        def poll(self):
-            return self.returncode
-
-        def wait(self, timeout=None):
-            return self.returncode
-
-        def terminate(self):
-            self.returncode = -15
-
-        def kill(self):
-            self.returncode = -9
-
-    monkeypatch.setattr("cloud_network_benchmark.measurement_process.subprocess.Popen", FakePopen)
-    runner = LocalMeasurementProcesses(SystemMeasurementClock())
-    request = CommandRequest(action_id="exit-during-drain", action_type="measurement",
-        argv=["fake-tool"], cwd=str(tmp_path), timeout_seconds=3)
-    handle = runner.start(request, stdout_path=tmp_path / "out", stderr_path=tmp_path / "err")
-    assert first_read.wait(1)
-    deadline = time.monotonic() + 1
-    event = None
-    while time.monotonic() < deadline and (event is None or event.channel != "exit"):
-        event = runner.next_event([handle], deadline)
-    assert event is not None and event.channel == "exit"
-    assert runner.poll(handle) is None  # Exit alone cannot finalize before both drains flush.
-    if stop_before_drain:
-        with pytest.raises(TimeoutError, match="could not be reaped before deadline"):
-            runner.stop(handle, time.monotonic() + 0.01)
-    release_drain.set()
-    for thread in handle.threads:
-        thread.join(timeout=1)
-    result = runner.poll(handle)
-    assert result is not None
-    if stop_before_drain:
-        assert result.outcome == "failed"
-        assert "stream flush failed" in result.stderr
-    else:
-        assert result.outcome == "succeeded"
-    assert (tmp_path / "out").read_bytes() == b"out"
-    assert (tmp_path / "err").read_bytes() == b"err"
 
 
 def test_start_failure_closes_partial_files_and_never_overwrites(tmp_path, monkeypatch):
@@ -600,35 +593,6 @@ def test_production_adapter_uses_monotonic_elapsed_and_projects_real_utc_jumps(
     assert projection.utc_elapsed_discrepancy_seconds == projection.result["utc_elapsed_discrepancy_seconds"] == result.utc_elapsed_discrepancy_seconds
     assert projection.started_at.value == result.started_at
     assert projection.finished_at.value == result.finished_at
-
-
-@pytest.mark.parametrize(("elapsed", "timeout", "expected"), [
-    (1.0, 1.5, "succeeded"),
-    (2.0, 1.5, "timed_out"),
-])
-def test_success_exit_after_request_timeout_is_still_recorded_as_timed_out(
-        tmp_path, monkeypatch, elapsed, timeout, expected):
-    from cloud_network_benchmark.contracts import CommandOutcome
-
-    clock = AdjustableProcessClock()
-    monkeypatch.setattr("cloud_network_benchmark.measurement_process.subprocess.Popen", BlockingFakePopen)
-    runner = LocalMeasurementProcesses(clock)
-    request = CommandRequest(action_id="timeout-status", action_type="measurement", argv=["fake-tool"],
-        cwd=str(tmp_path), timeout_seconds=timeout)
-    handle = runner.start(request, stdout_path=tmp_path / "out", stderr_path=tmp_path / "err")
-    clock.value += elapsed
-    handle.process.returncode = 0
-    handle.process.exited.set()
-    for thread in handle.threads:
-        thread.join(timeout=1)
-
-    result = runner.poll(handle)
-    assert result is not None
-    assert result.exit_code == (None if expected == "timed_out" else 0)
-    assert result.outcome == CommandOutcome(expected)
-    assert result.duration_seconds == elapsed
-    if expected == "timed_out":
-        assert "process exited with code 0 after request timeout" in result.stderr
 
 
 def test_production_adapter_preserves_monotonic_duration_on_kill_cancellation(

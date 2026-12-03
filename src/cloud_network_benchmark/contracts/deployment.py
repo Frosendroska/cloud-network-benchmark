@@ -10,6 +10,7 @@ from pydantic import Field, field_validator, model_validator
 from .campaign import CampaignOptions, Placement, ReplacementContext, ResolvedObservation, VmIntent
 from .common import CONFIG_ID_PATTERN, IDENTIFIER_PATTERN, Evidence, ExperimentMode, FailureEvidence, IdentityContext, Provider, Scenario, StrictModel, StringEvidence, StructuredEvidence, VmRole, utc_datetime
 from .admission import AdmissionRequirements, ExpiryEvidence, ReservationEvidence
+from ..validation_profiles import DAY_26H_PROFILE, DAY_27H_PROFILE, DAY_PROFILES, DAY_27H_PROFILE, DAY_PROFILES
 
 
 class RemoteConnectionData(StrictModel):
@@ -70,6 +71,19 @@ class ProviderDeploymentInput(StrictModel):
     admission: AdmissionRequirements
     reservation: Evidence[ReservationEvidence] = Field(default_factory=lambda: Evidence[ReservationEvidence](unavailable_reason="not evaluated"))
     expiry: Evidence[ExpiryEvidence] = Field(default_factory=lambda: Evidence[ExpiryEvidence](unavailable_reason="not registered"))
+
+    @model_validator(mode="before")
+    @classmethod
+    def exact_profile_input_types(cls, value):
+        if isinstance(value, dict):
+            admission = value.get("admission") or {}
+            if isinstance(admission, dict) and admission.get("timing_profile") == "azure_exp901_sweden_acceptance_v1":
+                for key in ("vm_a", "vm_b"):
+                    vm = value.get(key) or {}
+                    if (vm.get("region") != "swedencentral" or type(vm.get("zone")) is not str
+                            or vm.get("zone") != "1" or vm.get("vm_shape") != "Standard_D4s_v5"):
+                        raise ValueError("deployment timing profile inputs must use the canonical Azure pair identity")
+        return value
 
     @classmethod
     def from_observation(
@@ -160,9 +174,45 @@ class ProviderDeploymentInput(StrictModel):
             raise ValueError("replacement context and replaces_run_id must be supplied together")
         if self.context == "replacement" and ExperimentMode(self.mode) != ExperimentMode.SHORT_STUDY:
             raise ValueError("replacement deployments are only valid for short_study mode")
-        for name, expected in AdmissionRequirements.expected_for(self.mode, self.scenario).items():
+        profile = self.admission.timing_profile
+        workflow_profile = self.admission.workflow_profile
+        expected_admission = AdmissionRequirements.expected_for(self.mode, self.scenario, profile, workflow_profile)
+        proposed_week_cap = self.admission.week_workflow_lifetime_cap_seconds
+        if proposed_week_cap is not None:
+            if (ExperimentMode(self.mode) != ExperimentMode.SHORT_STUDY
+                    or workflow_profile is not None or proposed_week_cap != self.admission.lifetime_cap_seconds):
+                raise ValueError("deployment WEEK lifetime binding must exactly match short_study expiry")
+            expected_admission["lifetime_cap_seconds"] = proposed_week_cap
+        for name, expected in expected_admission.items():
             if getattr(self.admission, name) != expected:
                 raise ValueError(f"admission.{name} must match deployment mode and scenario")
+        if proposed_week_cap is not None and ExperimentMode(self.mode) != ExperimentMode.SHORT_STUDY:
+            raise ValueError("deployment WEEK lifetime binding is only valid for short_study")
+        if profile == "azure_exp901_sweden_acceptance_v1":
+            if (self.experiment_id != "EXP-901" or self.provider != Provider.AZURE
+                    or self.mode != ExperimentMode.ACCEPTANCE or self.context != "failure_check"
+                    or self.scenario != Scenario.SAME_ZONE or self.vm_a.region != "swedencentral"
+                    or self.vm_b.region != "swedencentral" or self.vm_a.zone != "1" or self.vm_b.zone != "1"
+                    or self.vm_a.vm_shape != "Standard_D4s_v5" or self.vm_b.vm_shape != "Standard_D4s_v5"
+                    or self.placement.kind != "none"):
+                raise ValueError("deployment timing profile identity/scope mismatch")
+        elif profile is not None:
+            raise ValueError("unsupported timing profile")
+        workflow_profile = self.admission.workflow_profile
+        if workflow_profile is not None:
+            failure_provider = {"EXP-900": Provider.AWS, "EXP-901": Provider.AZURE, "EXP-902": Provider.GCP}.get(self.experiment_id)
+            valid = ((workflow_profile == "all_cloud_acceptance_v1" and self.experiment_id in {"EXP-903", "EXP-003"}
+                      and self.mode == ExperimentMode.ACCEPTANCE and self.context == "standard")
+                     or (workflow_profile == "all_cloud_calibration_v1" and self.experiment_id == "EXP-001"
+                         and self.mode == ExperimentMode.CALIBRATION and self.context == "standard")
+                     or (workflow_profile == "all_cloud_failure_acceptance_v1" and failure_provider == self.provider
+                         and self.mode == ExperimentMode.ACCEPTANCE and self.context == "failure_check")
+                     or (workflow_profile in DAY_PROFILES and self.config_id == "exp-001-day"
+                         and self.experiment_id == "EXP-001" and self.mode == ExperimentMode.DIAGNOSTIC_DAY
+                         and self.context == "standard" and self.scenario == Scenario.SAME_ZONE
+                         and self.provider in {Provider.AWS, Provider.AZURE, Provider.GCP}))
+            if not valid:
+                raise ValueError("deployment workflow profile identity/scope mismatch")
         if self.vm_a.role != VmRole.VM_A.value or self.vm_b.role != VmRole.VM_B.value:
             raise ValueError("deployment requires VM A and VM B roles")
         if self.vm_a.function != "client_traffic_generator" or self.vm_b.function != "server_receiver":
@@ -205,6 +255,12 @@ class ProviderDeploymentInput(StrictModel):
         if expiry is not None and (expiry.run_id != self.run_id or expiry.deployment_id != self.deployment_id or expiry.provider != provider):
             raise ValueError("expiry identity must match deployment input")
         reservation = self.reservation.value
+        if reservation is not None and reservation.state == "reserved" and reservation.timing_profile != profile:
+            raise ValueError("deployment admission and reservation timing profiles differ")
+        if (reservation is not None and reservation.state == "reserved"
+                and self.admission.workflow_profile in DAY_PROFILES
+                and reservation.workflow_profile != self.admission.workflow_profile):
+            raise ValueError("DAY deployment admission and reservation workflow profiles differ")
         if reservation is not None and reservation.campaign_id != self.campaign_id:
             raise ValueError("reservation campaign_id must match deployment input")
         if reservation is not None and expiry is not None and reservation.expires_at.value is not None and expiry.expires_at.value is not None:
@@ -241,6 +297,74 @@ class ProviderDeploymentInput(StrictModel):
                     "instance_termination_action": {"const": "STOP"},
                 },
             }}},
+        })
+        schema["allOf"].append({
+            "if": {"properties": {"admission": {"properties": {
+                "timing_profile": {"const": "azure_exp901_sweden_acceptance_v1"}}, "required": ["timing_profile"]}},
+                "required": ["admission"]},
+            "then": {"properties": {
+                "experiment_id": {"const": "EXP-901"}, "provider": {"const": "azure"},
+                "mode": {"const": "acceptance"}, "context": {"const": "failure_check"},
+                "scenario": {"const": "same_zone"},
+                "vm_a": {"properties": {"region": {"const": "swedencentral"}, "zone": {"const": "1"}, "vm_shape": {"const": "Standard_D4s_v5"}}},
+                "vm_b": {"properties": {"region": {"const": "swedencentral"}, "zone": {"const": "1"}, "vm_shape": {"const": "Standard_D4s_v5"}}},
+                "placement": {"properties": {"kind": {"const": "none"}}},
+                "admission": {"properties": {"lifetime_cap_seconds": {"const": 1800}}},
+                "reservation": {"properties": {"value": {"properties": {
+                    "timing_profile": {"const": "azure_exp901_sweden_acceptance_v1"}},
+                    "required": ["timing_profile"]}}}
+            }, "required": ["experiment_id", "provider", "mode", "context", "scenario", "vm_a", "vm_b", "placement", "admission"]}
+        })
+        schema["allOf"].append({
+            "if": {"properties": {"admission": {"properties": {
+                "workflow_profile": {"const": DAY_26H_PROFILE}}, "required": ["workflow_profile"]}},
+                "required": ["admission"]},
+            "then": {"properties": {
+                "config_id": {"const": "exp-001-day"},
+                "experiment_id": {"const": "EXP-001"},
+                "provider": {"enum": ["aws", "azure", "gcp"]},
+                "mode": {"const": "diagnostic_day"},
+                "context": {"const": "standard"},
+                "scenario": {"const": "same_zone"},
+                "admission": {"properties": {"lifetime_cap_seconds": {"const": 93600},
+                    "requires_schedule": {"const": True}}},
+                "reservation": {"properties": {"value": {"properties": {
+                    "workflow_profile": {"const": DAY_26H_PROFILE}}, "required": ["workflow_profile"]}}},
+            }, "required": ["config_id", "experiment_id", "provider", "mode", "context", "scenario", "admission"]}
+        })
+        schema["allOf"].append({
+            "if": {"properties": {"admission": {"properties": {
+                "workflow_profile": {"const": DAY_27H_PROFILE}}, "required": ["workflow_profile"]}},
+                "required": ["admission"]},
+            "then": {"properties": {
+                "config_id": {"const": "exp-001-day"},
+                "experiment_id": {"const": "EXP-001"},
+                "provider": {"enum": ["aws", "azure", "gcp"]},
+                "mode": {"const": "diagnostic_day"},
+                "context": {"const": "standard"},
+                "scenario": {"const": "same_zone"},
+                "admission": {"properties": {"lifetime_cap_seconds": {"const": 97200},
+                    "requires_schedule": {"const": True}}},
+                "reservation": {"properties": {"value": {"properties": {
+                    "workflow_profile": {"const": DAY_27H_PROFILE}}, "required": ["workflow_profile"]}}},
+            }, "required": ["config_id", "experiment_id", "provider", "mode", "context", "scenario", "admission"]}
+        })
+        schema["allOf"].append({
+            "if": {"properties": {"admission": {"properties": {
+                "workflow_profile": {"const": DAY_27H_PROFILE}}, "required": ["workflow_profile"]}},
+                "required": ["admission"]},
+            "then": {"properties": {
+                "config_id": {"const": "exp-001-day"},
+                "experiment_id": {"const": "EXP-001"},
+                "provider": {"enum": ["aws", "azure", "gcp"]},
+                "mode": {"const": "diagnostic_day"},
+                "context": {"const": "standard"},
+                "scenario": {"const": "same_zone"},
+                "admission": {"properties": {"lifetime_cap_seconds": {"const": 97200},
+                    "requires_schedule": {"const": True}}},
+                "reservation": {"properties": {"value": {"properties": {
+                    "workflow_profile": {"const": DAY_27H_PROFILE}}, "required": ["workflow_profile"]}}},
+            }, "required": ["config_id", "experiment_id", "provider", "mode", "context", "scenario", "admission"]}
         })
         return schema
 
