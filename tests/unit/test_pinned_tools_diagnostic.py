@@ -74,7 +74,7 @@ def test_pinned_tool_diagnostic_main_runs_through_archive_and_identity_checks(mo
             output = f"{'a' * 64}  {argv[1]}\n"
         elif "CNB_BUILD_V1" in command:
             output = "CNB_BUILD_V1\ntool=fake\n"
-        elif "if [ -L" in command:
+        elif argv[:2] == ["sh", "-c"] and "printf 'matching\\n'" in argv[2]:
             output = "matching\n"
         elif argv[0] == "python3":
             output = "CNB_TCP_CONGESTION=cubic\n"

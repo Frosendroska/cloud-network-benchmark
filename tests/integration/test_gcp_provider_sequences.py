@@ -286,7 +286,8 @@ def test_registration_keyboard_interrupt_records_cleanup_and_keeps_attempt_nonre
     trigger=deployment.reservation.value.expires_at.value-timedelta(seconds=SAFETY_LEAD_SECONDS)
     request=ExpiryRequest(schema_version=2,run_id=deployment.run_id,deployment_id=deployment.deployment_id,provider="gcp",action="stop",expires_at=Evidence[datetime](value=trigger),reservation_id=deployment.reservation.value.reservation_id,resource_namespace=deployment.run_id,target_selector=f"project={driver.settings.project_id};run_id={deployment.run_id};deployment_id={deployment.deployment_id};roles=vm_a,vm_b")
     actions=[]
-    def terraform(_attempt,_root,action,*_args):
+    def terraform(_attempt,_root,action,*_args,machine_authority=None):
+        assert machine_authority is None
         actions.append(action)
         if action=="apply": raise KeyboardInterrupt("registration interrupted")
         return {}
@@ -481,7 +482,8 @@ def test_registration_observes_both_absolute_stop_templates_before_any_pair(tmp_
             return CommandResult(action_id=req.action_id,outcome="succeeded",started_at=started,finished_at=started,duration_seconds=0.0,exit_code=0,stdout=json.dumps(value),stderr="")
     driver=GcpProviderDriver(Runner(),settings,clock=lambda:now)
     events=[]
-    def terraform(_attempt, root_name, action, _deployment, _extra):
+    def terraform(_attempt, root_name, action, _deployment, _extra, *, machine_authority=None):
+        assert machine_authority is None
         events.append((root_name,action))
         if action == "destroy": return {}
         namespace=driver._namespace(deployment)
@@ -502,7 +504,8 @@ def test_registration_observes_both_absolute_stop_templates_before_any_pair(tmp_
     attempt=driver._attempt_dir(partial_deployment)
     driver._save(attempt,{"run_id":partial_deployment.run_id,"deployment_id":partial_deployment.deployment_id,"commands":[]})
     partial=[]
-    def partial_protection(_attempt, root_name, action, _deployment, _extra):
+    def partial_protection(_attempt, root_name, action, _deployment, _extra, *, machine_authority=None):
+        assert machine_authority is None
         partial.append((root_name,action))
         return {"templates":{"value":{"vm_a":{"id":"111","name":"fake-vm_a","self_link_unique":"projects/p/global/instanceTemplates/111"}}}} if action == "apply" else {}
     monkeypatch.setattr(driver,"_terraform",partial_protection)
@@ -997,7 +1000,8 @@ def test_cleanup_runner_uses_only_remaining_original_deadline_and_keeps_other_li
             "vm_a": {"id": "101", "name": f"{namespace}-a", "self_link_unique": f"projects/{driver.settings.project_id}/global/instanceTemplates/{namespace}-a?uniqueId=101"},
             "vm_b": {"id": "202", "name": f"{namespace}-b", "self_link_unique": f"projects/{driver.settings.project_id}/global/instanceTemplates/{namespace}-b?uniqueId=202"}}})
     original_run = driver._run
-    def fake_apply_run(action, _argv, _cwd, timeout=None):
+    def fake_apply_run(action, _argv, _cwd, timeout=None, *, machine_authority=None):
+        assert machine_authority is None
         now = datetime.now(timezone.utc)
         stdout = '{"instances":{}}' if action == "gcp-pair-outputs" else ""
         return CommandResult(action_id=action, outcome="succeeded", started_at=now,
@@ -1299,7 +1303,8 @@ def test_pair_apply_records_exact_template_binding_input_hash(tmp_path,monkeypat
     attempt=driver._attempt_dir(deployment)
     driver._active_attempt=attempt
     driver._save(attempt,{"run_id":deployment.run_id,"deployment_id":deployment.deployment_id,"commands":[]})
-    def fake_run(action,_argv,_cwd,timeout=None):
+    def fake_run(action,_argv,_cwd,timeout=None,*,machine_authority=None):
+        assert machine_authority is None
         now=datetime.now(timezone.utc)
         stdout='{"instances":{}}' if action=="gcp-pair-outputs" else ""
         return CommandResult(action_id=action,outcome="succeeded",started_at=now,finished_at=now,duration_seconds=0.0,exit_code=0,stdout=stdout,stderr="")
