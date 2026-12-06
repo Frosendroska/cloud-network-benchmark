@@ -1,0 +1,3 @@
+vm_role,actual_shape,cpu_model,kernel,nic_driver,mtu,congestion_control,observed_region,observed_zone,acceleration,data_kind
+vm_a,Standard_D4s_v5,INTEL(R) XEON(R) PLATINUM 8573C,7.0.0-1017-azure,hv_netvsc,1460,cubic,swedencentral,1,observed linked VF driver: mana,measured
+vm_b,Standard_D4s_v5,Intel(R) Xeon(R) Platinum 8473C,7.0.0-1017-azure,hv_netvsc,1460,cubic,swedencentral,1,observed linked VF driver: mlx5_core,measured

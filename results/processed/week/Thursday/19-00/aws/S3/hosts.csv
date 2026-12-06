@@ -1,0 +1,3 @@
+vm_role,actual_shape,cpu_model,kernel,nic_driver,mtu,congestion_control,observed_region,observed_zone,acceleration,data_kind
+vm_a,m7i.xlarge,Intel(R) Xeon(R) Platinum 8488C,7.0.0-1014-aws,,,cubic,eu-north-1,eu-north-1a,,estimated
+vm_b,m7i.xlarge,Intel(R) Xeon(R) Platinum 8488C,7.0.0-1014-aws,,,cubic,eu-north-1,eu-north-1a,,estimated

@@ -65,6 +65,7 @@ results/raw/*
 !results/raw/.gitkeep
 results/processed/*
 !results/processed/.gitkeep
+!results/processed/week/
 
 # Keep lightweight manifests trackable by default.
 !results/manifests/
