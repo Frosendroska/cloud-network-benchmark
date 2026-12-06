@@ -65,7 +65,10 @@ results/raw/*
 !results/raw/.gitkeep
 results/processed/*
 !results/processed/.gitkeep
+!results/processed/README.md
 !results/processed/week/
+!results/processed/day/
+!results/processed/calibration/
 
 # Keep lightweight manifests trackable by default.
 !results/manifests/
